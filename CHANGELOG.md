@@ -61,6 +61,20 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Columns/rows outside the written data get their own `<col>`/`BrtColInfo`
   records. Verified in Excel COM (hidden rows/columns, row height, outline
   state) for `.xlsx` (in-memory and streamed sheet mode) and `.xlsb`.
+- Excel tables (ListObjects) in both writers: `ExcelTable` describes the
+  display name, A1 range, optional explicit columns, header/totals rows,
+  table style flags and totals-row functions; pass tables in
+  `SheetOptions.Tables`. Header cells are validated as rows stream past
+  (text required, unique names ignoring case, explicit columns must match
+  ignoring case) and a failed table write publishes nothing. XLSX writes
+  `xl/tables/tableN.xml`, `<tableParts>`, table relationships and content
+  types; XLSB writes the BIFF12 table part (`BrtBeginList`/`BrtBeginListCol`/
+  `BrtTableStyleClient` with `ACUID` wrappers), sheet `BrtBeginListParts`
+  and relationships. Tables covering the sheet's AutoFilter range suppress
+  the duplicate sheet-level filter. Totals rows infer sum/label/custom from
+  the cells or use `TotalsRowFunctions`; XLSB refuses custom totals formulas
+  with `UnsupportedFeatureException` until the BIFF12 formula compiler
+  (tested in Excel COM for `.xlsx` and `.xlsb`).
 - Rich text cells: `CellRichText`, `TextBlock` and `InlineFont` (rich runs with
   bold/italic/underline/strike/size/color/name/vertAlign/family/charset/
   scheme/outline/shadow/condense/extend). XLSX writes `<r>` runs inline or in

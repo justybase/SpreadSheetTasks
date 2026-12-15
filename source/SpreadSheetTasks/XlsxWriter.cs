@@ -19,6 +19,9 @@ namespace SpreadSheetTasks
         internal static readonly string[] _letters;
         private readonly bool _useScharedStrings;
         private readonly Dictionary<int, List<(string Reference, Hyperlink Link)>> _sheetHyperlinks = [];
+        private readonly Dictionary<int, string> _tablesXml = [];
+        private readonly Dictionary<int, List<int>> _sheetTableIds = [];
+        private List<TableWriteState>? _activeTables;
         private int? _hyperlinkStyleXf;
 
         private const double _dateTimeWidth = 16.0;
@@ -620,7 +623,8 @@ namespace SpreadSheetTasks
                 return string.Empty;
             var builder = new StringBuilder();
             builder.Append("<hyperlinks>");
-            int relId = 0;
+            int tableCount = _sheetTableIds.TryGetValue(sheetCnt, out var tableIds) ? tableIds.Count : 0;
+            int relId = tableCount;
             foreach (var (reference, link) in links)
             {
                 builder.Append("<hyperlink ref=\"").Append(reference).Append('"');
@@ -659,6 +663,78 @@ namespace SpreadSheetTasks
             builder.Append("</mergeCells>");
             return builder.ToString();
         }
+
+        private void BeginSheetTables()
+        {
+            _activeTables = null;
+            ExcelTable[] tables = _activeSheetOptions?.Tables ?? [];
+            if (tables.Length == 0)
+            {
+                return;
+            }
+
+            var states = new List<TableWriteState>(tables.Length);
+            var ids = new List<int>(tables.Length);
+            foreach (ExcelTable table in tables)
+            {
+                var state = new TableWriteState(table, _nextTableId++);
+                _tableNames.Add(table.DisplayName);
+                states.Add(state);
+                ids.Add(state.Id);
+            }
+            _activeTables = states;
+            _sheetTableIds[sheetCnt] = ids;
+        }
+
+        private void CaptureTableRow(int absoluteRow, int startingColumn, int columnCount)
+        {
+            if (_activeTables is not { Count: > 0 })
+            {
+                return;
+            }
+            try
+            {
+                foreach (TableWriteState state in _activeTables)
+                {
+                    state.CaptureRow(absoluteRow, startingColumn, columnCount, column => _dataColReader.GetValue(column));
+                }
+            }
+            catch
+            {
+                MarkAborted();
+                throw;
+            }
+        }
+
+        private void FinalizeActiveTables()
+        {
+            if (_activeTables is not { Count: > 0 })
+            {
+                return;
+            }
+            foreach (TableWriteState state in _activeTables)
+            {
+                string[] names = state.ResolveColumnNames();
+                var totals = state.ResolveTotalsChoices();
+                _tablesXml[state.Id] = TableRules.BuildTableXml(state.Table, state.Id, names, totals);
+            }
+        }
+
+        private string BuildTablePartsXml()
+        {
+            if (!_sheetTableIds.TryGetValue(sheetCnt, out var ids) || ids.Count == 0)
+            {
+                return string.Empty;
+            }
+            var builder = new StringBuilder();
+            builder.Append("<tableParts count=\"").Append(ids.Count).Append("\">");
+            for (int i = 0; i < ids.Count; i++)
+            {
+                builder.Append("<tablePart r:id=\"rId").Append(i + 1).Append("\"/>");
+            }
+            builder.Append("</tableParts>");
+            return builder.ToString();
+        }
         private int WriteSheet(StreamWriter sheetWritter, int startingRow, int startingColumn, bool doAutofilter = false)
         {
             _currentStartingColumn = startingColumn;
@@ -674,6 +750,7 @@ namespace SpreadSheetTasks
 
             typesArray = new int[ColumnCount];
             _newTypes = new TypeCode[ColumnCount];
+            BeginSheetTables();
 
             if (_inMemoryMode)
             {
@@ -787,6 +864,7 @@ namespace SpreadSheetTasks
                 }
 
                 int absoluteRow = startingRow + rowNum;
+                CaptureTableRow(absoluteRow, startingColumn, ColumnCount);
                 string rowAttributes = BuildRowAttributes(absoluteRow);
                 if (startingRow != 0 || rowAttributes.Length > 0)
                 {
@@ -839,14 +917,31 @@ namespace SpreadSheetTasks
             if (doAutofilter)
             {
                 int filterFirstRow = startingRow + (_areHeaders ? CurrentHeaderRows : 1);
-                (string name, string pathInArchive, string pathOnDisc, bool isHidden, string nameInArchive, int sheetId, string _) = this._sheetList[^1];
-                this._sheetList[^1] = (name, pathInArchive, pathOnDisc, isHidden, nameInArchive, sheetId, $"{name}!${_letters[startingColumn]}${filterFirstRow}:${_letters[ColumnCount - 1 + startingColumn]}${rowNum + startingRow}");
+                int filterLastRow = rowNum + startingRow;
+                int filterLastColumn = ColumnCount - 1 + startingColumn;
+                if (!TableRules.IsTableRange(_activeTables, startingColumn, filterFirstRow - 1, filterLastColumn, filterLastRow - 1))
+                {
+                    (string name, string pathInArchive, string pathOnDisc, bool isHidden, string nameInArchive, int sheetId, string _) = this._sheetList[^1];
+                    this._sheetList[^1] = (name, pathInArchive, pathOnDisc, isHidden, nameInArchive, sheetId, $"{name}!${_letters[startingColumn]}${filterFirstRow}:${_letters[filterLastColumn]}${filterLastRow}");
 
-                sheetWritter.Write($"<autoFilter ref=\"{_letters[startingColumn]}{filterFirstRow}:{_letters[ColumnCount - 1 + startingColumn]}{rowNum + startingRow}\"/>");
+                    sheetWritter.Write($"<autoFilter ref=\"{_letters[startingColumn]}{filterFirstRow}:{_letters[filterLastColumn]}{filterLastRow}\"/>");
+                }
             }
             sheetWritter.Write(BuildMergeCellsXml());
             sheetWritter.Write(BuildHyperlinksXml());
-            sheetWritter.Write("<pageMargins left=\"0.7\" right=\"0.7\" top=\"0.75\" bottom=\"0.75\" header=\"0.3\" footer=\"0.3\"/></worksheet>");
+            try
+            {
+                FinalizeActiveTables();
+            }
+            catch
+            {
+                MarkAborted();
+                throw;
+            }
+            sheetWritter.Write("<pageMargins left=\"0.7\" right=\"0.7\" top=\"0.75\" bottom=\"0.75\" header=\"0.3\" footer=\"0.3\"/>");
+            sheetWritter.Write(BuildTablePartsXml());
+            sheetWritter.Write("</worksheet>");
+            _activeTables = null;
 
             //System.NotSupportedException: 'This stream from ZipArchiveEntry does not support seeking.'
             if (!_inMemoryMode)
@@ -1536,22 +1631,45 @@ namespace SpreadSheetTasks
             return bang > 0 ? location[..bang] : null;
         }
 
-        private void WriteHyperlinkRels()
+        private void WriteSheetRels()
         {
-            foreach (var (sheetIndex, links) in _sheetHyperlinks)
+            var sheetIndexes = new SortedSet<int>();
+            foreach (int sheetIndex in _sheetHyperlinks.Keys)
+                sheetIndexes.Add(sheetIndex);
+            foreach (int sheetIndex in _sheetTableIds.Keys)
+                sheetIndexes.Add(sheetIndex);
+            foreach (int sheetIndex in sheetIndexes)
             {
-                var external = links.Where(entry => !entry.Link.IsInternal).ToList();
-                if (external.Count == 0)
+                List<int>? tableIds = _sheetTableIds.TryGetValue(sheetIndex, out var ids) ? ids : null;
+                List<(string Reference, Hyperlink Link)>? external = null;
+                if (_sheetHyperlinks.TryGetValue(sheetIndex, out var links))
+                {
+                    external = links.Where(entry => !entry.Link.IsInternal).ToList();
+                }
+                bool hasTables = tableIds is { Count: > 0 };
+                bool hasLinks = external is { Count: > 0 };
+                if (!hasTables && !hasLinks)
                     continue;
                 string archiveName = _sheetList[sheetIndex].nameInArchive;
                 var entry = _excelArchiveFile.CreateEntry($"xl/worksheets/_rels/{archiveName}.xml.rels");
                 using var writer = new FormattingStreamWriter(entry.Open(), CultureInfo.InvariantCulture.NumberFormat);
                 writer.Write("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">");
                 int relId = 0;
-                foreach (var (_, link) in external)
+                if (hasTables)
                 {
-                    relId++;
-                    writer.Write($"<Relationship Id=\"rId{relId}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"{EscapeXmlAttribute(link.Target)}\" TargetMode=\"External\"/>");
+                    foreach (int tableId in tableIds!)
+                    {
+                        relId++;
+                        writer.Write($"<Relationship Id=\"rId{relId}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/table\" Target=\"../tables/table{tableId}.xml\"/>");
+                    }
+                }
+                if (hasLinks)
+                {
+                    foreach (var (_, link) in external!)
+                    {
+                        relId++;
+                        writer.Write($"<Relationship Id=\"rId{relId}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"{EscapeXmlAttribute(link.Target)}\" TargetMode=\"External\"/>");
+                    }
                 }
                 writer.Write("</Relationships>");
             }
@@ -1561,7 +1679,7 @@ namespace SpreadSheetTasks
         internal override void FinalizeFile()
         {
             ValidateHyperlinkTargets();
-            WriteHyperlinkRels();
+            WriteSheetRels();
 
             var e1 = _excelArchiveFile.CreateEntry("[Content_Types].xml");
 
@@ -1590,6 +1708,10 @@ namespace SpreadSheetTasks
                 foreach (var (_, _, _, _, nameInArchive, _, _) in _sheetList)
                 {
                     writer.Write($"<Override PartName=\"/xl/worksheets/{nameInArchive}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>");
+                }
+                foreach (int tableId in _tablesXml.Keys.OrderBy(id => id))
+                {
+                    writer.Write($"<Override PartName=\"/xl/tables/table{tableId}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml\"/>");
                 }
                 if (_useScharedStrings)
                 {
@@ -1863,6 +1985,13 @@ namespace SpreadSheetTasks
                 writer.Write("defaultPivotStyle=\"PivotStyleLight16\"/></styleSheet>");
             }
 
+            foreach (var (tableId, tableXml) in _tablesXml.OrderBy(entry => entry.Key))
+            {
+                var tableEntry = _excelArchiveFile.CreateEntry($"xl/tables/table{tableId}.xml");
+                using var tableWriter = new StreamWriter(tableEntry.Open(), new UTF8Encoding(false));
+                tableWriter.Write(tableXml);
+            }
+
             if (_useScharedStrings)
             {
                 var entry = _excelArchiveFile.CreateEntry("xl/sharedStrings.xml");
@@ -1943,6 +2072,11 @@ namespace SpreadSheetTasks
 
         public override void Dispose()
         {
+            if (_aborted)
+            {
+                CleanupAbortedWriter();
+                return;
+            }
             this.Save();
         }
 

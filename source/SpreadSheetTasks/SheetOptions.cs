@@ -94,6 +94,13 @@ public sealed class SheetOptions
     /// given as zero-based indexes or letters (e.g. <c>new Group("D", "F")</c>).
     /// </summary>
     public IReadOnlyList<Group>? ColumnGroups { get; init; }
+
+    /// <summary>
+    /// Excel tables (ListObjects) over ranges of the written sheet. Each table
+    /// is validated against its header cells as the rows are written; table
+    /// names must be unique in the workbook (ignoring case).
+    /// </summary>
+    public IReadOnlyList<ExcelTable>? Tables { get; init; }
 }
 
 /// <summary>Validated, format-independent form of <see cref="SheetOptions"/>.</summary>
@@ -107,6 +114,7 @@ internal sealed class ResolvedSheetOptions
     public required Dictionary<int, double> RowHeights { get; init; }
     public OutlineIndex? RowOutline { get; init; }
     public OutlineIndex? ColumnOutline { get; init; }
+    public required ExcelTable[] Tables { get; init; }
     public (int XSplit, int YSplit, string TopLeftCell, string ActivePane)? Freeze { get; init; }
     public string? TabColorRgb { get; init; }
 
@@ -232,6 +240,17 @@ internal sealed class ResolvedSheetOptions
             hiddenColumns.UnionWith(columnOutline.HiddenIndices());
         }
 
+        ExcelTable[] tables = [];
+        if (options.Tables is not null)
+        {
+            tables = new ExcelTable[options.Tables.Count];
+            for (int i = 0; i < tables.Length; i++)
+            {
+                tables[i] = options.Tables[i]
+                    ?? throw new ArgumentException("Tables cannot contain null entries.", nameof(options.Tables));
+            }
+        }
+
         return new ResolvedSheetOptions
         {
             Source = options,
@@ -242,6 +261,7 @@ internal sealed class ResolvedSheetOptions
             RowHeights = rowHeights,
             RowOutline = rowOutline,
             ColumnOutline = columnOutline,
+            Tables = tables,
             Freeze = freeze,
             TabColorRgb = tabColor is null ? null : "FF" + tabColor,
         };

@@ -11,6 +11,7 @@
    - [Write with per-cell formatting (FormattedCell\[\]\[\])](#write-with-per-cell-formatting-formattedcell)
    - [Cell styles](#cell-styles)
    - [Sheet options](#sheet-options)
+   - [Excel tables](#excel-tables)
    - [Formulas](#formulas)
    - [Rich text](#rich-text)
    - [Multi-sheet write](#multi-sheet-write)
@@ -317,6 +318,46 @@ writer.WriteSheet(new object?[][]
     ColumnGroups = [new Group("D", "F")],
 });
 ```
+
+### Excel tables
+
+Pass `ExcelTable` objects in `SheetOptions.Tables` to turn written ranges
+into Excel tables (ListObjects) with filters, banded styles and optional
+totals rows. Both `XlsxWriter` and `XlsbWriter` are supported. Header cells
+must hold text and match the column names (ignoring case); the table name
+must be unique in the workbook and may not look like a cell reference such
+as `T1`. A bad header fails the write and nothing is published.
+
+```csharp
+using SpreadSheetTasks;
+
+using var writer = new XlsxWriter("table.xlsx"); // works the same with XlsbWriter
+writer.AddSheet("Data");
+writer.WriteSheet(new object?[][]
+{
+    new object?[] { "Region", "Sales" },
+    new object?[] { "North", 120 },
+    new object?[] { "South", 90 },
+    new object?[] { "Total", 210 },
+}, new SheetOptions
+{
+    Tables =
+    [
+        new ExcelTable("Sales", "A1:B4", totalsRow: true,
+            totalsRowFunctions: ["label", "sum"],
+            styleName: "TableStyleMedium2"),
+    ],
+}, headers: false);
+```
+
+Columns are taken from the header cells unless `Columns` is supplied. A
+totals row uses the last row of the range: text becomes a label, a number
+becomes `sum` and a formula becomes `custom`, or give explicit
+`TotalsRowFunctions` (`none`, `average`, `count`, `countNums`, `max`,
+`min`, `sum`, `stdDev`, `var`, `custom`, `label`). A table covering the same
+range as `AutoFilter` replaces the sheet-level filter. Headerless tables use
+`headerRow: false`. XLSB refuses `custom` totals formulas with
+`UnsupportedFeatureException` until the BIFF12 formula compiler lands.
 
 ### Formulas
 

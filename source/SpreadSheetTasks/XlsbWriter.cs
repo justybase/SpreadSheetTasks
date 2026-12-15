@@ -329,6 +329,9 @@ namespace SpreadSheetTasks
         }
 
         private List<FilterData> _filteredDict;
+        private readonly Dictionary<int, byte[]> _tablesBin = [];
+        private readonly Dictionary<int, List<(int TableId, string RelId)>> _sheetTables = [];
+        private List<TableWriteState>? _activeTables;
 
         public override void WriteSheet(IDataReader dataReader, Boolean headers = true, int maxRows = -1, int startingRow = 0, int startingColumn = 0, bool doAutofilter = false)
         {
@@ -403,6 +406,8 @@ namespace SpreadSheetTasks
             {
                 _sheet1Bytes[54] = 0x9C; // only first is selected
             }
+            int sheetId = _sheetList[sheetCnt - 1].sheetId;
+            BeginSheetTables(sheetId);
             var newEntry = _excelArchiveFile.CreateEntry(_sheetList[sheetCnt - 1].pathInArchive);
             _stream = new BufferedStream(newEntry.Open(), 65_536);
             try
@@ -428,6 +433,7 @@ namespace SpreadSheetTasks
                     }
 
                     int absoluteRow = writtenRowNum + startingRow;
+                    CaptureTableRow(absoluteRow, startingColumn, _columnCount);
                     GetRowHeaderOptions(absoluteRow, out bool rowHidden, out int? rowHeightTwips, out int rowOutlineLevel, out bool rowCollapsed);
                     InitRow(absoluteRow, rowHidden, rowHeightTwips, rowOutlineLevel, rowCollapsed);
                     Dictionary<int, CellStyle>? rowStyles = GetRowStyles(rowNum, startingRow, startingColumn, _columnCount);
@@ -452,33 +458,53 @@ namespace SpreadSheetTasks
                     }
                 }
 
+                try
+                {
+                    FinalizeActiveTables();
+                }
+                catch
+                {
+                    MarkAborted();
+                    throw;
+                }
                 FlushRowBuffer();
                 _stream.Write(_sheet1Bytes[218..290].AsSpan());
 
                 if (doAutofilter)
                 {
                     int filterStartRow = startingRow + (_areHeaders ? CurrentHeaderRows - 1 : 0);
-                    Span<byte> buff = stackalloc byte[8];
-                    _stream.Write(_autoFilterStartBytes);
-                    Int32ToSpecificBuffer(buff, filterStartRow, 0);
-                    Int32ToSpecificBuffer(buff, startingRow + _rowsCount, 4);
-                    _stream.Write(buff);
-                    Int32ToSpecificBuffer(buff, startingColumn, 0);
-                    Int32ToSpecificBuffer(buff, startingColumn + _columnCount - 1, 4);
-                    _stream.Write(buff);
-                    _stream.Write(_autoFilterEndBytes);
-
-                   _filteredDict.Add(new FilterData()
+                    int filterEndRow = startingRow + _rowsCount;
+                    int filterEndColumn = startingColumn + _columnCount - 1;
+                    if (!TableRules.IsTableRange(_activeTables, startingColumn, filterStartRow, filterEndColumn, filterEndRow))
                     {
-                       SheetIndex = (byte)(_sheetList.Count - 1),
-                        StartColumn = startingColumn,
-                        EndColumn = startingColumn + _columnCount - 1,
-                        StartRow = filterStartRow,
-                        EndRow = startingRow + _rowsCount,
-                    });
+                        Span<byte> buff = stackalloc byte[8];
+                        _stream.Write(_autoFilterStartBytes);
+                        Int32ToSpecificBuffer(buff, filterStartRow, 0);
+                        Int32ToSpecificBuffer(buff, filterEndRow, 4);
+                        _stream.Write(buff);
+                        Int32ToSpecificBuffer(buff, startingColumn, 0);
+                        Int32ToSpecificBuffer(buff, filterEndColumn, 4);
+                        _stream.Write(buff);
+                        _stream.Write(_autoFilterEndBytes);
+
+                        _filteredDict.Add(new FilterData()
+                        {
+                            SheetIndex = (byte)(_sheetList.Count - 1),
+                            StartColumn = startingColumn,
+                            EndColumn = filterEndColumn,
+                            StartRow = filterStartRow,
+                            EndRow = filterEndRow,
+                        });
+                    }
                 }
 
-                _stream.Write(_sheet1Bytes[290..].AsSpan());
+                _stream.Write(_sheet1Bytes[290..346].AsSpan());
+                if (_sheetTables.TryGetValue(sheetId, out var sheetTables) && sheetTables.Count > 0)
+                {
+                    WriteListParts(_stream, sheetTables.Select(entry => entry.RelId).ToList());
+                }
+                _stream.Write(_sheet1Bytes[346..].AsSpan());
+                _activeTables = null;
 
                 //stream.Write(new byte[] 
                 //{ 
@@ -849,8 +875,192 @@ namespace SpreadSheetTasks
 
         public override void Dispose()
         {
+            if (_aborted)
+            {
+                CleanupAbortedWriter();
+                return;
+            }
             DoOnCompress();
             Save();
+        }
+
+        private void BeginSheetTables(int sheetId)
+        {
+            _activeTables = null;
+            ExcelTable[] tables = _activeSheetOptions?.Tables ?? [];
+            if (tables.Length == 0)
+            {
+                return;
+            }
+            var states = new List<TableWriteState>(tables.Length);
+            var entries = new List<(int TableId, string RelId)>(tables.Length);
+            foreach (ExcelTable table in tables)
+            {
+                var state = new TableWriteState(table, _nextTableId++);
+                _tableNames.Add(table.DisplayName);
+                states.Add(state);
+                entries.Add((state.Id, $"rId{1 + entries.Count + 1}"));
+            }
+            _activeTables = states;
+            _sheetTables[sheetId] = entries;
+        }
+
+        private void CaptureTableRow(int absoluteRow, int startingColumn, int columnCount)
+        {
+            if (_activeTables is not { Count: > 0 })
+            {
+                return;
+            }
+            try
+            {
+                foreach (TableWriteState state in _activeTables)
+                {
+                    state.CaptureRow(absoluteRow, startingColumn, columnCount, column => _dataColReader.GetValue(column));
+                }
+            }
+            catch
+            {
+                MarkAborted();
+                throw;
+            }
+        }
+
+        private void FinalizeActiveTables()
+        {
+            if (_activeTables is not { Count: > 0 })
+            {
+                return;
+            }
+            foreach (TableWriteState state in _activeTables)
+            {
+                string[] names = state.ResolveColumnNames();
+                var totals = state.ResolveTotalsChoices();
+                _tablesBin[state.Id] = BuildTableBin(state, names, totals);
+            }
+        }
+
+        private static int TotalsIlta(string function) => function switch
+        {
+            "average" => 1,
+            "count" => 2,
+            "countNums" => 3,
+            "max" => 4,
+            "min" => 5,
+            "sum" => 6,
+            "stdDev" => 7,
+            "var" => 8,
+            "custom" => 9,
+            _ => 0,
+        };
+
+        private static byte[] BuildTableBin(
+            TableWriteState state,
+            string[] names,
+            (string Function, string? Label, string? Formula)[] totals)
+        {
+            ExcelTable table = state.Table;
+            TableBounds bounds = state.Bounds;
+            int tableId = state.Id;
+            using var output = new MemoryStream();
+
+            output.Write(TableRules.Acuid($"{tableId}:{table.DisplayName}"));
+
+            using (var payload = new MemoryStream())
+            using (var payloadWriter = new BinaryWriter(payload, Encoding.UTF8, leaveOpen: true))
+            {
+                payload.Write(TableRules.Rfx(bounds.FirstColumn, bounds.FirstRow, bounds.LastColumn, bounds.LastRow));
+                payloadWriter.Write(0u); // lt = LTRANGE
+                payloadWriter.Write((uint)tableId);
+                payloadWriter.Write(table.HeaderRow ? 1u : 0u);
+                payloadWriter.Write(table.TotalsRow ? 1u : 0u);
+                payloadWriter.Write(table.TotalsRow ? 1u : 0u); // fShowTotals
+                for (int i = 0; i < 6; i++)
+                {
+                    payloadWriter.Write(-1);
+                }
+                payloadWriter.Write(0u); // dwConnID
+                payloadWriter.Write(TableRules.NullableWideString(table.DisplayName));
+                payloadWriter.Write(TableRules.NullableWideString(table.DisplayName));
+                payloadWriter.Write(0u); // stComment empty
+                for (int i = 0; i < 3; i++)
+                {
+                    payloadWriter.Write(TableRules.NullableWideString(null));
+                }
+                TableRules.WriteBrtRecord(output, 0x157, payload.ToArray());
+            }
+
+            output.Write(TableRules.Acuid($"{tableId}:{table.DisplayName}:list"));
+            if (table.HeaderRow)
+            {
+                int filterLastRow = table.TotalsRow ? bounds.LastRow - 1 : bounds.LastRow;
+                TableRules.WriteBrtRecord(output, 0xA1,
+                    TableRules.Rfx(bounds.FirstColumn, bounds.FirstRow, bounds.LastColumn, filterLastRow));
+                TableRules.WriteBrtRecord(output, 0xA2, Array.Empty<byte>());
+            }
+
+            TableRules.WriteBrtRecord(output, 0x159, BitConverter.GetBytes((uint)names.Length));
+            for (int i = 0; i < names.Length; i++)
+            {
+                int index = i + 1;
+                output.Write(TableRules.Acuid($"{tableId}:{table.DisplayName}:{index}"));
+                (string Function, string? Label, string? Formula) choice =
+                    i < totals.Length ? totals[i] : ("none", null, null);
+                int ilta = TotalsIlta(choice.Function);
+                if (ilta == 9)
+                {
+                    throw new UnsupportedFeatureException(
+                        $"Table '{table.DisplayName}': custom totals formulas are not supported for XLSB output yet " +
+                        "(the BIFF12 formula compiler is planned); write XLSX, or use a built-in totals function.");
+                }
+                using var columnPayload = new MemoryStream();
+                using (var columnWriter = new BinaryWriter(columnPayload, Encoding.UTF8, leaveOpen: true))
+                {
+                    columnWriter.Write((uint)index);
+                    columnWriter.Write((uint)ilta);
+                    for (int j = 0; j < 3; j++)
+                    {
+                        columnWriter.Write(-1);
+                    }
+                    columnWriter.Write(0u); // idqsif
+                    columnWriter.Write(TableRules.NullableWideString(null));
+                    columnWriter.Write(TableRules.NullableWideString(names[i]));
+                    columnWriter.Write(TableRules.NullableWideString(choice.Function == "label" || choice.Function == "none" ? choice.Label : null));
+                    for (int j = 0; j < 3; j++)
+                    {
+                        columnWriter.Write(TableRules.NullableWideString(null));
+                    }
+                }
+                TableRules.WriteBrtRecord(output, 0x15B, columnPayload.ToArray());
+                TableRules.WriteBrtRecord(output, 0x15C, Array.Empty<byte>());
+            }
+            TableRules.WriteBrtRecord(output, 0x15A, Array.Empty<byte>());
+
+            ushort flags = 0;
+            if (table.ShowFirstColumn) flags |= 0x01;
+            if (table.ShowLastColumn) flags |= 0x02;
+            if (table.ShowRowStripes) flags |= 0x04;
+            if (table.ShowColumnStripes) flags |= 0x08;
+            using (var stylePayload = new MemoryStream())
+            {
+                stylePayload.Write(BitConverter.GetBytes(flags));
+                stylePayload.Write(TableRules.NullableWideString(table.StyleName));
+                TableRules.WriteBrtRecord(output, 0x201, stylePayload.ToArray());
+            }
+            TableRules.WriteBrtRecord(output, 0x158, Array.Empty<byte>());
+            return output.ToArray();
+        }
+
+        private static void WriteListParts(Stream stream, IReadOnlyList<string> relIds)
+        {
+            using var buffer = new MemoryStream();
+            TableRules.WriteBrtRecord(buffer, 0x294, BitConverter.GetBytes((uint)relIds.Count));
+            foreach (string relId in relIds)
+            {
+                TableRules.WriteBrtRecord(buffer, 0x295, TableRules.NullableWideString(relId));
+            }
+            TableRules.WriteBrtRecord(buffer, 0x296, Array.Empty<byte>());
+            byte[] bytes = buffer.ToArray();
+            stream.Write(bytes, 0, bytes.Length);
         }
 
         private void WriteColsWidth()
@@ -1886,6 +2096,12 @@ namespace SpreadSheetTasks
         internal override void FinalizeFile()
         {
             SaveSst();
+            foreach (var (tableId, tableBin) in _tablesBin.OrderBy(entry => entry.Key))
+            {
+                var tableEntry = _excelArchiveFile.CreateEntry($"xl/tables/table{tableId}.bin");
+                using var tableStream = tableEntry.Open();
+                tableStream.Write(tableBin, 0, tableBin.Length);
+            }
             var newEntry = _excelArchiveFile.CreateEntry(@"xl/styles.bin");
             using (var str = newEntry.Open())
             {
@@ -1970,6 +2186,10 @@ namespace SpreadSheetTasks
                     sw.Write(@"<Override PartName=""/xl/sharedStrings.bin"" ContentType=""application/vnd.ms-excel.sharedStrings""/>");
                 }
                 sw.Write(@"<Override PartName=""/xl/theme/theme1.xml"" ContentType=""application/vnd.openxmlformats-officedocument.theme+xml""/>");
+                foreach (int tableId in _tablesBin.Keys.OrderBy(id => id))
+                {
+                    sw.Write($@"<Override PartName=""/xl/tables/table{tableId}.bin"" ContentType=""application/vnd.ms-excel.table""/>");
+                }
 
                 if (HasDocumentProperties)
                 {
@@ -2108,6 +2328,13 @@ namespace SpreadSheetTasks
                 sw.WriteLine(@"<?xml version=""1.0"" encoding=""UTF-8"" standalone=""yes""?>");
                 sw.Write(@"<Relationships xmlns=""http://schemas.openxmlformats.org/package/2006/relationships"">");
                 sw.Write($@"<Relationship Id=""rId1"" Type=""http://schemas.microsoft.com/office/2006/relationships/xlBinaryIndex"" Target=""binaryIndex{sheetId}.bin""/>");
+                if (_sheetTables.TryGetValue(sheetId, out var sheetTables))
+                {
+                    foreach (var (tableId, relId) in sheetTables)
+                    {
+                        sw.Write($@"<Relationship Id=""{relId}"" Type=""http://schemas.openxmlformats.org/officeDocument/2006/relationships/table"" Target=""../tables/table{tableId}.bin""/>");
+                    }
+                }
                 sw.Write(@"</Relationships>");
             }
 
@@ -2174,7 +2401,7 @@ namespace SpreadSheetTasks
         {
             int? filteredDictIntemsCnt = _filteredDict?.Count;
             //temportary fix for https://github.com/KrzysztofDusko/SpreadSheetTasks/issues/2
-            if (_autofilterIsOn && filteredDictIntemsCnt >= 0 && (0x80 + (filteredDictIntemsCnt - 21) * 0x0c) <= Byte.MaxValue)
+            if (_autofilterIsOn && filteredDictIntemsCnt is > 0 && (0x80 + (filteredDictIntemsCnt.Value - 21) * 0x0c) <= Byte.MaxValue)
             {
                 sw.Write(_magicFilterExcel2016Fix0);
                 if (filteredDictIntemsCnt <= 10)

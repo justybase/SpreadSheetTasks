@@ -38,6 +38,11 @@ namespace SpreadSheetTasks
         internal List<StyleRange>? _styleRanges;
         internal CellStyle? _headerStyle;
         internal ResolvedSheetOptions? _activeSheetOptions;
+        internal int _nextTableId = 1;
+        internal readonly HashSet<string> _tableNames = new(StringComparer.OrdinalIgnoreCase);
+        internal bool _aborted;
+
+        internal void MarkAborted() => _aborted = true;
 
         /// <summary>Number of leading rows treated as the header for the sheet being written.</summary>
         internal int CurrentHeaderRows => _activeSheetOptions?.Source.HeaderRows ?? 1;
@@ -161,9 +166,28 @@ namespace SpreadSheetTasks
         internal void SetSheetOptions(SheetOptions options)
         {
             var resolved = ResolvedSheetOptions.Resolve(options);
+            ValidateTableNames(resolved.Tables);
             EnsureSheetOptionsSupported(resolved);
             _activeSheetOptions = resolved;
             SetStyles(options.HeaderStyle, options.Styles);
+        }
+
+        private void ValidateTableNames(ExcelTable[] tables)
+        {
+            if (tables.Length == 0)
+            {
+                return;
+            }
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (ExcelTable table in tables)
+            {
+                if (!seen.Add(table.DisplayName) || _tableNames.Contains(table.DisplayName))
+                {
+                    throw new ArgumentException(
+                        $"Table name '{table.DisplayName}' already exists in this workbook; Excel ignores case.",
+                        nameof(SheetOptions.Tables));
+                }
+            }
         }
 
         internal void ClearSheetOptions()
@@ -974,6 +998,18 @@ namespace SpreadSheetTasks
             _publishTargetPath = null;
         }
 
+        /// <summary>Releases archive/stream resources of a failed writer without publishing anything.</summary>
+        internal void CleanupAbortedWriter()
+        {
+            try { _excelArchiveFile?.Dispose(); } catch { }
+            if (!_excelStreamWasProvided)
+            {
+                try { _newExcelFileStream?.Dispose(); } catch { }
+            }
+            DiscardStagedFile();
+            _disposed = true;
+        }
+
         /// <summary>
         /// Finalizes the workbook and writes it to the underlying stream/path.
         /// Throws <see cref="ObjectDisposedException"/> if called after a previous successful <see cref="Save"/>.
@@ -982,6 +1018,11 @@ namespace SpreadSheetTasks
         public virtual void Save()
         {
             if (_disposed) throw new ObjectDisposedException(nameof(ExcelWriter));
+            if (_aborted)
+            {
+                CleanupAbortedWriter();
+                throw new InvalidOperationException("The workbook cannot be saved because an earlier write failed.");
+            }
             try
             {
                 FinalizeFile();

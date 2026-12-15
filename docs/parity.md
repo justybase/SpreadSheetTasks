@@ -66,7 +66,7 @@ Status levels:
 
 | Feature | XLSX | XLSB | Notes |
 |---|---|---|---|
-| Excel tables (ListObject) | L0 | L0 | Planned (Faza 2). |
+| Excel tables (ListObject) | L1 | L1 | Implemented (Faza 2): `ExcelTable` passed in `SheetOptions.Tables`. Header column names come from the header cells (or explicit `Columns`, compared ignoring case), validated against null/non-text/duplicate headers and refused before publication on mismatch; table names are unique workbook-wide ignoring case and may not read as cell references. XLSX writes `xl/tables/tableN.xml`, per-sheet `<tableParts>` and table relationships (ordered before hyperlink rels), content-type overrides and suppress the sheet AutoFilter when a table covers its exact range. XLSB writes `xl/tables/tableN.bin` (`BrtBeginList`, `BrtBeginAFilter`, `BrtBeginListCol`, `BrtTableStyleClient`, `BrtEndList` with `ACUID` wrappers), `BrtBeginListParts` in the sheet, table relationships after `binaryIndex` and content-type overrides. Totals rows are inferred from the cells (text label, number sum, formula custom) or set explicitly via `TotalsRowFunctions`; XLSX writes `totalsRowFunction`/`totalsRowLabel`/`totalsRowFormula`; XLSB writes the matching `ilta`/label metadata and refuses `custom` totals formulas with `UnsupportedFeatureException` until the BIFF12 compiler (Faza 3). Excel COM confirms tables, ranges, header names, styles and totals rows open in `.xlsx` and `.xlsb`. |
 | Conditional formatting (all rule families) | L0 | L0 | Planned (Faza 2). |
 | Data validation | L0 | L0 | Planned (Faza 2). |
 | Images | L0 | L0 | Planned (Faza 2), shared drawing registry. |
