@@ -3548,6 +3548,109 @@ public sealed class XlsxUpdater : IDisposable
         }
     }
 
+    private (XmlDocument Document, XmlElement Root) LoadStylesDocument()
+    {
+        if (_stylesPath is null || _package.TryGetPart(_stylesPath) is null)
+            throw new InvalidDataException("XlsxUpdater: the workbook has no styles part.");
+        XmlDocument document = UpdaterXmlUtils.LoadDocument(_package.GetPart(_stylesPath));
+        XmlElement root = document.DocumentElement
+            ?? throw new InvalidDataException("XlsxUpdater: the styles part has no root element.");
+        return (document, root);
+    }
+
+    private static XmlElement EnsureStylesContainer(XmlDocument document, XmlElement root, string name, string? beforeName)
+    {
+        XmlElement? container = UpdaterXmlUtils.FirstDescendant(root, name);
+        if (container is not null)
+            return container;
+        XmlElement created = document.CreateElement(name, root.NamespaceURI);
+        XmlElement? before = beforeName is null ? null : UpdaterXmlUtils.FirstDescendant(root, beforeName);
+        before ??= UpdaterXmlUtils.FirstDescendant(root, "tableStyles");
+        if (before is not null)
+            root.InsertBefore(created, before);
+        else
+            root.AppendChild(created);
+        return created;
+    }
+
+    private static void AppendStylesXml(XmlDocument document, XmlElement root, XmlElement container, string xml)
+    {
+        if (!string.IsNullOrEmpty(root.NamespaceURI))
+        {
+            int gt = xml.IndexOf('>');
+            if (gt >= 0)
+            {
+                int insert = gt;
+                if (gt > 0 && xml[gt - 1] == '/')
+                    insert = gt - 1;
+                else
+                {
+                    int space = xml.IndexOf(' ');
+                    if (space > 0 && space < gt)
+                        insert = space;
+                }
+                xml = xml[..insert] + $" xmlns=\"{root.NamespaceURI}\"" + xml[insert..];
+            }
+        }
+        var fragment = document.CreateDocumentFragment();
+        fragment.InnerXml = xml;
+        container.AppendChild(fragment);
+    }
+
+    private static void BumpStylesCount(XmlElement container)
+    {
+        int count = 0;
+        foreach (XmlNode child in container.ChildNodes)
+        {
+            if (child is XmlElement)
+                count++;
+        }
+        UpdaterXmlUtils.SetAttribute(container, "count", count.ToString(CultureInfo.InvariantCulture));
+    }
+
+    private static string NormalizeStylesXml(string xml)
+        => Regex.Replace(xml.Trim(), @">\s+<", "><", RegexOptions.CultureInvariant);
+
+    private static int RegisterStylesComponent(XmlDocument document, XmlElement root, string containerName, string childName, string beforeName, string xml)
+    {
+        XmlElement container = EnsureStylesContainer(document, root, containerName, beforeName);
+        string wanted = NormalizeStylesXml(xml);
+        int index = 0;
+        foreach (XmlNode child in container.ChildNodes)
+        {
+            if (child is not XmlElement element || element.LocalName != childName)
+                continue;
+            if (NormalizeStylesXml(element.OuterXml) == wanted)
+                return index;
+            index++;
+        }
+        AppendStylesXml(document, root, container, xml);
+        BumpStylesCount(container);
+        return index;
+    }
+
+    private static int RegisterStylesNumberFormat(XmlDocument document, XmlElement root, string? format)
+    {
+        if (string.IsNullOrEmpty(format) || string.Equals(format, "General", StringComparison.OrdinalIgnoreCase))
+            return 0;
+        XmlElement numFmts = EnsureStylesContainer(document, root, "numFmts", "fonts");
+        int nextId = 164;
+        int? found = null;
+        foreach (XmlElement existing in UpdaterXmlUtils.Descendants(numFmts, "numFmt"))
+        {
+            int id = int.TryParse(UpdaterXmlUtils.GetAttribute(existing, "numFmtId"), NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed) ? parsed : 0;
+            nextId = Math.Max(nextId, id + 1);
+            if (string.Equals(UpdaterXmlUtils.GetAttribute(existing, "formatCode"), format, StringComparison.Ordinal))
+                found = id;
+        }
+        if (found is { } existingId)
+            return existingId;
+        AppendStylesXml(document, root, numFmts,
+            $"<numFmt numFmtId=\"{nextId}\" formatCode=\"{StyleXml.EscapeAttribute(format)}\"/>");
+        BumpStylesCount(numFmts);
+        return nextId;
+    }
+
     /// <summary>
     /// Appends a named style definition (<c>cellStyleXfs</c> + <c>cellStyles</c>)
     /// to the styles part, registering its font, fill, border and number format
@@ -3557,133 +3660,27 @@ public sealed class XlsxUpdater : IDisposable
     {
         ThrowIfDisposed();
         ArgumentNullException.ThrowIfNull(style);
-        if (_stylesPath is null || _package.TryGetPart(_stylesPath) is null)
-            throw new InvalidDataException("XlsxUpdater: the workbook has no styles part.");
+        (XmlDocument document, XmlElement root) = LoadStylesDocument();
 
-        var document = UpdaterXmlUtils.LoadDocument(_package.GetPart(_stylesPath));
-        XmlElement root = document.DocumentElement
-            ?? throw new InvalidDataException("XlsxUpdater: the styles part has no root element.");
-
-        XmlElement EnsureContainer(string name, string? beforeName)
-        {
-            XmlElement? container = UpdaterXmlUtils.FirstDescendant(root, name);
-            if (container is not null)
-                return container;
-            XmlElement created = document.CreateElement(name, root.NamespaceURI);
-            XmlElement? before = beforeName is null ? null : UpdaterXmlUtils.FirstDescendant(root, beforeName);
-            before ??= UpdaterXmlUtils.FirstDescendant(root, "tableStyles");
-            if (before is not null)
-                root.InsertBefore(created, before);
-            else
-                root.AppendChild(created);
-            return created;
-        }
-
-        void AppendXml(XmlElement container, string xml)
-        {
-            if (!string.IsNullOrEmpty(root.NamespaceURI))
-            {
-                int gt = xml.IndexOf('>');
-                if (gt >= 0)
-                {
-                    int insert = gt;
-                    if (gt > 0 && xml[gt - 1] == '/')
-                        insert = gt - 1;
-                    else
-                    {
-                        int space = xml.IndexOf(' ');
-                        if (space > 0 && space < gt)
-                            insert = space;
-                    }
-                    xml = xml[..insert] + $" xmlns=\"{root.NamespaceURI}\"" + xml[insert..];
-                }
-            }
-            var fragment = document.CreateDocumentFragment();
-            fragment.InnerXml = xml;
-            container.AppendChild(fragment);
-        }
-
-        void BumpCount(XmlElement container)
-        {
-            int count = 0;
-            foreach (XmlNode child in container.ChildNodes)
-            {
-                if (child is XmlElement)
-                    count++;
-            }
-            UpdaterXmlUtils.SetAttribute(container, "count", count.ToString(CultureInfo.InvariantCulture));
-        }
-
-        string Normalize(string xml) => Regex.Replace(xml.Trim(), @">\s+<", "><", RegexOptions.CultureInvariant);
-
-        int RegisterComponent(string containerName, string childName, string beforeName, string xml)
-        {
-            XmlElement container = EnsureContainer(containerName, beforeName);
-            string wanted = Normalize(xml);
-            int index = 0;
-            foreach (XmlNode child in container.ChildNodes)
-            {
-                if (child is not XmlElement element || element.LocalName != childName)
-                    continue;
-                if (Normalize(element.OuterXml) == wanted)
-                    return index;
-                index++;
-            }
-            AppendXml(container, xml);
-            BumpCount(container);
-            return index;
-        }
-
-        XmlElement cellStyles = EnsureContainer("cellStyles", "dxfs");
+        XmlElement cellStyles = EnsureStylesContainer(document, root, "cellStyles", "dxfs");
         foreach (XmlElement existing in UpdaterXmlUtils.Descendants(cellStyles, "cellStyle"))
         {
             if (string.Equals(UpdaterXmlUtils.GetAttribute(existing, "name"), style.Name, StringComparison.OrdinalIgnoreCase))
                 throw new ArgumentException($"A named style '{style.Name}' already exists.", nameof(style));
         }
 
-        int fontId = 0;
-        if (style.Font is not null)
-        {
-            fontId = RegisterComponent("fonts", "font", "fills", StyleXml.FontXml(style.Font));
-        }
-        int fillId = 0;
-        if (style.Fill is not null)
-        {
-            fillId = RegisterComponent("fills", "fill", "borders", StyleXml.FillXml(style.Fill));
-        }
-        int borderId = 0;
-        if (style.Border is not null)
-        {
-            borderId = RegisterComponent("borders", "border", "cellStyleXfs", StyleXml.BorderXml(style.Border));
-        }
+        int fontId = style.Font is null
+            ? 0
+            : RegisterStylesComponent(document, root, "fonts", "font", "fills", StyleXml.FontXml(style.Font));
+        int fillId = style.Fill is null
+            ? 0
+            : RegisterStylesComponent(document, root, "fills", "fill", "borders", StyleXml.FillXml(style.Fill));
+        int borderId = style.Border is null
+            ? 0
+            : RegisterStylesComponent(document, root, "borders", "border", "cellStyleXfs", StyleXml.BorderXml(style.Border));
+        int numFmtId = RegisterStylesNumberFormat(document, root, style.NumberFormat);
 
-        int numFmtId = 0;
-        if (!string.IsNullOrEmpty(style.NumberFormat) && !string.Equals(style.NumberFormat, "General", StringComparison.OrdinalIgnoreCase))
-        {
-            XmlElement numFmts = EnsureContainer("numFmts", "fonts");
-            int nextId = 164;
-            int? found = null;
-            foreach (XmlElement format in UpdaterXmlUtils.Descendants(numFmts, "numFmt"))
-            {
-                int id = int.TryParse(UpdaterXmlUtils.GetAttribute(format, "numFmtId"), NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed) ? parsed : 0;
-                nextId = Math.Max(nextId, id + 1);
-                if (string.Equals(UpdaterXmlUtils.GetAttribute(format, "formatCode"), style.NumberFormat, StringComparison.Ordinal))
-                    found = id;
-            }
-            if (found is { } existingId)
-            {
-                numFmtId = existingId;
-            }
-            else
-            {
-                numFmtId = nextId;
-                AppendXml(numFmts,
-                    $"<numFmt numFmtId=\"{numFmtId}\" formatCode=\"{StyleXml.EscapeAttribute(style.NumberFormat)}\"/>");
-                BumpCount(numFmts);
-            }
-        }
-
-        XmlElement cellStyleXfs = EnsureContainer("cellStyleXfs", "cellXfs");
+        XmlElement cellStyleXfs = EnsureStylesContainer(document, root, "cellStyleXfs", "cellXfs");
         int xfIndex = 0;
         foreach (XmlNode child in cellStyleXfs.ChildNodes)
         {
@@ -3704,8 +3701,8 @@ public sealed class XlsxUpdater : IDisposable
         xf.Append(StyleXml.AlignmentXml(alignment));
         xf.Append(StyleXml.ProtectionXml(protection));
         xf.Append("</xf>");
-        AppendXml(cellStyleXfs, xf.ToString());
-        BumpCount(cellStyleXfs);
+        AppendStylesXml(document, root, cellStyleXfs, xf.ToString());
+        BumpStylesCount(cellStyleXfs);
 
         var cellStyle = new StringBuilder("<cellStyle ");
         cellStyle.Append($"name=\"{StyleXml.EscapeAttribute(style.Name)}\" xfId=\"{xfIndex}\"");
@@ -3714,11 +3711,86 @@ public sealed class XlsxUpdater : IDisposable
         if (style.Hidden)
             cellStyle.Append(" hidden=\"1\"");
         cellStyle.Append("/>");
-        AppendXml(cellStyles, cellStyle.ToString());
-        BumpCount(cellStyles);
+        AppendStylesXml(document, root, cellStyles, cellStyle.ToString());
+        BumpStylesCount(cellStyles);
 
-        _package.SetPart(_stylesPath, UpdaterXmlUtils.SaveDocument(document));
+        _package.SetPart(_stylesPath!, UpdaterXmlUtils.SaveDocument(document));
         return xfIndex;
+    }
+
+    private static int RegisterCellXfFromCellStyle(XmlDocument document, XmlElement root, CellStyle style)
+    {
+        int fontId = 0;
+        if (StyleResolver.ResolveFont(style) is { } font)
+            fontId = RegisterStylesComponent(document, root, "fonts", "font", "fills", StyleXml.FontXml(font));
+        int fillId = 0;
+        if (StyleResolver.ResolveFill(style) is { } fill)
+            fillId = RegisterStylesComponent(document, root, "fills", "fill", "borders", StyleXml.FillXml(fill));
+        int borderId = 0;
+        if (StyleResolver.ResolveBorder(style) is { } border)
+            borderId = RegisterStylesComponent(document, root, "borders", "border", "cellStyleXfs", StyleXml.BorderXml(border));
+        int numFmtId = RegisterStylesNumberFormat(document, root, style.NumberFormat);
+        Alignment? alignment = StyleResolver.ResolveAlignment(style);
+        Protection? protection = StyleResolver.ResolveProtection(style);
+
+        var xf = new StringBuilder("<xf ");
+        xf.Append($"numFmtId=\"{numFmtId}\" fontId=\"{fontId}\" fillId=\"{fillId}\" borderId=\"{borderId}\" xfId=\"0\"");
+        if (numFmtId != 0) xf.Append(" applyNumberFormat=\"1\"");
+        if (fontId != 0) xf.Append(" applyFont=\"1\"");
+        if (fillId != 0) xf.Append(" applyFill=\"1\"");
+        if (borderId != 0) xf.Append(" applyBorder=\"1\"");
+        if (alignment is not null) xf.Append(" applyAlignment=\"1\"");
+        if (protection is not null) xf.Append(" applyProtection=\"1\"");
+        if (style.QuotePrefix == true) xf.Append(" quotePrefix=\"1\"");
+        if (style.PivotButton == true) xf.Append(" pivotButton=\"1\"");
+        xf.Append('>');
+        xf.Append(StyleXml.AlignmentXml(alignment));
+        xf.Append(StyleXml.ProtectionXml(protection));
+        xf.Append("</xf>");
+        string xml = xf.ToString();
+
+        XmlElement cellXfs = EnsureStylesContainer(document, root, "cellXfs", "cellStyles");
+        string wanted = NormalizeStylesXml(xml);
+        int index = 0;
+        foreach (XmlNode child in cellXfs.ChildNodes)
+        {
+            if (child is not XmlElement element || element.LocalName != "xf")
+                continue;
+            if (NormalizeStylesXml(element.OuterXml) == wanted)
+                return index;
+            index++;
+        }
+        AppendStylesXml(document, root, cellXfs, xml);
+        BumpStylesCount(cellXfs);
+        return index;
+    }
+
+    /// <summary>
+    /// Like <see cref="UpdateCells(string, IReadOnlyDictionary{string, object?}, IReadOnlyDictionary{string, int}?)"/>,
+    /// but the per-address styles are <see cref="CellStyle"/> values, registered
+    /// into the styles part (font/fill/border/number format/cellXfs) on demand.
+    /// An address present only in <paramref name="styles"/> keeps its value and
+    /// gains the style.
+    /// </summary>
+    public void UpdateCellsWithStyles(string sheetName, IReadOnlyDictionary<string, object?> cells,
+        IReadOnlyDictionary<string, CellStyle>? styles)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(cells);
+        if (styles is null || styles.Count == 0)
+        {
+            UpdateCells(sheetName, cells, (IReadOnlyDictionary<string, int>?)null);
+            return;
+        }
+        (XmlDocument document, XmlElement root) = LoadStylesDocument();
+        var xfStyles = new Dictionary<string, int>(styles.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (var (reference, style) in styles)
+        {
+            ArgumentNullException.ThrowIfNull(style);
+            xfStyles[reference] = RegisterCellXfFromCellStyle(document, root, style);
+        }
+        _package.SetPart(_stylesPath!, UpdaterXmlUtils.SaveDocument(document));
+        UpdateCells(sheetName, cells, xfStyles);
     }
 
     private void ThrowIfDisposed()

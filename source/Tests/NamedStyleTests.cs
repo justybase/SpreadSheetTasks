@@ -201,25 +201,75 @@ public class NamedStyleTests
         }
     }
 
-    [Fact]
-    public void Workbook_Loaded_CellStyleAssignment_Throws()
+    [Theory]
+    [InlineData(".xlsx")]
+    [InlineData(".xlsb")]
+    public void Workbook_Loaded_CellStyleAssignment_AppliesOnSave(string extension)
     {
-        string path = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsx");
+        string path = SylvanInteropTestHelpers.CreateTempExcelPath(extension);
+        string output = SylvanInteropTestHelpers.CreateTempExcelPath(extension);
         try
         {
-            using (var writer = new XlsxWriter(path))
+            using (var writer = ExcelWriter.CreateWriter(path))
             {
                 writer.AddSheet("Data");
                 writer.WriteSheet(new object?[][] { ["x"] }, headers: false);
             }
-            using var workbook = Workbook.Load(path);
-            workbook.AddNamedStyle(Title());
-            workbook["Data"].SetCellStyleName("A1", "Title");
-            Assert.Throws<UnsupportedFeatureException>(() => workbook.Save());
+            using (var workbook = Workbook.Load(path))
+            {
+                workbook.AddNamedStyle(Title());
+                workbook["Data"].SetCellStyleName("A1", "Title");
+                workbook.Save(output);
+                // Second save: registrations are deduplicated, still succeeds.
+                workbook.Save(output);
+            }
+
+            using (var loaded = Workbook.Load(output))
+            {
+                Assert.Equal("x", loaded["Data"]["A1"]);
+                Assert.Contains("Title", loaded.NamedStyles.Select(s => s.Name));
+            }
+
+            if (extension == ".xlsx")
+            {
+                XDocument sheet = XDocument.Parse(ReadEntry(output, "xl/worksheets/sheet1.xml"));
+                XNamespace ns = sheet.Root!.Name.Namespace;
+                string styleIndex = sheet.Descendants(ns + "c").First().Attribute("s")!.Value;
+                XDocument styles = XDocument.Parse(ReadEntry(output, "xl/styles.xml"));
+                XElement xf = styles.Root!.Element(ns + "cellXfs")!.Elements(ns + "xf").ElementAt(int.Parse(styleIndex));
+                string fontId = xf.Attribute("fontId")!.Value;
+                XElement font = styles.Root.Element(ns + "fonts")!.Elements(ns + "font").ElementAt(int.Parse(fontId));
+                Assert.NotNull(font.Element(ns + "b"));
+            }
+            else
+            {
+                using var archive = ZipFile.OpenRead(output);
+                using var stream = archive.GetEntry("xl/styles.bin")!.Open();
+                using var memory = new MemoryStream();
+                stream.CopyTo(memory);
+                var records = ReadBiffRecords(memory.ToArray());
+                var fonts = records.Where(r => r.Id == 0x2B).Select(r => r.Payload).ToList();
+                bool inCellXfs = false;
+                bool foundBoldXf = false;
+                foreach (var record in records)
+                {
+                    if (record.Id == 0x269) { inCellXfs = true; continue; }
+                    if (record.Id == 0x26A) { inCellXfs = false; continue; }
+                    if (inCellXfs && record.Id == 0x2F)
+                    {
+                        int fontId = BitConverter.ToUInt16(record.Payload, 4);
+                        ushort flags = BitConverter.ToUInt16(fonts[fontId], 2);
+                        if ((flags & 0x01) != 0)
+                            foundBoldXf = true;
+                    }
+                }
+                Assert.True(foundBoldXf);
+            }
         }
         finally
         {
             File.Delete(path);
+            File.Delete(output);
         }
     }
 

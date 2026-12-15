@@ -1514,8 +1514,8 @@ writer.WriteSheet(new object?[][] { [new StyledCell("Hello", title.ToCellStyle()
 `Workbook.AddNamedStyle` registers new ones (written through the
 writers for `Workbook.Create()` workbooks and through
 `XlsxUpdater.AddNamedStyle`/`XlsbUpdater.AddNamedStyle` for loaded
-files; assigning cell styles on a loaded workbook is refused on save
-for now).
+files; per-cell assignments on loaded workbooks are applied on save
+through the updaters' `UpdateCellsWithStyles`).
 
 ---
 

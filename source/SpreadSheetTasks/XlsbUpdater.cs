@@ -3378,6 +3378,73 @@ public sealed class XlsbUpdater : IDisposable
         return true;
     }
 
+    private List<(int Id, int HeaderStart, int DataStart, int DataEnd)> ReadStylesRecords(byte[] data)
+    {
+        var records = new List<(int Id, int HeaderStart, int DataStart, int DataEnd)>();
+        int position = 0;
+        while (TryReadRecordOrThrow(data, position, out var record))
+        {
+            records.Add(((int)record.Id, position, record.DataStart, record.DataEnd));
+            position = record.DataEnd;
+        }
+        return records;
+    }
+
+    private byte[] SpliceStylesData(
+        byte[] data,
+        List<(int Id, int HeaderStart, int DataStart, int DataEnd)> records,
+        Dictionary<int, List<byte[]>> insertions,
+        Dictionary<int, int> deltas)
+    {
+        foreach (int endId in insertions.Keys)
+        {
+            if (!records.Any(r => r.Id == endId))
+                throw new InvalidDataException("XlsbUpdater: the styles part is missing a section end record.");
+        }
+        using var output = new MemoryStream();
+        foreach (var record in records)
+        {
+            if (insertions.TryGetValue(record.Id, out var list))
+            {
+                foreach (byte[] bytes in list)
+                    output.Write(bytes, 0, bytes.Length);
+            }
+            output.Write(data, record.HeaderStart, record.DataEnd - record.HeaderStart);
+        }
+        byte[] result = output.ToArray();
+        int pos = 0;
+        while (TryReadRecordOrThrow(result, pos, out var record))
+        {
+            if (deltas.TryGetValue((int)record.Id, out int delta) && record.Length >= 4)
+            {
+                uint count = BinaryPrimitives.ReadUInt32LittleEndian(result.AsSpan(record.DataStart));
+                BinaryPrimitives.WriteUInt32LittleEndian(result.AsSpan(record.DataStart), count + (uint)delta);
+            }
+            pos = record.DataEnd;
+        }
+        return result;
+    }
+
+    private static int FindStylesRecordIndex(
+        byte[] data,
+        List<(int Id, int HeaderStart, int DataStart, int DataEnd)> records,
+        int beginId, int endId, int recordId, byte[] wanted)
+    {
+        bool inBlock = false;
+        int index = 0;
+        foreach (var record in records)
+        {
+            if (record.Id == beginId) { inBlock = true; continue; }
+            if (record.Id == endId) { inBlock = false; continue; }
+            if (!inBlock || record.Id != recordId)
+                continue;
+            if (data.AsSpan(record.HeaderStart, record.DataEnd - record.HeaderStart).SequenceEqual(wanted))
+                return index;
+            index++;
+        }
+        return -1;
+    }
+
     /// <summary>
     /// Appends a named style definition (a style XF with parent 0xFFFF and a
     /// BrtStyle record) to the styles part, registering its font, fill, border
@@ -3391,24 +3458,9 @@ public sealed class XlsbUpdater : IDisposable
             throw new InvalidDataException("XlsbUpdater: the workbook has no styles part.");
         byte[] data = _package.GetPart(_stylesPath);
 
-        var records = new List<(int Id, int HeaderStart, int DataStart, int DataEnd)>();
-        int position = 0;
-        while (TryReadRecordOrThrow(data, position, out var record))
-        {
-            records.Add(((int)record.Id, position, record.DataStart, record.DataEnd));
-            position = record.DataEnd;
-        }
+        var records = ReadStylesRecords(data);
 
         int CountOf(int id) => records.Count(r => r.Id == id);
-        int HeaderStartOf(int id, string what)
-        {
-            foreach (var r in records)
-            {
-                if (r.Id == id)
-                    return r.HeaderStart;
-            }
-            throw new InvalidDataException($"XlsbUpdater: the styles part has no {what} section.");
-        }
 
         var formats = new Dictionary<int, string>();
         bool inStyleXfs = false;
@@ -3521,35 +3573,158 @@ public sealed class XlsbUpdater : IDisposable
         QueueInsertion(0x26C, Biff12UpdaterUtils.BuildRecord(0x30, cellStylePayload));
         deltas[0x26B] = 1;
 
-        foreach (int endId in insertions.Keys)
-            _ = HeaderStartOf(endId, "end record");
-
-        using var output = new MemoryStream();
-        foreach (var record in records)
-        {
-            if (insertions.TryGetValue(record.Id, out var list))
-            {
-                foreach (byte[] bytes in list)
-                    output.Write(bytes, 0, bytes.Length);
-            }
-            output.Write(data, record.HeaderStart, record.DataEnd - record.HeaderStart);
-        }
-
-        byte[] result = output.ToArray();
-        // Patch begin-record counts in the rebuilt part.
-        int pos = 0;
-        while (TryReadRecordOrThrow(result, pos, out var record))
-        {
-            if (deltas.TryGetValue((int)record.Id, out int delta) && record.Length >= 4)
-            {
-                uint count = BinaryPrimitives.ReadUInt32LittleEndian(result.AsSpan(record.DataStart));
-                BinaryPrimitives.WriteUInt32LittleEndian(result.AsSpan(record.DataStart), count + (uint)delta);
-            }
-            pos = record.DataEnd;
-        }
+        byte[] result = SpliceStylesData(data, records, insertions, deltas);
 
         _package.SetPart(_stylesPath, result);
         return styleXfCount;
+    }
+
+    private int RegisterXlsbCellXf(CellStyle style, ref byte[] data)
+    {
+        var records = ReadStylesRecords(data);
+        var insertions = new Dictionary<int, List<byte[]>>();
+        var deltas = new Dictionary<int, int>();
+        void QueueInsertion(int endRecordId, byte[] recordBytes)
+        {
+            if (!insertions.TryGetValue(endRecordId, out var list))
+                insertions[endRecordId] = list = [];
+            list.Add(recordBytes);
+        }
+
+        int fontId = 0;
+        if (StyleResolver.ResolveFont(style) is { } font)
+        {
+            byte[] bytes = XlsbWriter.BuildFontRecord(font);
+            int existing = FindStylesRecordIndex(data, records, 0x263, 0x264, 0x2B, bytes);
+            if (existing >= 0)
+                fontId = existing;
+            else
+            {
+                fontId = records.Count(r => r.Id == 0x2B);
+                QueueInsertion(0x264, bytes);
+                deltas[0x263] = 1;
+            }
+        }
+        int fillId = 0;
+        if (StyleResolver.ResolveFill(style) is { } fill)
+        {
+            byte[] bytes = XlsbWriter.BuildFillRecord(fill);
+            int existing = FindStylesRecordIndex(data, records, 0x25B, 0x25C, 0x2D, bytes);
+            if (existing >= 0)
+                fillId = existing;
+            else
+            {
+                fillId = records.Count(r => r.Id == 0x2D);
+                QueueInsertion(0x25C, bytes);
+                deltas[0x25B] = 1;
+            }
+        }
+        int borderId = 0;
+        if (StyleResolver.ResolveBorder(style) is { } border)
+        {
+            byte[] bytes = XlsbWriter.BuildBorderRecord(border);
+            int existing = FindStylesRecordIndex(data, records, 0x265, 0x266, 0x2E, bytes);
+            if (existing >= 0)
+                borderId = existing;
+            else
+            {
+                borderId = records.Count(r => r.Id == 0x2E);
+                QueueInsertion(0x266, bytes);
+                deltas[0x265] = 1;
+            }
+        }
+
+        int numFmtId = 0;
+        if (!string.IsNullOrEmpty(style.NumberFormat) && !string.Equals(style.NumberFormat, "General", StringComparison.OrdinalIgnoreCase))
+        {
+            int? found = null;
+            int maxId = 163;
+            foreach (var record in records)
+            {
+                if (record.Id != 0x2C || record.DataEnd - record.DataStart < 6)
+                    continue;
+                int ifmt = BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan(record.DataStart));
+                maxId = Math.Max(maxId, ifmt);
+                uint count = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(record.DataStart + 2));
+                int available = (record.DataEnd - record.DataStart - 6) / 2;
+                string code = System.Text.Encoding.Unicode.GetString(data, record.DataStart + 6, (int)Math.Min(count, (uint)available) * 2);
+                if (string.Equals(code, style.NumberFormat, StringComparison.Ordinal))
+                    found = ifmt;
+            }
+            if (found is { } existingId)
+            {
+                numFmtId = existingId;
+            }
+            else
+            {
+                numFmtId = maxId + 1;
+                byte[] codeBytes = System.Text.Encoding.Unicode.GetBytes(style.NumberFormat);
+                byte[] payload = new byte[6 + codeBytes.Length];
+                BinaryPrimitives.WriteUInt16LittleEndian(payload.AsSpan(0), (ushort)numFmtId);
+                BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(2), (uint)style.NumberFormat.Length);
+                codeBytes.CopyTo(payload.AsSpan(6));
+                QueueInsertion(0x268, Biff12UpdaterUtils.BuildRecord(0x2C, payload));
+                deltas[0x267] = 1;
+            }
+        }
+
+        Alignment? alignment = StyleResolver.ResolveAlignment(style);
+        Protection? protection = StyleResolver.ResolveProtection(style);
+        ushort flags = (ushort)(
+            (numFmtId != 0 ? 0x01 : 0)
+            | (fontId != 0 ? 0x02 : 0)
+            | (alignment is not null ? 0x04 : 0)
+            | (borderId != 0 ? 0x08 : 0)
+            | (fillId != 0 ? 0x10 : 0)
+            | (protection is not null ? 0x20 : 0));
+        byte[] xfRecord = XlsbWriter.BuildXfRecord(numFmtId, fontId, fillId, borderId, flags, alignment, protection);
+        int existingXf = FindStylesRecordIndex(data, records, 0x269, 0x26A, 0x2F, xfRecord);
+        if (existingXf >= 0)
+            return existingXf;
+
+        int xfIndex = 0;
+        bool inCellXfs = false;
+        foreach (var record in records)
+        {
+            if (record.Id == 0x269) { inCellXfs = true; continue; }
+            if (record.Id == 0x26A) { inCellXfs = false; continue; }
+            if (inCellXfs && record.Id == 0x2F)
+                xfIndex++;
+        }
+        QueueInsertion(0x26A, xfRecord);
+        deltas[0x269] = 1;
+        data = SpliceStylesData(data, records, insertions, deltas);
+        return xfIndex;
+    }
+
+    /// <summary>
+    /// Like <see cref="UpdateCells(string, IReadOnlyDictionary{string, object?}, IReadOnlyDictionary{string, int}?)"/>,
+    /// but the per-address styles are <see cref="CellStyle"/> values, registered
+    /// into the styles part (font/fill/border/number format/cellXfs) on demand.
+    /// An address present only in <paramref name="styles"/> keeps its value and
+    /// gains the style.
+    /// </summary>
+    public void UpdateCellsWithStyles(string sheetName, IReadOnlyDictionary<string, object?> cells,
+        IReadOnlyDictionary<string, CellStyle>? styles)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(cells);
+        if (styles is null || styles.Count == 0)
+        {
+            UpdateCells(sheetName, cells, (IReadOnlyDictionary<string, int>?)null);
+            return;
+        }
+        if (_stylesPath is null || _package.TryGetPart(_stylesPath) is null)
+            throw new InvalidDataException("XlsbUpdater: the workbook has no styles part.");
+        byte[] data = _package.GetPart(_stylesPath);
+        var xfStyles = new Dictionary<string, int>(styles.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (var (reference, style) in styles)
+        {
+            ArgumentNullException.ThrowIfNull(style);
+            xfStyles[reference] = RegisterXlsbCellXf(style, ref data);
+        }
+        _package.SetPart(_stylesPath, data);
+        UpdateCells(sheetName, cells, xfStyles);
     }
 
     private void ThrowIfDisposed()

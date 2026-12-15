@@ -16,8 +16,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   workbooks. xlspy and openpyxl read the results identically to xlspy's
   own named-style output. `XlsxUpdater.AddNamedStyle` and
   `XlsbUpdater.AddNamedStyle` append definitions (with component
-  registration) to loaded workbooks, and the model writes pending
-  definitions on save of a loaded file.
+  registration) to loaded workbooks, the model writes pending
+  definitions and applies per-cell style assignments on save of a
+  loaded file (through the updaters' new `UpdateCellsWithStyles`).
 - Excel-accurate automatic column widths: measured with embedded Calibri 11
   pixel advances (regular/bold) instead of the `1.25·len + 2` heuristic,
   including AutoFit margin/spare pixel, cell padding, the autofilter button

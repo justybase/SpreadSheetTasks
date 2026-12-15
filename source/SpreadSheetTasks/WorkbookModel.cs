@@ -425,12 +425,32 @@ public sealed class Workbook : IDisposable
             throw new NotSupportedException(
                 "A workbook loaded from a remote (http/https) URI is read-only and cannot be saved.");
         }
-        bool hasStyleAssignments = _sheets.Any(sheet => sheet.StyleAssignments.Count > 0);
-        if (hasStyleAssignments)
+        var stylesByName = new Dictionary<string, NamedStyle>(StringComparer.OrdinalIgnoreCase);
+        foreach (NamedStyle style in _namedStyles)
+            stylesByName[style.Name] = style;
+        foreach (Worksheet sheet in _sheets)
         {
-            throw new UnsupportedFeatureException(
-                "Assigning cell styles on a loaded workbook is not supported yet; "
-                + "named styles can be defined and applied in a workbook built with Workbook.Create().");
+            foreach (string styleName in sheet.StyleAssignments.Values)
+            {
+                if (!string.Equals(styleName, "Normal", StringComparison.OrdinalIgnoreCase)
+                    && !stylesByName.ContainsKey(styleName))
+                {
+                    throw new ArgumentException(
+                        $"Worksheet '{sheet.Name}' uses named style '{styleName}' which is not registered on this workbook; call AddNamedStyle first.");
+                }
+            }
+        }
+        Dictionary<string, CellStyle>? StylesFor(Worksheet sheet)
+        {
+            Dictionary<string, CellStyle>? result = null;
+            foreach (var (reference, styleName) in sheet.StyleAssignments)
+            {
+                if (string.Equals(styleName, "Normal", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                result ??= new Dictionary<string, CellStyle>(StringComparer.Ordinal);
+                result[reference] = stylesByName[styleName].ToCellStyle();
+            }
+            return result;
         }
         List<NamedStyle> pendingNamedStyles = _namedStyles
             .Where(style => !_persistedNamedStyles.Contains(style.Name))
@@ -451,7 +471,10 @@ public sealed class Workbook : IDisposable
             foreach (Worksheet sheet in _sheets)
             {
                 Dictionary<string, object?> changes = sheet.ChangedCells();
-                if (changes.Count > 0)
+                Dictionary<string, CellStyle>? cellStyles = StylesFor(sheet);
+                if (cellStyles is not null)
+                    xlsxUpdater.UpdateCellsWithStyles(sheet.Name, changes, cellStyles);
+                else if (changes.Count > 0)
                     xlsxUpdater.UpdateCells(sheet.Name, changes);
             }
             xlsxUpdater.Save(path);
@@ -469,7 +492,10 @@ public sealed class Workbook : IDisposable
             foreach (Worksheet sheet in _sheets)
             {
                 Dictionary<string, object?> changes = sheet.ChangedCells();
-                if (changes.Count > 0)
+                Dictionary<string, CellStyle>? cellStyles = StylesFor(sheet);
+                if (cellStyles is not null)
+                    xlsbUpdater.UpdateCellsWithStyles(sheet.Name, changes, cellStyles);
+                else if (changes.Count > 0)
                     xlsbUpdater.UpdateCells(sheet.Name, changes);
             }
             xlsbUpdater.Save(path);
@@ -677,9 +703,9 @@ public sealed class Worksheet
 
     /// <summary>
     /// Assigns a named style (registered with <c>Workbook.AddNamedStyle</c>) to
-    /// the cell at an A1 reference; null clears the assignment. Assignments are
-    /// written when a created workbook is saved; on a loaded workbook, saving
-    /// with assignments is refused until updater support lands.
+    /// the cell at an A1 reference; null clears the assignment. On save the
+    /// style's formatting is registered in the styles part and applied to the
+    /// cell (created workbooks via the writers, loaded ones via the updaters).
     /// </summary>
     public void SetCellStyleName(string reference, string? styleName)
     {
