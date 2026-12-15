@@ -8,6 +8,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Loaded hyperlinks on the Workbook model: `Worksheet.Hyperlinks`
+  (`HyperlinkInfo` with ref, target, tooltip and display) parsed in both
+  formats on `Load`.
 - Slicer/timeline content editing on loaded workbooks: pivot slicer
   selection and captions, timeline captions and bounds are written on save
   when the model's `SlicerInfo`/`TimelineInfo` values differ from the file.

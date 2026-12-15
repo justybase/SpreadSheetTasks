@@ -589,6 +589,41 @@ public class WorkbookModelTests
         }
     }
 
+    [Theory]
+    [InlineData(".xlsx")]
+    [InlineData(".xlsb")]
+    public void Workbook_Load_ParsesHyperlinks(string extension)
+    {
+        string path = SylvanInteropTestHelpers.CreateTempExcelPath(extension);
+        try
+        {
+            using (var writer = ExcelWriter.CreateWriter(path))
+            {
+                writer.AddSheet("Data");
+                writer.WriteSheet(new object?[][]
+                {
+                    [new Hyperlink("https://example.com", text: "Example", tooltip: "Example site"),
+                     new Hyperlink("#Lists!B2")],
+                }, headers: false);
+                writer.AddSheet("Lists");
+                writer.WriteSheet(new object?[][] { [1, 2] }, headers: false);
+            }
+
+            using var workbook = Workbook.Load(path);
+            var links = workbook["Data"].Hyperlinks;
+            Assert.Equal(2, links.Count);
+            Assert.Equal("A1", links[0].Ref);
+            Assert.Equal("https://example.com", links[0].Target);
+            Assert.Equal("Example site", links[0].Tooltip);
+            Assert.Equal("B1", links[1].Ref);
+            Assert.Equal("#Lists!B2", links[1].Target);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
     [Fact]
     public void Workbook_SaveInPlace_OverwritesSource()
     {

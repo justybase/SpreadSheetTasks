@@ -87,6 +87,7 @@ public sealed class Workbook : IDisposable
         {
             workbook.ParseLoadedPivots(Path.GetFullPath(path), isXlsb);
             workbook.ParseLoadedSlicers(Path.GetFullPath(path), isXlsb);
+            workbook.ParseLoadedHyperlinks(Path.GetFullPath(path), isXlsb);
         }
         return workbook;
     }
@@ -578,6 +579,138 @@ public sealed class Workbook : IDisposable
             }
             if (pivots.Count > 0)
                 bySheet[sheetName] = pivots;
+        }
+        return bySheet;
+    }
+
+    private void ParseLoadedHyperlinks(string fullPath, bool isXlsb)
+    {
+        try
+        {
+            using var archive = ZipFile.OpenRead(fullPath);
+            Dictionary<string, List<HyperlinkInfo>> bySheet = isXlsb
+                ? ParseHyperlinksXlsb(archive)
+                : ParseHyperlinksXlsx(archive);
+            foreach (Worksheet sheet in _sheets)
+            {
+                if (bySheet.TryGetValue(sheet.Name, out var links))
+                    sheet.SetHyperlinks(links);
+            }
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException or System.Xml.XmlException or KeyNotFoundException)
+        {
+            // Hyperlink exposure is best-effort, like the other object parsers.
+        }
+    }
+
+    private Dictionary<string, List<HyperlinkInfo>> ParseHyperlinksXlsx(ZipArchive archive)
+    {
+        var bySheet = new Dictionary<string, List<HyperlinkInfo>>(StringComparer.OrdinalIgnoreCase);
+        byte[]? workbookBytes = ReadEntryBytes(archive, "xl/workbook.xml");
+        if (workbookBytes is null)
+            return bySheet;
+        XNamespace relNs = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        using var wbStream = new MemoryStream(workbookBytes, writable: false);
+        XDocument workbook = XDocument.Load(wbStream);
+        XNamespace ns = workbook.Root!.Name.Namespace;
+        Dictionary<string, string> wbRels = ReadRelationships(archive, "xl/_rels/workbook.xml.rels");
+        foreach (XElement sheetElement in workbook.Root.Element(ns + "sheets")?.Elements(ns + "sheet") ?? [])
+        {
+            string sheetName = sheetElement.Attribute("name")?.Value ?? string.Empty;
+            string? rid = sheetElement.Attribute(relNs + "id")?.Value;
+            if (rid is null || !wbRels.TryGetValue(rid, out string? sheetTarget))
+                continue;
+            string sheetPath = NormalizePivotTarget("xl", sheetTarget);
+            if (ReadEntryBytes(archive, sheetPath) is not { } sheetBytes)
+                continue;
+            string directory = sheetPath[..sheetPath.LastIndexOf('/')];
+            string fileName = sheetPath[(sheetPath.LastIndexOf('/') + 1)..];
+            Dictionary<string, string> sheetRels = ReadRelationships(archive, $"{directory}/_rels/{fileName}.rels");
+            using var sheetStream = new MemoryStream(sheetBytes, writable: false);
+            XDocument sheetDoc = XDocument.Load(sheetStream);
+            XNamespace sns = sheetDoc.Root!.Name.Namespace;
+            var links = new List<HyperlinkInfo>();
+            foreach (XElement link in sheetDoc.Root.Descendants(sns + "hyperlink"))
+            {
+                string reference = link.Attribute("ref")?.Value ?? string.Empty;
+                string? location = link.Attribute("location")?.Value;
+                string? relId = null;
+                foreach (XAttribute attr in link.Attributes())
+                {
+                    if (attr.Name.LocalName == "id")
+                        relId = attr.Value;
+                }
+                string target = location is not null
+                    ? "#" + location
+                    : relId is not null && sheetRels.TryGetValue(relId, out string? external) ? external : string.Empty;
+                if (reference.Length == 0 || target.Length == 0)
+                    continue;
+                links.Add(new HyperlinkInfo
+                {
+                    Ref = reference,
+                    Target = target,
+                    Tooltip = link.Attribute("tooltip")?.Value,
+                    Display = link.Attribute("display")?.Value,
+                });
+            }
+            if (links.Count > 0)
+                bySheet[sheetName] = links;
+        }
+        return bySheet;
+    }
+
+    private Dictionary<string, List<HyperlinkInfo>> ParseHyperlinksXlsb(ZipArchive archive)
+    {
+        var bySheet = new Dictionary<string, List<HyperlinkInfo>>(StringComparer.OrdinalIgnoreCase);
+        byte[]? workbookBytes = ReadEntryBytes(archive, "xl/workbook.bin");
+        if (workbookBytes is null)
+            return bySheet;
+        Dictionary<string, string> wbRels = ReadRelationships(archive, "xl/_rels/workbook.bin.rels");
+        var sheetNameByPart = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var record in XlsbFormulaContext.ReadRecords(workbookBytes))
+        {
+            if (record.Id != 0x9C || record.DataEnd - record.DataStart < 12)
+                continue;
+            int cursor = record.DataStart + 8;
+            (string relId, int afterRel) = ReadWideString(workbookBytes, cursor, record.DataEnd);
+            (string name, _) = ReadWideString(workbookBytes, afterRel, record.DataEnd);
+            if (relId.Length > 0 && wbRels.TryGetValue(relId, out string? target))
+                sheetNameByPart[NormalizePivotTarget("xl", target)] = name;
+        }
+        foreach ((string sheetPart, string sheetName) in sheetNameByPart)
+        {
+            if (ReadEntryBytes(archive, sheetPart) is not { } sheetBytes)
+                continue;
+            string directory = sheetPart[..sheetPart.LastIndexOf('/')];
+            string fileName = sheetPart[(sheetPart.LastIndexOf('/') + 1)..];
+            Dictionary<string, string> sheetRels = ReadRelationships(archive, $"{directory}/_rels/{fileName}.rels");
+            var links = new List<HyperlinkInfo>();
+            foreach (var record in XlsbFormulaContext.ReadRecords(sheetBytes))
+            {
+                if (record.Id != 0x1EE || record.DataEnd - record.DataStart < 16)
+                    continue;
+                int row = BitConverter.ToInt32(sheetBytes, record.DataStart + 4);
+                int column = BitConverter.ToInt32(sheetBytes, record.DataStart + 12);
+                int cursor = record.DataStart + 16;
+                (string relId, cursor) = ReadWideString(sheetBytes, cursor, record.DataEnd);
+                (string location, cursor) = ReadWideString(sheetBytes, cursor, record.DataEnd);
+                (string tooltip, cursor) = ReadWideString(sheetBytes, cursor, record.DataEnd);
+                (string display, _) = ReadWideString(sheetBytes, cursor, record.DataEnd);
+                string target = location.Length > 0
+                    ? "#" + location
+                    : relId.Length > 0 && sheetRels.TryGetValue(relId, out string? external) ? external : string.Empty;
+                if (target.Length == 0)
+                    continue;
+                links.Add(new HyperlinkInfo
+                {
+                    Ref = $"{UpdaterXmlUtils.ColumnToLetters(column)}{row + 1}",
+                    Target = target,
+                    Tooltip = tooltip.Length > 0 ? tooltip : null,
+                    Display = display.Length > 0 ? display : null,
+                });
+            }
+            if (links.Count > 0)
+                bySheet[sheetName] = links;
         }
         return bySheet;
     }
@@ -1880,6 +2013,19 @@ public sealed class TimelineInfo
     }
 }
 
+/// <summary>A hyperlink loaded from the file (hosted on <see cref="Worksheet.Hyperlinks"/>).</summary>
+public sealed class HyperlinkInfo
+{
+    /// <summary>Cell reference carrying the link, e.g. <c>"B2"</c>.</summary>
+    public required string Ref { get; init; }
+
+    /// <summary>Link target: an external URL or an internal <c>#Sheet!Cell</c> location.</summary>
+    public required string Target { get; init; }
+
+    public string? Tooltip { get; init; }
+    public string? Display { get; init; }
+}
+
 /// <summary>
 /// One worksheet of a loaded <see cref="Workbook"/>: cell values keyed by
 /// absolute zero-based row/column, edited through A1 references such as
@@ -1929,6 +2075,13 @@ public sealed class Worksheet
     internal void SetSlicers(List<SlicerInfo> slicers) => _slicers = slicers;
 
     internal void SetTimelines(List<TimelineInfo> timelines) => _timelines = timelines;
+
+    private List<HyperlinkInfo> _hyperlinks = [];
+
+    /// <summary>Hyperlinks on this worksheet (loaded workbooks only; empty otherwise).</summary>
+    public IReadOnlyList<HyperlinkInfo> Hyperlinks => _hyperlinks;
+
+    internal void SetHyperlinks(List<HyperlinkInfo> hyperlinks) => _hyperlinks = hyperlinks;
 
     private readonly List<(string OldName, string NewName)> _renamedSlicers = [];
     private readonly List<string> _removedSlicers = [];
