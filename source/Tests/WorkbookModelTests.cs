@@ -1193,6 +1193,104 @@ public class WorkbookModelTests
         }
     }
 
+    [Theory]
+    [InlineData(".xlsx")]
+    [InlineData(".xlsb")]
+    public void Writers_MultiColumnMultiValuePivot_RendersOutlineLayout(string extension)
+    {
+        string path = SylvanInteropTestHelpers.CreateTempExcelPath(extension);
+        try
+        {
+            var table = new ExcelTable("SalesTable", "A1:D6");
+            using (var writer = ExcelWriter.CreateWriter(path))
+            {
+                writer.AddSheet("Data");
+                writer.WriteSheet(new object?[][]
+                {
+                    ["Region", "Category", "Quarter", "Sales"],
+                    ["North", "Apples", "Q1", 10],
+                    ["North", "Pears", "Q2", 20],
+                    ["South", "Apples", "Q2", 5],
+                    ["South", "Pears", "Q1", 7],
+                    ["North", "Apples", "Q2", 3],
+                }, new SheetOptions
+                {
+                    Tables = [table],
+                    Pivots =
+                    [
+                        new PivotTable(table, rows: "Region",
+                            columns: new[] { "Category", "Quarter" },
+                            values: [new PivotValue("Sales"), new PivotValue("Sales", "count")],
+                            location: "A1", sheet: "Summary", name: "ByCatQuarter"),
+                    ],
+                }, headers: false);
+                writer.AddSheet("Summary");
+                writer.WriteSheet(new object?[][] { [null] }, headers: false);
+            }
+
+            using var workbook = Workbook.Load(path);
+            Worksheet summary = workbook["Summary"];
+            Assert.Equal("Apples", summary["B2"]);
+            Assert.Equal("Apples Sum of Sales", summary["F2"]);
+            Assert.Equal("Apples Count of Sales", summary["G2"]);
+            Assert.Equal("Total: Sum of Sales", summary["N2"]);
+            Assert.Equal("Q1", summary["B3"]);
+            Assert.Equal("Row Labels", summary["A4"]);
+            Assert.Equal("Sum of Sales", summary["B4"]);
+            Assert.Equal("Count of Sales", summary["C4"]);
+            Assert.Equal("North", summary["A5"]);
+            Assert.Equal(10L, summary["B5"]);
+            Assert.Equal(13L, summary["F5"]);
+            Assert.Equal(33L, summary["N5"]);
+            Assert.Equal(45L, summary["N7"]);
+            Assert.Equal(5L, summary["O7"]);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Theory]
+    [InlineData(".xlsx")]
+    [InlineData(".xlsb")]
+    public void Workbook_EditMultiColumnMultiValueLayout_Rerenders(string extension)
+    {
+        string fixture = FixturePath("multicol-pivot" + extension);
+        string output = SylvanInteropTestHelpers.CreateTempExcelPath(extension);
+        try
+        {
+            using (var workbook = Workbook.Load(fixture))
+            {
+                PivotInfo pivot = workbook["Data"].Pivots[0];
+                Assert.Equal([1, 2], pivot.ColumnFieldIndexes);
+                pivot.ColumnFieldIndexes = [2, 1];
+                pivot.Values =
+                [
+                    new PivotValueInfo(3, "sum", null),
+                    new PivotValueInfo(3, "count", null),
+                ];
+                workbook.Save(output);
+            }
+
+            using var reloaded = Workbook.Load(output);
+            PivotInfo edited = Assert.Single(reloaded["Data"].Pivots);
+            Assert.Equal([2, 1], edited.ColumnFieldIndexes);
+            Assert.Equal(2, edited.Values.Count);
+            // Anchor F1: North data row is sheet row 5 (header rows 1-4 with two
+            // values); Q1 group first, Q2 group second, Grand last (column T).
+            Assert.Equal(10L, reloaded["Data"]["G5"]);
+            Assert.Equal(10L, reloaded["Data"]["K5"]);
+            Assert.Equal(23L, reloaded["Data"]["Q5"]);
+            Assert.Equal(33L, reloaded["Data"]["S5"]);
+            Assert.Equal(3L, reloaded["Data"]["T5"]);
+        }
+        finally
+        {
+            File.Delete(output);
+        }
+    }
+
     [Fact]
     public void Workbook_SaveInPlace_OverwritesSource()
     {

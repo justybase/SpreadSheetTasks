@@ -1086,7 +1086,15 @@ internal sealed class PivotFeeder
                 object? shared = _colSeenByField[level].Keys.ElementAtOrDefault(line.Tuple[level] ?? -1);
                 if (pinned == level + 1 && pinned < _colIndexes.Count)
                 {
-                    Put(headerRow, colPos, $"{PivotParts.LabelOf(shared)} Total");
+                    if (count == 1)
+                    {
+                        Put(headerRow, colPos, $"{PivotParts.LabelOf(shared)} Total");
+                    }
+                    else
+                    {
+                        for (int v = 0; v < count; v++)
+                            Put(headerRow, colPos + v, $"{PivotParts.LabelOf(shared)} {specs[v].Caption}");
+                    }
                 }
                 else if (pinned > level)
                 {
@@ -1449,44 +1457,65 @@ internal static class PivotXml
         if (render.ColFields.Count > 1)
         {
             var multiItems = new StringBuilder();
-            int[]? prevPinned = null;
+            int expandedLines = 0;
+            int[]? prevExt = null;
             foreach ((int?[] tuple, bool grand) in render.ColLines)
             {
                 if (grand)
                 {
-                    multiItems.Append("<i t=\"grand\"><x/></i>");
+                    for (int v = 0; v < count; v++)
+                    {
+                        multiItems.Append(v == 0 ? "<i t=\"grand\"><x/></i>" : $"<i t=\"grand\" i=\"{v}\"><x/></i>");
+                        expandedLines++;
+                    }
                     continue;
                 }
                 int[] pinned = tuple.TakeWhile(v => v is not null).Select(v => v!.Value).ToArray();
                 if (pinned.Length < render.ColFields.Count)
                 {
-                    multiItems.Append("<i t=\"default\">");
-                    foreach (int v in pinned)
-                        multiItems.Append(v == 0 ? "<x/>" : $"<x v=\"{v}\"/>");
-                    multiItems.Append("</i>");
+                    for (int v = 0; v < count; v++)
+                    {
+                        multiItems.Append("<i t=\"default\"");
+                        if (v > 0)
+                            multiItems.Append($" i=\"{v}\"");
+                        multiItems.Append('>');
+                        foreach (int x in pinned)
+                            multiItems.Append(x == 0 ? "<x/>" : $"<x v=\"{x}\"/>");
+                        multiItems.Append("</i>");
+                        expandedLines++;
+                    }
+                    prevExt = pinned.Concat(new[] { 0 }).ToArray();
                 }
                 else
                 {
-                    int repeat = 0;
-                    if (prevPinned is not null)
+                    for (int v = 0; v < count; v++)
                     {
-                        while (repeat < pinned.Length && repeat < prevPinned.Length && pinned[repeat] == prevPinned[repeat])
-                            repeat++;
+                        int[] ext = pinned.Concat([v]).ToArray();
+                        int repeat = 0;
+                        if (prevExt is not null)
+                        {
+                            while (repeat < ext.Length && repeat < prevExt.Length && ext[repeat] == prevExt[repeat])
+                                repeat++;
+                        }
+                        multiItems.Append("<i");
+                        if (repeat > 0)
+                            multiItems.Append($" r=\"{repeat}\"");
+                        if (v > 0)
+                            multiItems.Append($" i=\"{v}\"");
+                        multiItems.Append('>');
+                        foreach (int x in ext.Skip(repeat))
+                            multiItems.Append(x == 0 ? "<x/>" : $"<x v=\"{x}\"/>");
+                        multiItems.Append("</i>");
+                        expandedLines++;
+                        prevExt = ext;
                     }
-                    multiItems.Append("<i");
-                    if (repeat > 0)
-                        multiItems.Append($" r=\"{repeat}\"");
-                    multiItems.Append('>');
-                    foreach (int v in pinned.Skip(repeat))
-                        multiItems.Append(v == 0 ? "<x/>" : $"<x v=\"{v}\"/>");
-                    multiItems.Append("</i>");
                 }
-                prevPinned = pinned;
             }
-            colXml = $"<colFields count=\"{render.ColFields.Count}\">"
+            colXml = $"<colFields count=\"{render.ColFields.Count + (count > 1 ? 1 : 0)}\">"
                 + string.Concat(render.ColFields.Select(f => $"<field x=\"{f}\"/>"))
+                + (count > 1 ? "<field x=\"-2\"/>" : string.Empty)
                 + "</colFields>"
-                + $"<colItems count=\"{render.ColLines.Count}\">{multiItems}</colItems>";
+                + $"<colItems count=\"{expandedLines}\">{multiItems}</colItems>";
         }
         else if (colField is null)
         {
@@ -1970,34 +1999,41 @@ internal static class PivotBinaryXml
         var lines = new List<byte[]>();
         if (render.ColFields.Count > 1)
         {
-            if (count != 1)
-                throw new ArgumentException("multiple column fields with multiple values are not supported yet");
-            byte[] fields = FieldList(render.ColFields);
+            byte[] fields = FieldList(count > 1
+                ? render.ColFields.Concat([-2]).ToList()
+                : render.ColFields);
             output.Write(fields, 0, fields.Length);
-            int[]? prevPinned = null;
+            int[]? prevExt = null;
             foreach ((int?[] tuple, bool grand) in render.ColLines)
             {
                 if (grand)
                 {
-                    lines.Add(Line(0, 0x0D, [0]));
+                    for (int v = 0; v < count; v++)
+                        lines.Add(Line(0, 0x0D, [0], v));
                     continue;
                 }
                 int[] pinned = tuple.TakeWhile(v => v is not null).Select(v => v!.Value).ToArray();
                 if (pinned.Length < render.ColFields.Count)
                 {
-                    lines.Add(Line(0, 1, pinned.ToList()));
+                    for (int v = 0; v < count; v++)
+                        lines.Add(Line(0, 1, pinned.ToList(), v));
+                    prevExt = pinned.Concat([0]).ToArray();
                 }
                 else
                 {
-                    int repeat = 0;
-                    if (prevPinned is not null)
+                    for (int v = 0; v < count; v++)
                     {
-                        while (repeat < pinned.Length && repeat < prevPinned.Length && pinned[repeat] == prevPinned[repeat])
-                            repeat++;
+                        int[] ext = pinned.Concat([v]).ToArray();
+                        int repeat = 0;
+                        if (prevExt is not null)
+                        {
+                            while (repeat < ext.Length && repeat < prevExt.Length && ext[repeat] == prevExt[repeat])
+                                repeat++;
+                        }
+                        lines.Add(Line(repeat, 0, ext.Skip(repeat).ToList(), v));
+                        prevExt = ext;
                     }
-                    lines.Add(Line(repeat, 0, pinned.Skip(repeat).ToList()));
                 }
-                prevPinned = pinned;
             }
         }
         else if (render.ColField is null)

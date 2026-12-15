@@ -484,7 +484,7 @@ public sealed class Workbook : IDisposable
             SourceRef = cache.Ref,
             FieldNames = cache.Fields ?? [],
             RowFieldIndexes = Indexes("rowFields", "field", "x"),
-            ColumnFieldIndexes = Indexes("colFields", "field", "x"),
+            ColumnFieldIndexes = Indexes("colFields", "field", "x").Where(i => i >= 0).ToList(),
             PageFieldIndexes = Indexes("pageFields", "pageField", "field"),
             Values = values,
             SurgicalLayout = BuildXlsxSurgicalLayout(root, ns, cache.Shared),
@@ -2289,11 +2289,7 @@ public sealed class Workbook : IDisposable
 
     private PivotRender BuildPivotRender(Worksheet hostSheet, PivotInfo pivot)
     {
-        if (pivot.ColumnFieldIndexes.Count > 1 && pivot.Values.Count > 1)
-        {
-            throw new UnsupportedFeatureException(
-                $"editing pivot '{pivot.Name}' with {pivot.ColumnFieldIndexes.Count} column fields and {pivot.Values.Count} values is not supported yet (value-only edits on an unchanged layout still patch surgically)");
-        }
+
         if (pivot.FieldNames.Count == 0)
             throw new UnsupportedFeatureException($"editing pivot '{pivot.Name}' is not supported: its cache field names are unavailable");
         foreach (int index in pivot.RowFieldIndexes.Concat(pivot.ColumnFieldIndexes).Concat(pivot.PageFieldIndexes)
