@@ -529,6 +529,66 @@ public class WorkbookModelTests
         }
     }
 
+    [Theory]
+    [InlineData(".xlsx")]
+    [InlineData(".xlsb")]
+    public void Workbook_EditPivotSlicerSelectionAndTimelineBounds_RoundTrips(string extension)
+    {
+        string path = SylvanInteropTestHelpers.CreateTempExcelPath(extension);
+        string output = SylvanInteropTestHelpers.CreateTempExcelPath(extension);
+        try
+        {
+            var table = new ExcelTable("SalesTable", "A1:C4");
+            using (var writer = ExcelWriter.CreateWriter(path))
+            {
+                writer.AddSheet("Data");
+                writer.WriteSheet(new object?[][]
+                {
+                    ["Region", "When", "Sales"],
+                    ["North", new DateTime(2024, 1, 15), 1300],
+                    ["South", new DateTime(2024, 6, 20), 1600],
+                    ["North", new DateTime(2024, 11, 5), 1400],
+                }, new SheetOptions
+                {
+                    Tables = [table],
+                    Pivots =
+                    [
+                        new PivotTable(table, rows: "Region",
+                            values: [new PivotValue("Sales")], location: "A6", name: "ByRegion"),
+                    ],
+                    PivotSlicers = [new PivotSlicer("ByRegion", "Region", anchor: "E2")],
+                    Timelines = [new Timeline("ByRegion", "When", anchor: "E5")],
+                }, headers: false);
+            }
+
+            using (var workbook = Workbook.Load(path))
+            {
+                SlicerInfo slicer = workbook["Data"].Slicers.Single(s => s.IsPivotSlicer);
+                Assert.Equal([0, 1], slicer.SelectedIndexes);
+                slicer.SelectedIndexes = [0];
+                slicer.Caption = "Pick a region";
+                TimelineInfo timeline = workbook["Data"].Timelines[0];
+                timeline.Start = new DateTime(2024, 2, 1);
+                timeline.Caption = "When picker";
+                workbook.Save(output);
+            }
+
+            using var reloaded = Workbook.Load(output);
+            SlicerInfo edited = reloaded["Data"].Slicers.Single(s => s.IsPivotSlicer);
+            Assert.Equal([0], edited.SelectedIndexes);
+            Assert.Equal("Pick a region", edited.Caption);
+            TimelineInfo editedTimeline = reloaded["Data"].Timelines[0];
+            Assert.Equal(new DateTime(2024, 2, 1), editedTimeline.Start);
+            Assert.Equal(new DateTime(2025, 1, 1), editedTimeline.End);
+            Assert.Equal("When picker", editedTimeline.Caption);
+        }
+        finally
+        {
+            File.Delete(path);
+            File.Delete(output);
+        }
+    }
+
     [Fact]
     public void Workbook_SaveInPlace_OverwritesSource()
     {

@@ -595,13 +595,13 @@ public sealed class Workbook : IDisposable
                 if (slicersBySheet.TryGetValue(sheet.Name, out var slicers))
                 {
                     foreach (SlicerInfo slicer in slicers)
-                        slicer.OriginalName = slicer.Name;
+                        slicer.AcceptEdits();
                     sheet.SetSlicers(slicers);
                 }
                 if (timelinesBySheet.TryGetValue(sheet.Name, out var timelines))
                 {
                     foreach (TimelineInfo timeline in timelines)
-                        timeline.OriginalName = timeline.Name;
+                        timeline.AcceptEdits();
                     sheet.SetTimelines(timelines);
                 }
             }
@@ -1309,6 +1309,25 @@ public sealed class Workbook : IDisposable
                     xlsxUpdater.RenameTimeline(oldName, newName);
                 foreach (string timelineName in sheet.RemovedTimelines)
                     xlsxUpdater.RemoveTimeline(timelineName);
+                foreach (SlicerInfo slicer in sheet.Slicers)
+                {
+                    if (!string.Equals(slicer.Caption, slicer.OriginalCaption, StringComparison.Ordinal))
+                        xlsxUpdater.SetSlicerCaption(slicer.Name, slicer.Caption ?? string.Empty);
+                    if (slicer.SelectedIndexes is not null
+                        && !slicer.SelectedIndexes.SequenceEqual(slicer.OriginalSelectedIndexes ?? []))
+                    {
+                        if (!slicer.IsPivotSlicer)
+                            throw new UnsupportedFeatureException($"editing the selection of table slicer '{slicer.Name}' is not supported yet");
+                        xlsxUpdater.SetPivotSlicerSelection(slicer.Name, slicer.SelectedIndexes);
+                    }
+                }
+                foreach (TimelineInfo timeline in sheet.Timelines)
+                {
+                    if (!string.Equals(timeline.Caption, timeline.OriginalCaption, StringComparison.Ordinal))
+                        xlsxUpdater.SetTimelineCaption(timeline.Name, timeline.Caption ?? string.Empty);
+                    if (timeline.Start != timeline.OriginalStart || timeline.End != timeline.OriginalEnd)
+                        xlsxUpdater.SetTimelineBounds(timeline.Name, timeline.Start, timeline.End);
+                }
                 foreach ((string oldName, string newName) in sheet.RenamedPivots)
                     xlsxUpdater.RenamePivotTable(oldName, newName);
                 foreach (string pivotName in sheet.RemovedPivots)
@@ -1347,6 +1366,25 @@ public sealed class Workbook : IDisposable
                     xlsbUpdater.RenameTimeline(oldName, newName);
                 foreach (string timelineName in sheet.RemovedTimelines)
                     xlsbUpdater.RemoveTimeline(timelineName);
+                foreach (SlicerInfo slicer in sheet.Slicers)
+                {
+                    if (!string.Equals(slicer.Caption, slicer.OriginalCaption, StringComparison.Ordinal))
+                        xlsbUpdater.SetSlicerCaption(slicer.Name, slicer.Caption ?? string.Empty);
+                    if (slicer.SelectedIndexes is not null
+                        && !slicer.SelectedIndexes.SequenceEqual(slicer.OriginalSelectedIndexes ?? []))
+                    {
+                        if (!slicer.IsPivotSlicer)
+                            throw new UnsupportedFeatureException($"editing the selection of table slicer '{slicer.Name}' is not supported yet");
+                        xlsbUpdater.SetPivotSlicerSelection(slicer.Name, slicer.SelectedIndexes);
+                    }
+                }
+                foreach (TimelineInfo timeline in sheet.Timelines)
+                {
+                    if (!string.Equals(timeline.Caption, timeline.OriginalCaption, StringComparison.Ordinal))
+                        xlsbUpdater.SetTimelineCaption(timeline.Name, timeline.Caption ?? string.Empty);
+                    if (timeline.Start != timeline.OriginalStart || timeline.End != timeline.OriginalEnd)
+                        xlsbUpdater.SetTimelineBounds(timeline.Name, timeline.Start, timeline.End);
+                }
                 foreach ((string oldName, string newName) in sheet.RenamedPivots)
                     xlsbUpdater.RenamePivotTable(oldName, newName);
                 foreach (string pivotName in sheet.RemovedPivots)
@@ -1780,7 +1818,8 @@ public sealed class SlicerInfo
 
     internal string? OriginalName { get; set; }
     public required string CacheName { get; init; }
-    public string? Caption { get; init; }
+    /// <summary>Slicer caption (editable; written on save when changed).</summary>
+    public string? Caption { get; set; }
     public int Columns { get; init; } = 1;
     public bool IsPivotSlicer { get; init; }
     public string? FieldName { get; init; }
@@ -1790,8 +1829,21 @@ public sealed class SlicerInfo
     public int? Width { get; init; }
     public int? Height { get; init; }
 
-    /// <summary>Selected item indexes for pivot slicers; null when not stored that way (table slicers).</summary>
-    public IReadOnlyList<int>? SelectedIndexes { get; init; }
+    /// <summary>
+    /// Selected shared-cache item indexes (editable for pivot slicers on save;
+    /// null when the selection is not stored that way, as for table slicers).
+    /// </summary>
+    public IReadOnlyList<int>? SelectedIndexes { get; set; }
+
+    internal string? OriginalCaption { get; set; }
+    internal List<int>? OriginalSelectedIndexes { get; set; }
+
+    internal void AcceptEdits()
+    {
+        OriginalName = Name;
+        OriginalCaption = Caption;
+        OriginalSelectedIndexes = SelectedIndexes?.ToList();
+    }
 }
 
 /// <summary>A timeline definition loaded from the file (hosted on <see cref="Worksheet.Timelines"/>).</summary>
@@ -1801,14 +1853,31 @@ public sealed class TimelineInfo
 
     internal string? OriginalName { get; set; }
     public required string CacheName { get; init; }
-    public string? Caption { get; init; }
+    /// <summary>Timeline caption (editable; written on save when changed).</summary>
+    public string? Caption { get; set; }
     public string? FieldName { get; init; }
     public string? PivotName { get; init; }
-    public DateTime? Start { get; init; }
-    public DateTime? End { get; init; }
+
+    /// <summary>Filter start bound (editable; written on save when changed).</summary>
+    public DateTime? Start { get; set; }
+
+    /// <summary>Filter end bound (editable; written on save when changed).</summary>
+    public DateTime? End { get; set; }
     public string? Anchor { get; init; }
     public int? Width { get; init; }
     public int? Height { get; init; }
+
+    internal string? OriginalCaption { get; set; }
+    internal DateTime? OriginalStart { get; set; }
+    internal DateTime? OriginalEnd { get; set; }
+
+    internal void AcceptEdits()
+    {
+        OriginalName = Name;
+        OriginalCaption = Caption;
+        OriginalStart = Start;
+        OriginalEnd = End;
+    }
 }
 
 /// <summary>
@@ -2181,9 +2250,9 @@ public sealed class Worksheet
         _renamedTimelines.Clear();
         _removedTimelines.Clear();
         foreach (SlicerInfo slicer in _slicers)
-            slicer.OriginalName = slicer.Name;
+            slicer.AcceptEdits();
         foreach (TimelineInfo timeline in _timelines)
-            timeline.OriginalName = timeline.Name;
+            timeline.AcceptEdits();
     }
 
     private static bool ValuesEqual(object? left, object? right)

@@ -1742,6 +1742,104 @@ public sealed class XlsxUpdater : IDisposable
     /// <summary>Removes a timeline: its part, cache part, drawing frame, extLst items, relationships and cache defined name.</summary>
     public void RemoveTimeline(string name) => RemoveDrawingObject(name, timeline: true);
 
+    /// <summary>Sets a slicer's caption in its part.</summary>
+    public void SetSlicerCaption(string name, string caption)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(name);
+        ArgumentNullException.ThrowIfNull(caption);
+        var found = FindDrawingObjectPart(name, timeline: false);
+        var doc = UpdaterXmlUtils.LoadDocument(_package.GetPart(found.Part));
+        foreach (XmlElement element in UpdaterXmlUtils.Descendants(doc, "slicer"))
+        {
+            if (string.Equals(UpdaterXmlUtils.GetAttribute(element, "name"), name, StringComparison.Ordinal))
+                UpdaterXmlUtils.SetAttribute(element, "caption", caption);
+        }
+        _package.SetPart(found.Part, UpdaterXmlUtils.SaveDocument(doc));
+    }
+
+    /// <summary>Sets a pivot slicer's selected shared-cache item indexes in its cache part.</summary>
+    public void SetPivotSlicerSelection(string name, IReadOnlyList<int> selectedIndexes)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(name);
+        ArgumentNullException.ThrowIfNull(selectedIndexes);
+        var found = FindDrawingObjectPart(name, timeline: false);
+        string? cachePart = null;
+        foreach (string part in _package.PartNames)
+        {
+            if (!Regex.IsMatch(part, @"^xl/slicerCaches/[^/]+\.xml$", RegexOptions.CultureInvariant))
+                continue;
+            var candidate = UpdaterXmlUtils.LoadDocument(_package.GetPart(part));
+            XmlElement? root = UpdaterXmlUtils.FirstDescendant(candidate, "slicerCacheDefinition");
+            if (root is not null && string.Equals(UpdaterXmlUtils.GetAttribute(root, "name"), found.CacheName, StringComparison.Ordinal))
+            {
+                cachePart = part;
+                var doc = candidate;
+                var selected = new HashSet<int>(selectedIndexes);
+                bool anyItem = false;
+                foreach (XmlElement item in UpdaterXmlUtils.Descendants(root, "i"))
+                {
+                    anyItem = true;
+                    int x = int.TryParse(UpdaterXmlUtils.GetAttribute(item, "x"), NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed) ? parsed : -1;
+                    if (selected.Contains(x))
+                        UpdaterXmlUtils.SetAttribute(item, "s", "1");
+                    else
+                        item.RemoveAttribute("s");
+                }
+                if (!anyItem)
+                    throw new UnsupportedFeatureException($"XlsxUpdater: slicer '{name}' cache has no selectable items.");
+                _package.SetPart(part, UpdaterXmlUtils.SaveDocument(doc));
+                return;
+            }
+        }
+        throw new InvalidDataException($"XlsxUpdater: slicer cache '{found.CacheName}' was not found.");
+    }
+
+    /// <summary>Sets a timeline's caption in its part.</summary>
+    public void SetTimelineCaption(string name, string caption)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(name);
+        ArgumentNullException.ThrowIfNull(caption);
+        var found = FindDrawingObjectPart(name, timeline: true);
+        var doc = UpdaterXmlUtils.LoadDocument(_package.GetPart(found.Part));
+        foreach (XmlElement element in UpdaterXmlUtils.Descendants(doc, "timeline"))
+        {
+            if (string.Equals(UpdaterXmlUtils.GetAttribute(element, "name"), name, StringComparison.Ordinal))
+                UpdaterXmlUtils.SetAttribute(element, "caption", caption);
+        }
+        _package.SetPart(found.Part, UpdaterXmlUtils.SaveDocument(doc));
+    }
+
+    /// <summary>Sets a timeline cache's bounds (null bounds are left unchanged).</summary>
+    public void SetTimelineBounds(string name, DateTime? start, DateTime? end)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(name);
+        var found = FindDrawingObjectPart(name, timeline: true);
+        string Format(DateTime value) => value.ToString("yyyy-MM-ddTHH:mm:ss", CultureInfo.InvariantCulture);
+        foreach (string part in _package.PartNames)
+        {
+            if (!Regex.IsMatch(part, @"^xl/timelineCaches/[^/]+\.xml$", RegexOptions.CultureInvariant))
+                continue;
+            var doc = UpdaterXmlUtils.LoadDocument(_package.GetPart(part));
+            XmlElement? root = UpdaterXmlUtils.FirstDescendant(doc, "timelineCacheDefinition");
+            if (root is null || !string.Equals(UpdaterXmlUtils.GetAttribute(root, "name"), found.CacheName, StringComparison.Ordinal))
+                continue;
+            XmlElement? bounds = UpdaterXmlUtils.Descendants(root, "bounds").FirstOrDefault();
+            if (bounds is null)
+                throw new InvalidDataException($"XlsxUpdater: timeline cache '{found.CacheName}' has no bounds element.");
+            if (start is { } s)
+                UpdaterXmlUtils.SetAttribute(bounds, "startDate", Format(s));
+            if (end is { } e)
+                UpdaterXmlUtils.SetAttribute(bounds, "endDate", Format(e));
+            _package.SetPart(part, UpdaterXmlUtils.SaveDocument(doc));
+            return;
+        }
+        throw new InvalidDataException($"XlsxUpdater: timeline cache '{found.CacheName}' was not found.");
+    }
+
     /// <summary>
     /// Replaces a pivot table's cache and table parts with a newly rendered
     /// definition (from the Workbook model's pivot editing): registers value

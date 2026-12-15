@@ -8,6 +8,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Slicer/timeline content editing on loaded workbooks: pivot slicer
+  selection and captions, timeline captions and bounds are written on save
+  when the model's `SlicerInfo`/`TimelineInfo` values differ from the file.
 - Slicer/timeline rename and removal on loaded workbooks:
   `Worksheet.RenameSlicer`/`RemoveSlicer`/`RenameTimeline`/`RemoveTimeline`
   staged to updater methods in both formats (parts, caches, drawing frames,

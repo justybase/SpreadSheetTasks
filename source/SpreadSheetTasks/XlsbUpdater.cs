@@ -4507,6 +4507,134 @@ public sealed class XlsbUpdater : IDisposable
         ApplyParts(updates, removedParts);
     }
 
+    /// <summary>Sets a slicer's caption in its binary part (the caption wide string of its BrtSlicer record).</summary>
+    public void SetSlicerCaption(string name, string caption)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(name);
+        ArgumentNullException.ThrowIfNull(caption);
+        var found = FindXlsbSlicerPart(name);
+        byte[] bytes = _package.GetPart(found.Part);
+        using var rebuilt = new MemoryStream();
+        foreach (var record in XlsbFormulaContext.ReadRecords(bytes))
+        {
+            if (record.Id == 0x43B)
+            {
+                (string slicerName, int afterName) = ReadStylesWide(bytes, record.DataStart + 17, record.DataEnd);
+                if (string.Equals(slicerName, name, StringComparison.Ordinal))
+                {
+                    (string _, int afterCache) = ReadStylesWide(bytes, afterName, record.DataEnd);
+                    byte[] payload = new byte[afterCache - record.DataStart + 4 + caption.Length * 2];
+                    Array.Copy(bytes, record.DataStart, payload, 0, afterCache - record.DataStart);
+                    WideBytes(caption).CopyTo(payload.AsSpan(afterCache - record.DataStart));
+                    byte[] recordBytes = Biff12UpdaterUtils.BuildRecord(0x43B, payload);
+                    rebuilt.Write(recordBytes, 0, recordBytes.Length);
+                    continue;
+                }
+            }
+            rebuilt.Write(bytes, record.HeaderStart, record.DataEnd - record.HeaderStart);
+        }
+        _package.SetPart(found.Part, rebuilt.ToArray());
+    }
+
+    /// <summary>Sets a pivot slicer's selected shared-cache item indexes in its cache part (BrtSlicerCacheDef items).</summary>
+    public void SetPivotSlicerSelection(string name, IReadOnlyList<int> selectedIndexes)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(name);
+        ArgumentNullException.ThrowIfNull(selectedIndexes);
+        var found = FindXlsbSlicerPart(name);
+        var selected = new HashSet<int>(selectedIndexes);
+        foreach (string part in TypedRelationships("xl/_rels/workbook.bin.rels")
+            .Where(r => r.Type.EndsWith("/slicerCache", StringComparison.Ordinal))
+            .Select(r => XlsxUpdater.NormalizePartTarget("xl", r.Target)))
+        {
+            if (!_package.Contains(part))
+                continue;
+            byte[] bytes = _package.GetPart(part);
+            string? cacheName = null;
+            foreach (var record in XlsbFormulaContext.ReadRecords(bytes))
+            {
+                if (record.Id == 0x435 && record.DataEnd - record.DataStart >= 4)
+                    cacheName = ReadStylesWide(bytes, record.DataStart, record.DataEnd).Value;
+            }
+            if (!string.Equals(cacheName, found.CacheName, StringComparison.Ordinal))
+                continue;
+            using var rebuilt = new MemoryStream();
+            foreach (var record in XlsbFormulaContext.ReadRecords(bytes))
+            {
+                if (record.Id == 0x44E && record.DataEnd - record.DataStart >= 4)
+                {
+                    uint itemCount = BitConverter.ToUInt32(bytes, record.DataStart);
+                    byte[] payload = new byte[4 + itemCount * 5];
+                    BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(0), itemCount);
+                    for (uint i = 0; i < itemCount; i++)
+                    {
+                        int offset = record.DataStart + 4 + (int)i * 5;
+                        if (offset + 5 > record.DataEnd)
+                            break;
+                        Array.Copy(bytes, offset, payload, 4 + (int)i * 5, 5);
+                        int itemIndex = (int)BitConverter.ToUInt32(bytes, offset);
+                        payload[4 + (int)i * 5 + 4] = selected.Contains(itemIndex) ? (byte)1 : (byte)0;
+                    }
+                    byte[] recordBytes = Biff12UpdaterUtils.BuildRecord(0x44E, payload);
+                    rebuilt.Write(recordBytes, 0, recordBytes.Length);
+                }
+                else
+                {
+                    rebuilt.Write(bytes, record.HeaderStart, record.DataEnd - record.HeaderStart);
+                }
+            }
+            _package.SetPart(part, rebuilt.ToArray());
+            return;
+        }
+        throw new InvalidDataException($"XlsbUpdater: slicer cache '{found.CacheName}' was not found.");
+    }
+
+    /// <summary>Sets a timeline's caption in its part.</summary>
+    public void SetTimelineCaption(string name, string caption)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(name);
+        ArgumentNullException.ThrowIfNull(caption);
+        var found = FindXlsbTimelinePart(name);
+        var doc = UpdaterXmlUtils.LoadDocument(_package.GetPart(found.Part));
+        foreach (XmlElement element in UpdaterXmlUtils.Descendants(doc, "timeline"))
+        {
+            if (string.Equals(UpdaterXmlUtils.GetAttribute(element, "name"), name, StringComparison.Ordinal))
+                UpdaterXmlUtils.SetAttribute(element, "caption", caption);
+        }
+        _package.SetPart(found.Part, UpdaterXmlUtils.SaveDocument(doc));
+    }
+
+    /// <summary>Sets a timeline cache's bounds (null bounds are left unchanged).</summary>
+    public void SetTimelineBounds(string name, DateTime? start, DateTime? end)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(name);
+        var found = FindXlsbTimelinePart(name);
+        string Format(DateTime value) => value.ToString("yyyy-MM-ddTHH:mm:ss", CultureInfo.InvariantCulture);
+        foreach (string part in _package.PartNames)
+        {
+            if (!Regex.IsMatch(part, @"^xl/timelineCaches/[^/]+\.xml$", RegexOptions.CultureInvariant))
+                continue;
+            var doc = UpdaterXmlUtils.LoadDocument(_package.GetPart(part));
+            XmlElement? root = UpdaterXmlUtils.FirstDescendant(doc, "timelineCacheDefinition");
+            if (root is null || !string.Equals(UpdaterXmlUtils.GetAttribute(root, "name"), found.CacheName, StringComparison.Ordinal))
+                continue;
+            XmlElement? bounds = UpdaterXmlUtils.Descendants(root, "bounds").FirstOrDefault();
+            if (bounds is null)
+                throw new InvalidDataException($"XlsbUpdater: timeline cache '{found.CacheName}' has no bounds element.");
+            if (start is { } s)
+                UpdaterXmlUtils.SetAttribute(bounds, "startDate", Format(s));
+            if (end is { } e)
+                UpdaterXmlUtils.SetAttribute(bounds, "endDate", Format(e));
+            _package.SetPart(part, UpdaterXmlUtils.SaveDocument(doc));
+            return;
+        }
+        throw new InvalidDataException($"XlsbUpdater: timeline cache '{found.CacheName}' was not found.");
+    }
+
     /// <summary>
     /// Removes a pivot table: its part (and its cache part and workbook cache
     /// entry when no other pivot uses the cache), the sheet/workbook
