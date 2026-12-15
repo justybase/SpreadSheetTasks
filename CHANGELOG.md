@@ -8,6 +8,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Loaded pivot definitions on the Workbook model: `Worksheet.Pivots`
+  (`PivotInfo` with name, cache, location, source, field layout and data
+  fields) parsed from pivot parts in both XLSX and XLSB on `Load`.
 - Write-only workbook model (`WriteOnlyWorkbook.Create`,
   `WriteOnlyWorksheet.Append`) delegating to the streaming writers on save,
   plus `Worksheet.AppendRow` on the editable model.

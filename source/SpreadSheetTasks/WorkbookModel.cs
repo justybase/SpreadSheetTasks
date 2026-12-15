@@ -82,7 +82,10 @@ public sealed class Workbook : IDisposable
         List<NamedStyle> namedStyles = remote
             ? []
             : ParseNamedStyles(Path.GetFullPath(path), isXlsb);
-        return new Workbook(remote ? null : Path.GetFullPath(path), isXlsb, sheets, namedStyles: namedStyles);
+        var workbook = new Workbook(remote ? null : Path.GetFullPath(path), isXlsb, sheets, namedStyles: namedStyles);
+        if (!remote)
+            workbook.ParseLoadedPivots(Path.GetFullPath(path), isXlsb);
+        return workbook;
     }
 
     /// <summary>Named cell styles registered on this workbook (Normal first for loaded files).</summary>
@@ -203,6 +206,338 @@ public sealed class Workbook : IDisposable
         {
             return [];
         }
+    }
+
+    private void ParseLoadedPivots(string fullPath, bool isXlsb)
+    {
+        try
+        {
+            using var archive = ZipFile.OpenRead(fullPath);
+            Dictionary<string, List<PivotInfo>> bySheet = isXlsb
+                ? ParsePivotsXlsb(archive)
+                : ParsePivotsXlsx(archive);
+            foreach (Worksheet sheet in _sheets)
+            {
+                if (bySheet.TryGetValue(sheet.Name, out var pivots))
+                    sheet.SetPivots(pivots);
+            }
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException or System.Xml.XmlException or KeyNotFoundException)
+        {
+            // Pivot exposure is best-effort; values remain loadable without it.
+        }
+    }
+
+    private static byte[]? ReadEntryBytes(ZipArchive archive, string name)
+    {
+        var entry = archive.GetEntry(name);
+        if (entry is null)
+            return null;
+        using var stream = entry.Open();
+        using var memory = new MemoryStream();
+        stream.CopyTo(memory);
+        return memory.ToArray();
+    }
+
+    private static Dictionary<string, string> ReadRelationships(ZipArchive archive, string relsPath)
+    {
+        var result = new Dictionary<string, string>(StringComparer.Ordinal);
+        byte[]? bytes = ReadEntryBytes(archive, relsPath);
+        if (bytes is null)
+            return result;
+        using var stream = new MemoryStream(bytes, writable: false);
+        XDocument document = XDocument.Load(stream);
+        XNamespace ns = document.Root!.Name.Namespace;
+        foreach (XElement rel in document.Root.Elements(ns + "Relationship"))
+        {
+            string id = rel.Attribute("Id")?.Value ?? string.Empty;
+            string target = rel.Attribute("Target")?.Value ?? string.Empty;
+            string type = rel.Attribute("Type")?.Value ?? string.Empty;
+            result[id] = target;
+            _ = type;
+        }
+        return result;
+    }
+
+    private static string NormalizePivotTarget(string baseDirectory, string target)
+    {
+        if (target.StartsWith('/'))
+            return target[1..];
+        var parts = new List<string>(baseDirectory.Split('/', StringSplitOptions.RemoveEmptyEntries));
+        foreach (string segment in target.Split('/'))
+        {
+            if (segment is "." or "")
+                continue;
+            if (segment == "..")
+            {
+                if (parts.Count > 0)
+                    parts.RemoveAt(parts.Count - 1);
+            }
+            else
+            {
+                parts.Add(segment);
+            }
+        }
+        return string.Join('/', parts);
+    }
+
+    private static Dictionary<string, List<PivotInfo>> ParsePivotsXlsx(ZipArchive archive)
+    {
+        var bySheet = new Dictionary<string, List<PivotInfo>>(StringComparer.OrdinalIgnoreCase);
+        byte[]? workbookBytes = ReadEntryBytes(archive, "xl/workbook.xml");
+        if (workbookBytes is null)
+            return bySheet;
+        XNamespace relNs = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        using var wbStream = new MemoryStream(workbookBytes, writable: false);
+        XDocument workbook = XDocument.Load(wbStream);
+        XNamespace ns = workbook.Root!.Name.Namespace;
+        Dictionary<string, string> wbRels = ReadRelationships(archive, "xl/_rels/workbook.xml.rels");
+
+        // Cache definitions by cacheId.
+        var caches = new Dictionary<int, (string? Table, string? Sheet, string? Ref, List<string> Fields)>();
+        foreach (XElement cache in workbook.Root.Element(ns + "pivotCaches")?.Elements(ns + "pivotCache") ?? [])
+        {
+            int cacheId = int.TryParse(cache.Attribute("cacheId")?.Value, out int parsed) ? parsed : -1;
+            string? rid = cache.Attribute(relNs + "id")?.Value;
+            if (rid is null || !wbRels.TryGetValue(rid, out string? target))
+                continue;
+            string cachePath = NormalizePivotTarget("xl", target);
+            (string? Table, string? Sheet, string? Ref, List<string> Fields) info = (null, null, null, []);
+            if (ReadEntryBytes(archive, cachePath) is { } cacheBytes)
+            {
+                using var cacheStream = new MemoryStream(cacheBytes, writable: false);
+                XDocument cacheDoc = XDocument.Load(cacheStream);
+                XNamespace cns = cacheDoc.Root!.Name.Namespace;
+                XElement? source = cacheDoc.Root.Element(cns + "cacheSource")?.Element(cns + "worksheetSource");
+                if (source is not null)
+                {
+                    info = (source.Attribute("name")?.Value, source.Attribute("sheet")?.Value,
+                        source.Attribute("ref")?.Value, info.Fields);
+                }
+                var fields = new List<string>();
+                foreach (XElement field in cacheDoc.Root.Element(cns + "cacheFields")?.Elements(cns + "cacheField") ?? [])
+                    fields.Add(field.Attribute("name")?.Value ?? field.Attribute("caption")?.Value ?? string.Empty);
+                info.Fields = fields;
+            }
+            caches[cacheId] = info;
+        }
+
+        foreach (XElement sheetElement in workbook.Root.Element(ns + "sheets")?.Elements(ns + "sheet") ?? [])
+        {
+            string sheetName = sheetElement.Attribute("name")?.Value ?? string.Empty;
+            string? rid = sheetElement.Attribute(relNs + "id")?.Value;
+            if (rid is null || !wbRels.TryGetValue(rid, out string? sheetTarget))
+                continue;
+            string sheetPath = NormalizePivotTarget("xl", sheetTarget);
+            string directory = sheetPath[..sheetPath.LastIndexOf('/')];
+            string fileName = sheetPath[(sheetPath.LastIndexOf('/') + 1)..];
+            Dictionary<string, string> sheetRels = ReadRelationships(archive, $"{directory}/_rels/{fileName}.rels");
+            var pivots = new List<PivotInfo>();
+            foreach (string relTarget in sheetRels.Values)
+            {
+                if (!relTarget.Contains("pivotTables/", StringComparison.Ordinal))
+                    continue;
+                string pivotPath = NormalizePivotTarget(directory, relTarget);
+                if (ReadEntryBytes(archive, pivotPath) is not { } pivotBytes)
+                    continue;
+                pivots.Add(ParsePivotTableXml(pivotBytes, caches));
+            }
+            if (pivots.Count > 0)
+                bySheet[sheetName] = pivots;
+        }
+        return bySheet;
+    }
+
+    private static PivotInfo ParsePivotTableXml(byte[] bytes, Dictionary<int, (string? Table, string? Sheet, string? Ref, List<string> Fields)> caches)
+    {
+        using var stream = new MemoryStream(bytes, writable: false);
+        XDocument document = XDocument.Load(stream);
+        XElement root = document.Root!;
+        XNamespace ns = root.Name.Namespace;
+        int cacheId = int.TryParse(root.Attribute("cacheId")?.Value, out int parsed) ? parsed : -1;
+        caches.TryGetValue(cacheId, out var cache);
+        List<int> Indexes(string container, string child, string attr)
+        {
+            var result = new List<int>();
+            foreach (XElement e in root.Element(ns + container)?.Elements(ns + child) ?? [])
+            {
+                if (int.TryParse(e.Attribute(attr)?.Value, out int v))
+                    result.Add(v);
+            }
+            return result;
+        }
+        var values = new List<PivotValueInfo>();
+        foreach (XElement dataField in root.Element(ns + "dataFields")?.Elements(ns + "dataField") ?? [])
+        {
+            string? fld = dataField.Attribute("fld")?.Value ?? dataField.Attribute("fldGroup")?.Value;
+            int fieldIndex = int.TryParse(fld, out int fv) ? fv : -1;
+            values.Add(new PivotValueInfo(
+                fieldIndex,
+                dataField.Attribute("subtotal")?.Value ?? "sum",
+                dataField.Attribute("name")?.Value));
+        }
+        return new PivotInfo
+        {
+            Name = root.Attribute("name")?.Value ?? string.Empty,
+            CacheId = cacheId,
+            LocationRef = root.Element(ns + "location")?.Attribute("ref")?.Value,
+            SourceTableName = cache.Table,
+            SourceSheetName = cache.Sheet,
+            SourceRef = cache.Ref,
+            FieldNames = cache.Fields ?? [],
+            RowFieldIndexes = Indexes("rowFields", "field", "x"),
+            ColumnFieldIndexes = Indexes("colFields", "field", "x"),
+            PageFieldIndexes = Indexes("pageFields", "pageField", "field"),
+            Values = values,
+        };
+    }
+
+    private static (string Value, int Next) ReadWideString(byte[] data, int offset, int end)
+    {
+        if (offset + 4 > end)
+            return (string.Empty, end);
+        uint count = BitConverter.ToUInt32(data, offset);
+        offset += 4;
+        int available = Math.Max(0, (end - offset) / 2);
+        int take = (int)Math.Min(count, (uint)available);
+        return (Encoding.Unicode.GetString(data, offset, take * 2), offset + take * 2);
+    }
+
+    private static Dictionary<string, List<PivotInfo>> ParsePivotsXlsb(ZipArchive archive)
+    {
+        var bySheet = new Dictionary<string, List<PivotInfo>>(StringComparer.OrdinalIgnoreCase);
+        byte[]? workbookBytes = ReadEntryBytes(archive, "xl/workbook.bin");
+        if (workbookBytes is null)
+            return bySheet;
+        Dictionary<string, string> wbRels = ReadRelationships(archive, "xl/_rels/workbook.bin.rels");
+
+        // Sheet relId -> sheet name from BrtBundleSh (0x9C) records.
+        var sheetNameByPart = new Dictionary<string, string>(StringComparer.Ordinal);
+        var cachePartByCacheId = new Dictionary<int, string>();
+        var workbookRecords = XlsbFormulaContext.ReadRecords(workbookBytes);
+        for (int i = 0; i < workbookRecords.Count; i++)
+        {
+            var record = workbookRecords[i];
+            if (record.Id == 0x9C && record.DataEnd - record.DataStart >= 12)
+            {
+                int cursor = record.DataStart + 8;
+                (string relId, int afterRel) = ReadWideString(workbookBytes, cursor, record.DataEnd);
+                (string name, _) = ReadWideString(workbookBytes, cursor + 4 + relId.Length * 2, record.DataEnd);
+                _ = afterRel;
+                if (relId.Length > 0 && wbRels.TryGetValue(relId, out string? target))
+                    sheetNameByPart[NormalizePivotTarget("xl", target)] = name;
+            }
+            else if (record.Id == 0x182 && record.DataEnd - record.DataStart >= 8)
+            {
+                int cacheId = (int)BitConverter.ToUInt32(workbookBytes, record.DataStart);
+                (string relId, _) = ReadWideString(workbookBytes, record.DataStart + 4, record.DataEnd);
+                if (wbRels.TryGetValue(relId, out string? target))
+                    cachePartByCacheId[cacheId] = NormalizePivotTarget("xl", target);
+            }
+        }
+
+        // Cache definitions: source table (0xBB) + field names (0xB7 wide at offset 20).
+        var caches = new Dictionary<int, (string? Table, List<string> Fields)>();
+        foreach (var (cacheId, cachePath) in cachePartByCacheId)
+        {
+            string? table = null;
+            var fields = new List<string>();
+            if (ReadEntryBytes(archive, cachePath) is { } cacheBytes)
+            {
+                foreach (var record in XlsbFormulaContext.ReadRecords(cacheBytes))
+                {
+                    if (record.Id == 0xBB && record.DataEnd - record.DataStart > 3)
+                        (table, _) = ReadWideString(cacheBytes, record.DataStart + 3, record.DataEnd);
+                    else if (record.Id == 0xB7 && record.DataEnd - record.DataStart > 20)
+                        fields.Add(ReadWideString(cacheBytes, record.DataStart + 20, record.DataEnd).Value);
+                }
+            }
+            caches[cacheId] = (table, fields);
+        }
+
+        string[] functions = ["sum", "count", "average", "max", "min"];
+        foreach (string sheetPart in sheetNameByPart.Keys.ToList())
+        {
+            if (!sheetNameByPart.TryGetValue(sheetPart, out string? sheetName))
+                continue;
+            string directory = sheetPart[..sheetPart.LastIndexOf('/')];
+            string fileName = sheetPart[(sheetPart.LastIndexOf('/') + 1)..];
+            Dictionary<string, string> sheetRels = ReadRelationships(archive, $"{directory}/_rels/{fileName}.rels");
+            var pivots = new List<PivotInfo>();
+            foreach (string relTarget in sheetRels.Values)
+            {
+                if (!relTarget.Contains("pivotTables/", StringComparison.Ordinal))
+                    continue;
+                string pivotPath = NormalizePivotTarget(directory, relTarget);
+                if (ReadEntryBytes(archive, pivotPath) is not { } pivotBytes)
+                    continue;
+                string name = string.Empty;
+                int cacheId = -1;
+                string? locationRef = null;
+                string? caption = null;
+                var rowFields = new List<int>();
+                var colFields = new List<int>();
+                var pageFields = new List<int>();
+                var values = new List<PivotValueInfo>();
+                int fieldIndex = 0;
+                foreach (var record in XlsbFormulaContext.ReadRecords(pivotBytes))
+                {
+                    int payloadLength = record.DataEnd - record.DataStart;
+                    switch (record.Id)
+                    {
+                        case 0x118 when payloadLength >= 32:
+                            cacheId = (int)BitConverter.ToUInt32(pivotBytes, record.DataStart + 28);
+                            (name, int afterName) = ReadWideString(pivotBytes, record.DataStart + 32, record.DataEnd);
+                            (caption, _) = ReadWideString(pivotBytes, afterName, record.DataEnd);
+                            break;
+                        case 0x13A when payloadLength >= 16:
+                            uint firstRow = BitConverter.ToUInt32(pivotBytes, record.DataStart);
+                            uint lastRow = BitConverter.ToUInt32(pivotBytes, record.DataStart + 4);
+                            uint firstCol = BitConverter.ToUInt32(pivotBytes, record.DataStart + 8);
+                            uint lastCol = BitConverter.ToUInt32(pivotBytes, record.DataStart + 12);
+                            locationRef = $"{UpdaterXmlUtils.ColumnToLetters((int)firstCol)}{firstRow + 1}:"
+                                + $"{UpdaterXmlUtils.ColumnToLetters((int)lastCol)}{lastRow + 1}";
+                            break;
+                        case 0x11D when payloadLength >= 1:
+                            byte axis = pivotBytes[record.DataStart];
+                            if ((axis & 0x01) != 0) rowFields.Add(fieldIndex);
+                            if ((axis & 0x02) != 0) colFields.Add(fieldIndex);
+                            if ((axis & 0x04) != 0) pageFields.Add(fieldIndex);
+                            fieldIndex++;
+                            break;
+                        case 0x121 when payloadLength >= 4:
+                            int pageField = (int)BitConverter.ToUInt32(pivotBytes, record.DataStart);
+                            if (!pageFields.Contains(pageField))
+                                pageFields.Add(pageField);
+                            break;
+                        case 0x125 when payloadLength >= 25:
+                            int valueField = (int)BitConverter.ToUInt32(pivotBytes, record.DataStart);
+                            uint subtotal = BitConverter.ToUInt32(pivotBytes, record.DataStart + 4);
+                            string fn = subtotal < (uint)functions.Length ? functions[(int)subtotal] : "sum";
+                            (string valueCaption, _) = ReadWideString(pivotBytes, record.DataStart + 25, record.DataEnd);
+                            values.Add(new PivotValueInfo(valueField, fn, valueCaption.Length > 0 ? valueCaption : null));
+                            break;
+                    }
+                }
+                _ = caption;
+                caches.TryGetValue(cacheId, out var cacheInfo);
+                pivots.Add(new PivotInfo
+                {
+                    Name = name,
+                    CacheId = cacheId,
+                    LocationRef = locationRef,
+                    SourceTableName = cacheInfo.Table,
+                    FieldNames = cacheInfo.Fields ?? [],
+                    RowFieldIndexes = rowFields,
+                    ColumnFieldIndexes = colFields,
+                    PageFieldIndexes = pageFields,
+                    Values = values,
+                });
+            }
+            if (pivots.Count > 0)
+                bySheet[sheetName] = pivots;
+        }
+        return bySheet;
     }
 
     private static int GetInt(XElement element, string attribute)
@@ -664,6 +999,30 @@ public sealed class Workbook : IDisposable
     private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(_disposed, this);
 }
 
+/// <summary>One data field of a loaded pivot table.</summary>
+public sealed record PivotValueInfo(int FieldIndex, string Function, string? Caption);
+
+/// <summary>
+/// A pivot table definition loaded from the file (hosted on
+/// <see cref="Worksheet.Pivots"/>): name, cache, location, source and the
+/// field layout. Field indexes refer to <see cref="FieldNames"/> (the pivot
+/// cache's fields, in order).
+/// </summary>
+public sealed class PivotInfo
+{
+    public required string Name { get; init; }
+    public required int CacheId { get; init; }
+    public string? LocationRef { get; init; }
+    public string? SourceTableName { get; init; }
+    public string? SourceSheetName { get; init; }
+    public string? SourceRef { get; init; }
+    public IReadOnlyList<string> FieldNames { get; init; } = [];
+    public IReadOnlyList<int> RowFieldIndexes { get; init; } = [];
+    public IReadOnlyList<int> ColumnFieldIndexes { get; init; } = [];
+    public IReadOnlyList<int> PageFieldIndexes { get; init; } = [];
+    public IReadOnlyList<PivotValueInfo> Values { get; init; } = [];
+}
+
 /// <summary>
 /// One worksheet of a loaded <see cref="Workbook"/>: cell values keyed by
 /// absolute zero-based row/column, edited through A1 references such as
@@ -693,6 +1052,13 @@ public sealed class Worksheet
     }
 
     public string Name { get; internal set; }
+
+    private List<PivotInfo> _pivots = [];
+
+    /// <summary>Pivot tables hosted on this worksheet (loaded workbooks only; empty otherwise).</summary>
+    public IReadOnlyList<PivotInfo> Pivots => _pivots;
+
+    internal void SetPivots(List<PivotInfo> pivots) => _pivots = pivots;
 
     /// <summary>Name under which the sheet exists in the source file; null for a sheet added to the model.</summary>
     internal string? OriginalName { get; private set; }

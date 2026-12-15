@@ -175,6 +175,52 @@ public class WorkbookModelTests
         }
     }
 
+    [Theory]
+    [InlineData(".xlsx")]
+    [InlineData(".xlsb")]
+    public void Workbook_Load_ParsesPivotDefinitions(string extension)
+    {
+        string path = SylvanInteropTestHelpers.CreateTempExcelPath(extension);
+        try
+        {
+            var table = new ExcelTable("SalesTable", "A1:C4");
+            using (var writer = ExcelWriter.CreateWriter(path))
+            {
+                writer.AddSheet("Data");
+                writer.WriteSheet(new object?[][]
+                {
+                    ["Region", "When", "Sales"],
+                    ["North", new DateTime(2024, 1, 15), 1300],
+                    ["South", new DateTime(2024, 6, 20), 1600],
+                    ["North", new DateTime(2024, 11, 5), 1400],
+                }, new SheetOptions
+                {
+                    Tables = [table],
+                    Pivots =
+                    [
+                        new PivotTable(table, rows: "Region",
+                            values: [new PivotValue("Sales")], location: "A6", name: "ByRegion"),
+                    ],
+                }, headers: false);
+            }
+
+            using var workbook = Workbook.Load(path);
+            PivotInfo pivot = Assert.Single(workbook["Data"].Pivots);
+            Assert.Equal("ByRegion", pivot.Name);
+            Assert.Equal("SalesTable", pivot.SourceTableName);
+            Assert.Contains("A6", pivot.LocationRef);
+            Assert.Equal(["Region", "When", "Sales"], pivot.FieldNames);
+            Assert.Equal([0], pivot.RowFieldIndexes);
+            PivotValueInfo value = Assert.Single(pivot.Values);
+            Assert.Equal(2, value.FieldIndex);
+            Assert.Equal("sum", value.Function);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
     [Fact]
     public void Workbook_SaveInPlace_OverwritesSource()
     {
