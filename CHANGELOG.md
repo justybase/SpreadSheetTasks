@@ -50,6 +50,17 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Open-ended style ranges (`B:D`, `B2:D`, `1:1`) and per-cell
   `StyledCell(value, style)` values, which overlay header and range styles
   property-by-property; open ranges style only the rows actually written.
+- Rich text cells: `CellRichText`, `TextBlock` and `InlineFont` (rich runs with
+  bold/italic/underline/strike/size/color/name/vertAlign/family/charset/
+  scheme/outline/shadow/condense/extend). XLSX writes `<r>` runs inline or in
+  the shared-string table; XLSB writes rich shared-string (`StrRun`) records
+  with fonts registered in the workbook font table (rich cells always use the
+  shared-string table, even with `useSharedStrings: false`). Rich cells work
+  with `StyledCell` and `FormattedCell`, and streaming readers return the
+  concatenated plain text. XlsbWriter now also always writes
+  `xl/theme/theme1.xml` (Calibri theme), matching the XLSX default font in
+  Excel; Excel COM confirms identical per-character fonts across XLSX, shared
+  XLSB and inline XLSB rich text.
 - `DifferentialStyle` and `NamedStyle` model types (conditional-formatting
   and workbook-model wiring follow in later phases).
 - XLSB custom number formats now start at id 167, avoiding a collision with

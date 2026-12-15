@@ -12,6 +12,7 @@
    - [Cell styles](#cell-styles)
    - [Sheet options](#sheet-options)
    - [Formulas](#formulas)
+   - [Rich text](#rich-text)
    - [Multi-sheet write](#multi-sheet-write)
    - [Write with Autofilter](#write-with-autofilter)
    - [Write with formatted cells](#write-with-formatted-cells)
@@ -330,6 +331,37 @@ while (reader.Read())
 XLSB formula writing and reading are refused with
 `UnsupportedFeatureException` until the BIFF12 formula compiler lands; see
 [the parity matrix](parity.md).
+
+### Rich text
+
+`CellRichText` combines plain strings with `TextBlock` runs, each carrying an
+`InlineFont` (name, size, bold, italic, underline, strike, color, vertAlign,
+family, charset, scheme and the outline/shadow/condense/extend flags). Both
+`XlsxWriter` and `XlsbWriter` write the formatting runs, including inside
+`StyledCell` and `FormattedCell` values; streaming readers return the plain
+text. XLSB stores rich text in its shared-string table even when
+`useSharedStrings: false`.
+
+```csharp
+using SpreadSheetTasks;
+
+using var writer = new XlsxWriter("rich.xlsx"); // works the same with XlsbWriter
+writer.AddSheet("Text");
+writer.WriteSheet(new object?[][]
+{
+    new object?[]
+    {
+        new CellRichText(
+            "Total: ",
+            new TextBlock(new InlineFont(bold: true, color: "C00000", size: 14), "1 234"),
+            " EUR"),
+    },
+}, headers: false);
+```
+
+`RunsXml(prefix)` returns the SpreadsheetML `<r>` runs (empty text renders
+`<t/>`); `ToString()` and `AsList()` give the plain text. Rich-text model
+reading lands with the Workbook model; see [the parity matrix](parity.md).
 
 ### Hyperlinks
 

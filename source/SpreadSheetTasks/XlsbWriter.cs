@@ -548,6 +548,12 @@ namespace SpreadSheetTasks
 
                 int styleXf = cellStyle is not null ? RegisterStyle(cellStyle) : -1;
 
+                if (rawVal is CellRichText richText)
+                {
+                    WriteRichString(richText, column, boldedStyle, styleXf);
+                    continue;
+                }
+
                 if (_newTypes[column] == TypeCode.String) // string
                 {
                     string stringValue = _dataColReader.GetString(column);
@@ -756,6 +762,12 @@ namespace SpreadSheetTasks
 
             if (val is string coercedText && TryWriteCoercedString(coercedText, column, xfIndex))
             {
+                return;
+            }
+
+            if (val is CellRichText richText)
+            {
+                WriteRichString(richText, column, bolded: false, styleOverride: xfIndex);
                 return;
             }
 
@@ -1100,14 +1112,109 @@ namespace SpreadSheetTasks
                 return;
             }
 
-            ref var index = ref CollectionsMarshal.GetValueRefOrAddDefault(_sstDic, stringValue, out bool exists);
-            if (!exists)
-            {
-                index = _sstCntUnique;
-                _sstCntUnique++;
-            }
+            int index = _sharedStrings.GetOrAddPlain(stringValue);
             WriteStringFromShared(index, colNum, bolded, styleOverride);
-            _sstCntAll++;
+        }
+
+        /// <summary>
+        /// Writes a rich-text cell. Rich text always goes to the shared-string table
+        /// (also with <c>useSharedStrings: false</c>), as Excel does; the SST part is
+        /// emitted whenever the table contains a rich item.
+        /// </summary>
+        private void WriteRichString(CellRichText rich, int colNum, bool bolded, int styleOverride)
+        {
+            var texts = new StringBuilder();
+            var runs = new List<(int Start, int FontId)>();
+            int position = 0;
+            int currentFontId = 0;
+
+            foreach (object part in rich)
+            {
+                string text;
+                int fontId;
+                if (part is TextBlock block)
+                {
+                    text = block.Text;
+                    if (text.Length == 0)
+                        continue;
+                    fontId = RegisterRichFont(block.Font);
+                }
+                else
+                {
+                    text = (string)part;
+                    if (text.Length == 0)
+                        continue;
+                    fontId = 0;
+                }
+
+                if (fontId != currentFontId)
+                {
+                    runs.Add((position, fontId));
+                    if (runs.Count > 32767)
+                        throw new ArgumentException("XLSB rich text supports at most 32767 formatting runs.", nameof(rich));
+                    currentFontId = fontId;
+                }
+                texts.Append(text);
+                position += text.Length;
+            }
+
+            string plainText = texts.ToString();
+            if (runs.Count == 0)
+            {
+                WriteString(plainText, colNum, bolded, styleOverride);
+                return;
+            }
+
+            ValidateCellText(plainText);
+            byte[] payload = BuildRichStringPayload(plainText, runs);
+            int stringIndex = _sharedStrings.GetOrAddRich(
+                Convert.ToBase64String(payload),
+                new SharedStringEntry { Text = plainText, RichBinPayload = payload });
+            WriteStringFromShared(stringIndex, colNum, bolded, styleOverride);
+        }
+
+        private int RegisterRichFont(InlineFont font)
+        {
+            if (font.Name is { Length: > 31 })
+                throw new ArgumentException("XLSB font names are limited to 31 characters.", nameof(font));
+            if (font.Color?.Indexed is int indexed && (uint)indexed > byte.MaxValue)
+                throw new ArgumentOutOfRangeException(nameof(font), indexed, "XLSB indexed colors must be 0..255.");
+
+            var resolved = new Font(
+                name: font.Name, size: font.Size, bold: font.Bold, italic: font.Italic,
+                strike: font.Strike, underline: font.Underline, vertAlign: font.VertAlign,
+                color: font.Color, charset: font.Charset, family: font.Family, scheme: font.Scheme,
+                outline: font.Outline, shadow: font.Shadow, condense: font.Condense, extend: font.Extend);
+            if (_fontRegistry.TryGetValue(resolved, out int fontId))
+                return fontId;
+            fontId = _nextFontId++;
+            _fontRegistry[resolved] = fontId;
+            return fontId;
+        }
+
+        private static byte[] BuildRichStringPayload(string text, List<(int Start, int FontId)> runs)
+        {
+            byte[] encoded = Encoding.Unicode.GetBytes(text);
+            int payloadLength = 1 + 4 + encoded.Length + (runs.Count > 0 ? 4 + runs.Count * 4 : 0);
+            byte[] payload = new byte[payloadLength];
+            int offset = 0;
+            payload[offset++] = 0x01; // fRichStr
+            BitConverter.TryWriteBytes(payload.AsSpan(offset), (uint)text.Length);
+            offset += 4;
+            encoded.CopyTo(payload.AsSpan(offset));
+            offset += encoded.Length;
+            if (runs.Count > 0)
+            {
+                BitConverter.TryWriteBytes(payload.AsSpan(offset), (uint)runs.Count);
+                offset += 4;
+                foreach (var (start, fontId) in runs)
+                {
+                    BitConverter.TryWriteBytes(payload.AsSpan(offset), (ushort)start);
+                    BitConverter.TryWriteBytes(payload.AsSpan(offset + 2), (ushort)fontId);
+                    offset += 4;
+                }
+            }
+            return payload;
         }
 
         /// <summary>
@@ -1774,10 +1881,11 @@ namespace SpreadSheetTasks
                 }
 
                 sw.Write(@"<Override PartName=""/xl/styles.bin"" ContentType=""application/vnd.ms-excel.styles""/>");
-                if (_useSharedStrings)
+                if (_useSharedStrings || _sharedStrings.HasRich)
                 {
                     sw.Write(@"<Override PartName=""/xl/sharedStrings.bin"" ContentType=""application/vnd.ms-excel.sharedStrings""/>");
                 }
+                sw.Write(@"<Override PartName=""/xl/theme/theme1.xml"" ContentType=""application/vnd.openxmlformats-officedocument.theme+xml""/>");
 
                 if (HasDocumentProperties)
                 {
@@ -1806,11 +1914,19 @@ namespace SpreadSheetTasks
                 }
 
                 sw.Write($@"<Relationship Id=""rId{_sheetList.Count + 2}"" Type=""http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles"" Target=""styles.bin""/>");
-                if (_useSharedStrings)
+                if (_useSharedStrings || _sharedStrings.HasRich)
                 {
                     sw.Write($@"<Relationship Id=""rId{_sheetList.Count + 3}"" Type=""http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings"" Target=""sharedStrings.bin""/>");
                 }
+                sw.Write($@"<Relationship Id=""rId{_sheetList.Count + 4}"" Type=""http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme"" Target=""theme/theme1.xml""/>");
                 sw.Write(@"</Relationships>");
+            }
+
+            newEntry = _excelArchiveFile.CreateEntry("xl/theme/theme1.xml");
+            using (var str = newEntry.Open())
+            {
+                using var sw = new StreamWriter(str, Encoding.UTF8);
+                sw.Write(ThemeXml.OfficeTheme);
             }
 
             newEntry = _excelArchiveFile.CreateEntry($"_rels/.rels");
@@ -2030,7 +2146,8 @@ namespace SpreadSheetTasks
         {
             // Keep writing an empty SST when shared strings are enabled: workbook.bin and
             // [Content_Types].xml still reference the part, and readers expect it to exist.
-            if (!_useSharedStrings)
+            // Rich text also needs the part even when plain strings are written inline.
+            if (!_useSharedStrings && !_sharedStrings.HasRich)
                 return;
 
             var newSST = _excelArchiveFile.CreateEntry($"xl/sharedStrings.bin");
@@ -2040,14 +2157,26 @@ namespace SpreadSheetTasks
             {
                 using var sstStream = newSST.Open();
                 using var binaryWriter = new BinaryWriter(sstStream);
-                //SST
+                // BrtBeginSst: total string references, then unique items.
                 binaryWriter.Write(_startSst);
-                binaryWriter.Write((int)_sstCntUnique);
-                binaryWriter.Write((int)_sstCntAll);
+                binaryWriter.Write(_sharedStrings.TotalReferences);
+                binaryWriter.Write(_sharedStrings.Count);
 
                 int localPosition = 0;
-                foreach (var txt in _sstDic.Keys)
+                foreach (SharedStringEntry entry in _sharedStrings.Entries)
                 {
+                    if (entry.RichBinPayload is not null)
+                    {
+                        if (localPosition > 0)
+                        {
+                            binaryWriter.Write(_buffX, 0, localPosition);
+                            localPosition = 0;
+                        }
+                        WriteBrtRecord(sstStream, 0x0013, entry.RichBinPayload);
+                        continue;
+                    }
+
+                    string txt = entry.Text;
                     int txtLen = txt.Length;
                     if (txtLen > 32767)
                     {

@@ -66,8 +66,6 @@ namespace SpreadSheetTasks
                 _inMemoryMode = InMemoryMode;
                 TryToSpecifyWidthForMemoryMode = InMemoryMode;
                 _useScharedStrings = useScharedStrings;
-                if (_useScharedStrings)
-                    _sstDic = new Dictionary<string, int>();
                 _excelArchiveFile = new ExcelZipWriter(_newExcelFileStream, _clvl, leaveOpen: false);
                 _excelStreamWasProvided = false;
             }
@@ -99,8 +97,6 @@ namespace SpreadSheetTasks
             _inMemoryMode = InMemoryMode;
             TryToSpecifyWidthForMemoryMode = InMemoryMode;
             _useScharedStrings = useScharedStrings;
-            if (_useScharedStrings)
-                _sstDic = new Dictionary<string, int>();
             _excelArchiveFile = new ExcelZipWriter(_newExcelFileStream, _clvl, leaveExcelArchiveOpen);
         }
 
@@ -442,16 +438,10 @@ namespace SpreadSheetTasks
             }
             else
             {
-                ref var dicRefValue = ref CollectionsMarshal.GetValueRefOrAddDefault(_sstDic, label, out bool exists);
-                if (!exists)
-                {
-                    dicRefValue = _sstCntUnique;
-                    _sstCntUnique++;
-                }
+                int stringIndex = _sharedStrings.GetOrAddPlain(label);
                 WriteStringToBuffer(" t=\"s\"><v>");
-                WriteInt32ToBuffer(dicRefValue);
+                WriteInt32ToBuffer(stringIndex);
                 WriteStringToBuffer("</v></c>");
-                _sstCntAll++;
             }
         }
 
@@ -893,6 +883,8 @@ namespace SpreadSheetTasks
                         WriteDataTableFormulaCell(innerDataTable, hasGap, column, rowNumber, fmtXfIndex);
                     else if (innerVal is Hyperlink innerHyperlink)
                         WriteHyperlinkCell(innerHyperlink, hasGap, column, rowNumber, fmtXfIndex);
+                    else if (innerVal is CellRichText innerRichText)
+                        WriteRichTextCell(innerRichText, hasGap, column, rowNumber, fmtXfIndex);
                     else if (innerVal is string innerString && TryWriteCoercedFormattedString(innerString, fmtXfIndex, column, rowNumber, hasGap))
                     {
                         // Coerced to a formula, number or hyperlink; its format style is kept.
@@ -906,6 +898,14 @@ namespace SpreadSheetTasks
                 if (rawVal is Hyperlink hyperlink)
                 {
                     WriteHyperlinkCell(hyperlink, hasGap, column, rowNumber, HyperlinkStyleXf(cellStyle));
+                    lastWrittenColumn = column;
+                    continue;
+                }
+
+                if (rawVal is CellRichText richText)
+                {
+                    int richStyleXf = cellStyle is not null ? RegisterStyle(cellStyle) : (boldedStyle ? XfStyleBoldHeader : -1);
+                    WriteRichTextCell(richText, hasGap, column, rowNumber, richStyleXf);
                     lastWrittenColumn = column;
                     continue;
                 }
@@ -1006,17 +1006,11 @@ namespace SpreadSheetTasks
                     }
                     else
                     {
-                        ref var dicRefValue = ref CollectionsMarshal.GetValueRefOrAddDefault(_sstDic, stringValue, out bool exists);
-                        if (!exists)
-                        {
-                            dicRefValue = _sstCntUnique;
-                            _sstCntUnique++;
-                        }
+                        int stringIndex = _sharedStrings.GetOrAddPlain(stringValue);
                         WriteCellStart(hasGap, column, rowNumber, styleXf);
                         WriteStringToBuffer(" t=\"s\"><v>");
-                        WriteInt32ToBuffer(dicRefValue);
+                        WriteInt32ToBuffer(stringIndex);
                         WriteStringToBuffer("</v></c>");
-                        _sstCntAll++;
                     }
                     lastWrittenColumn = column;
                 }
@@ -1244,6 +1238,37 @@ namespace SpreadSheetTasks
             if (formula.Del1) WriteStringToBuffer(" del1=\"1\"");
             if (formula.Del2) WriteStringToBuffer(" del2=\"1\"");
             WriteStringToBuffer("/></c>");
+        }
+
+        private void WriteRichTextCell(CellRichText richText, bool hasGap, int column, int rowNumber, int styleXf)
+        {
+            string plainText = richText.ToString();
+            ValidateCellText(plainText);
+            if (!_inMemoryMode && _colWidthsArray is not null)
+            {
+                double width = plainText.Length * 1.25 + 2.0;
+                if (_colWidthsArray[column] < width)
+                {
+                    _colWidthsArray[column] = width;
+                }
+            }
+
+            string runsXml = richText.RunsXml();
+            WriteCellStart(hasGap, column, rowNumber, styleXf);
+            if (!_useScharedStrings)
+            {
+                WriteStringToBuffer(" t=\"inlineStr\"><is>");
+                WriteStringToBuffer(runsXml);
+                WriteStringToBuffer("</is></c>");
+            }
+            else
+            {
+                int stringIndex = _sharedStrings.GetOrAddRich(runsXml,
+                    new SharedStringEntry { Text = plainText, RichRunsXml = runsXml });
+                WriteStringToBuffer(" t=\"s\"><v>");
+                WriteInt32ToBuffer(stringIndex);
+                WriteStringToBuffer("</v></c>");
+            }
         }
 
         private void WriteFormattedCell(object val, int xfIndex, int column, int rowNumber, bool hasGap)
@@ -1686,10 +1711,19 @@ namespace SpreadSheetTasks
                 using var _sharedStringWritter = new FormattingStreamWriter(o, Encoding.UTF8, bufferSize: _bufferSize, CultureInfo.InvariantCulture.NumberFormat);
                 _sharedStringWritter.Write("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>");
                 _sharedStringWritter.Write("<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"");
-                _sharedStringWritter.Write($" count=\"{_sstCntAll}\" uniqueCount=\"{_sstDic.Count}\">");
+                _sharedStringWritter.Write($" count=\"{_sharedStrings.TotalReferences}\" uniqueCount=\"{_sharedStrings.Count}\">");
 
-                foreach (string dana in _sstDic.Keys)
+                foreach (SharedStringEntry item in _sharedStrings.Entries)
                 {
+                    if (item.RichRunsXml is not null)
+                    {
+                        _sharedStringWritter.Write("<si>");
+                        _sharedStringWritter.Write(item.RichRunsXml);
+                        _sharedStringWritter.Write("</si>");
+                        continue;
+                    }
+
+                    string dana = item.Text;
                     string escaped = EscapeXmlText(dana);
                     if (ShouldPreserveWhitespace(dana))
                     {

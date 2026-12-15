@@ -26,7 +26,7 @@ namespace SpreadSheetTasks
         internal Dictionary<IFill, int> _fillRegistry = new();
         /// <summary>Custom borders keyed by their resolved definition; id 0 is the built-in empty border.</summary>
         internal Dictionary<Border, int> _borderRegistry = new();
-        private int _nextFontId = 2;
+        internal int _nextFontId = 2;
         private int _nextFillId = 2;
         private int _nextBorderId = 1;
 
@@ -49,7 +49,8 @@ namespace SpreadSheetTasks
         /// <summary>Reused by <see cref="GetRowStyles"/>; only valid until the next call.</summary>
         private readonly Dictionary<int, CellStyle> _rowStylesScratch = new();
 
-        internal bool _hasCustomFormats => _formatRegistry.Count > 0 || _styleComponents.Count > 0;
+        internal bool _hasCustomFormats => _formatRegistry.Count > 0 || _styleComponents.Count > 0
+            || _fontRegistry.Count > 1 || _fillRegistry.Count > 0 || _borderRegistry.Count > 0;
 
         internal int RegisterFormat(string formatString)
         {
@@ -533,13 +534,10 @@ namespace SpreadSheetTasks
         internal List<(string name, string pathInArchive, string pathOnDisc, bool isHidden, string nameInArchive, int sheetId, string filterHeaderRange)> _sheetList = new();
 
         internal const int _MAX_WIDTH = 80;
-        internal int _sstCntUnique = 0;
-        internal int _sstCntAll = 0;
+        internal SharedStringTable _sharedStrings = new();
         internal int sheetCnt = -1;
         internal DataColReader _dataColReader;
         internal bool _areHeaders = false;
-        internal Dictionary<string, int> _sstDic = [];
-
         internal double[] _colWidthsArray;
         internal int[]? typesArray;
         internal TypeCode[] _newTypes;

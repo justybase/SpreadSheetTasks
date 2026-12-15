@@ -36,7 +36,7 @@ Status levels:
 | Feature | XLSX | XLSB | Notes |
 |---|---|---|---|
 | Flat style (fill / font colour / bold / italic / underline / number format) | L4 | L4 | `CellStyle`; deduplicated style records. |
-| Alignment + wrap | L3 | L0 | XLSX only today; XLSB throws `NotSupportedException`. Structured `Alignment` planned (Faza 1). |
+| Alignment + wrap | L4 | L4 | Flat `CellStyle.Horizontal`/`Vertical`/`Wrap` and structured `Alignment` (indent, rotation, shrink, reading order) are emitted in XLSX and XLSB; XLSB refuses `relative_indent` with `UnsupportedFeatureException`. |
 | Structured style (`Font`, `PatternFill`, `GradientFill`+`Stop`, `Border`/`Side`, `Alignment`, `Protection`, `Color`) | L1 | L1 | Implemented (Faza 1) alongside flat `CellStyle`: full font/fill (solid, pattern, gradient), border, alignment/indent/rotation/shrink/reading-order and protection records in XLSX and XLSB. Color supports rgb/indexed/theme+tint/auto. XLSB refuses `relative_indent`, border `vertical`/`horizontal`/`start`/`end`, `outline=false` and `QuotePrefix`/`PivotButton` with `UnsupportedFeatureException`. |
 | `DifferentialStyle` | L0 | L0 | Model type added (Faza 1); conditional-formatting rules consume it in Faza 2. |
 | Named styles (`NamedStyle`) | L0 | L0 | Model type added (Faza 1); writer/model wiring planned with the Workbook model (Faza 5). |
@@ -58,7 +58,7 @@ Status levels:
 | Array / spill / data-table formulas | L1 | L0 | Legacy array (`ArrayFormula`/`Formula.ArrayRef`) and data-table (`DataTableFormula`) write in XLSX; read back at their anchor. Dynamic-array spill is refused in the `Formula` constructor until `xl/metadata.xml` support lands. |
 | Future functions (`_xlfn.`) / `LET`/`LAMBDA` (`_xlpm.`) | L1 | L0 | XLSX writer prefixes post-2007 functions and `LET`/`LAMBDA` parameters. |
 | Hyperlinks | L1 | L0 | XLSX write implemented (Faza 1): external (http/https/mailto/ftp, tooltip) and internal (`#Sheet!A1`) targets, per-sheet rels, internal targets validated at save. XLSB refused. Streaming reader does not report links (as in xlspy); model read planned (Faza 5). |
-| Rich text cells | L0 | L0 | Read back as plain text today. Planned (Faza 1). |
+| Rich text cells | L1 | L1 | Implemented (Faza 1): `CellRichText`/`TextBlock`/`InlineFont` write inline or shared `<r>` runs in XLSX and rich shared-string (`StrRun`) records in XLSB (rich always uses the SST, also with `useSharedStrings: false`). Streaming readers return the concatenated plain text; rich-model read (`rich_text=True`) comes with the Workbook model (Faza 5). Excel COM confirms per-character font parity across `.xlsx`, shared `.xlsb` and inline `.xlsb`. |
 | Input coercion (`StringsToNumbers`/`StringsToFormulas`/`StringsToUrls`) | L1 | L1 | Implemented (Faza 1), opt-in properties on `ExcelWriter`. XLSX converts all three; XLSB converts numbers and refuses formulas/URLs with `UnsupportedFeatureException`. |
 | NaN/Inf policy + 32 767-char cell text limit | L1 | L1 | Implemented (Faza 1): default refuses non-finite numbers; `NaNInfToErrors` writes `#NUM!`/`#DIV/0!` error cells (XLSX `t="e"`, XLSB `BrtCellError` with BIFF codes). Text-limit refusal is opt-in via `EnforceMaxCellTextLength` (xlspy always refuses; SST historically writes oversized cells, kept for compatibility). |
 
