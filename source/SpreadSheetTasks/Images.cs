@@ -322,7 +322,9 @@ namespace SpreadSheetTasks
     {
         internal const long EmuPerPixel = 9525;
 
-        internal static string BuildDrawingXml(IReadOnlyList<Chart> charts, IReadOnlyList<int> chartIds, IReadOnlyList<Image> images)
+        internal static string BuildDrawingXml(
+            IReadOnlyList<Chart> charts, IReadOnlyList<int> chartIds, IReadOnlyList<Image> images,
+            IReadOnlyList<Shape>? shapes = null)
         {
             var builder = new StringBuilder();
             builder.Append("<wsDr ")
@@ -340,6 +342,12 @@ namespace SpreadSheetTasks
             {
                 int position = offset + i + 1;
                 builder.Append(BuildPictureFrameXml(images[i], position));
+            }
+            offset += images.Count;
+            if (shapes is not null)
+            {
+                for (int i = 0; i < shapes.Count; i++)
+                    builder.Append(ShapeParts.BuildFrameXml(shapes[i], offset + i + 1));
             }
             builder.Append("</wsDr>");
             return builder.ToString();

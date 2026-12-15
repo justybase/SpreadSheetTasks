@@ -742,6 +742,28 @@ hidden-data and right-to-left flags, and axis bounds (a number, `"group"` or
 `x14:sparklineGroups` extension list; XLSB writes the equivalent
 future-record block after the table parts.
 
+### Shapes
+
+Drawn shapes and text boxes over the sheet are written by both writers
+through `SheetOptions.Shapes`. A `Shape` anchors at a top-left cell with a
+pixel width/height; `Kind` is `rect`, `round`, `ellipse` or `textbox`;
+`Fill`/`Line` are `#RRGGBB` colors (or null for none); `Text` may span lines
+and takes `FontSize`, `FontColor`, `Bold`, `Align` and `Valign`. Setting
+`LinkCell` makes the first line a live field Excel keeps filled from that
+cell (give the current formatted value in `Text`).
+
+```csharp
+writer.WriteSheet(rows, new SheetOptions
+{
+    Shapes =
+    [
+        new Shape("A4", width: 240, height: 60, kind: "round",
+            text: "Sales overview", fill: "#183C52",
+            fontColor: "#FFFFFF", bold: true, valign: "center"),
+    ],
+});
+```
+
 ### Formulas
 
 Wrap formula text in `Formula`; a plain string is always text, so a leading

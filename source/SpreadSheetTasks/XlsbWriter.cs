@@ -314,7 +314,8 @@ namespace SpreadSheetTasks
             var unsupported = options.NonDefaultOptionNames()
                 .Where(name => name != nameof(SheetOptions.DataValidations)
                     && name != nameof(SheetOptions.ConditionalFormats)
-                    && name != nameof(SheetOptions.Sparklines))
+                    && name != nameof(SheetOptions.Sparklines)
+                    && name != nameof(SheetOptions.Shapes))
                 .ToList();
             if (unsupported.Count > 0)
             {
@@ -364,6 +365,7 @@ namespace SpreadSheetTasks
         private readonly Dictionary<int, List<Image>> _sheetImages = [];
         private readonly Dictionary<int, List<string>> _sheetImageMedia = [];
         private readonly Dictionary<int, List<Chart>> _sheetCharts = [];
+        private readonly Dictionary<int, List<Shape>> _sheetShapes = [];
         private readonly Dictionary<int, ChartCellStore> _sheetChartCells = [];
         private int _nextChartId = 1;
         private readonly Dictionary<int, List<SheetComment>> _sheetComments = [];
@@ -377,7 +379,7 @@ namespace SpreadSheetTasks
         private int? _hyperlinkStyleXf;
         private string? _personsXml;
         private bool _threadedPrepared;
-        private bool HasDrawings => _sheetImages.Count > 0 || _sheetCharts.Count > 0;
+        private bool HasDrawings => _sheetImages.Count > 0 || _sheetCharts.Count > 0 || _sheetShapes.Count > 0;
         private List<TableWriteState>? _activeTables;
         private XlsbFormulaContext? _formulaContext;
         private readonly Dictionary<int, (string Name, string[] Columns, string SheetTitle)> _tableRegistry = [];
@@ -423,6 +425,10 @@ namespace SpreadSheetTasks
             {
                 ids.Add(sheetId);
             }
+            foreach (int sheetId in _sheetShapes.Keys)
+            {
+                ids.Add(sheetId);
+            }
             return ids;
         }
 
@@ -430,7 +436,8 @@ namespace SpreadSheetTasks
         {
             bool hasImages = _sheetImages.TryGetValue(sheetId, out List<Image>? images) && images.Count > 0;
             bool hasCharts = _sheetCharts.TryGetValue(sheetId, out List<Chart>? charts) && charts.Count > 0;
-            return hasImages || hasCharts;
+            bool hasShapes = _sheetShapes.TryGetValue(sheetId, out List<Shape>? shapes) && shapes.Count > 0;
+            return hasImages || hasCharts || hasShapes;
         }
 
         public override void WriteSheet(IDataReader dataReader, Boolean headers = true, int maxRows = -1, int startingRow = 0, int startingColumn = 0, bool doAutofilter = false)
@@ -516,6 +523,7 @@ namespace SpreadSheetTasks
             BeginSheetTables(sheetId);
             BeginSheetImages(sheetId);
             BeginSheetCharts(sheetId);
+            BeginSheetShapes(sheetId);
             BeginSheetComments(sheetId);
             BeginSheetThreadedComments(sheetId);
             BeginSheetLinks(sheetId);
@@ -1478,10 +1486,13 @@ namespace SpreadSheetTasks
                 List<string> imageMedia = _sheetImageMedia.TryGetValue(sheetId, out List<string>? media)
                     ? media
                     : [];
+                List<Shape> shapes = _sheetShapes.TryGetValue(sheetId, out List<Shape>? sheetShapes)
+                    ? sheetShapes
+                    : [];
                 var drawingEntry = _excelArchiveFile.CreateEntry($"xl/drawings/drawing{sheetId}.xml");
                 using (var drawingWriter = new StreamWriter(drawingEntry.Open(), new UTF8Encoding(false)))
                 {
-                    drawingWriter.Write(DrawingParts.BuildDrawingXml(charts, chartIds, images));
+                    drawingWriter.Write(DrawingParts.BuildDrawingXml(charts, chartIds, images, shapes));
                 }
                 var drawingRelsEntry = _excelArchiveFile.CreateEntry($"xl/drawings/_rels/drawing{sheetId}.xml.rels");
                 using var drawingRelsWriter = new StreamWriter(drawingRelsEntry.Open(), new UTF8Encoding(false));
@@ -1600,6 +1611,16 @@ namespace SpreadSheetTasks
             }
             _sheetCharts[sheetId] = new List<Chart>(charts);
             _sheetChartCells[sheetId] = new ChartCellStore(ChartParts.ChartCellSpans(charts));
+        }
+
+        private void BeginSheetShapes(int sheetId)
+        {
+            Shape[] shapes = _activeSheetOptions?.Shapes ?? [];
+            if (shapes.Length == 0)
+            {
+                return;
+            }
+            _sheetShapes[sheetId] = new List<Shape>(shapes);
         }
 
         private void BeginSheetComments(int sheetId)

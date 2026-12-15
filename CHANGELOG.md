@@ -8,6 +8,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Shapes in both writers (`SheetOptions.Shapes` with the `Shape` model
+  mirroring xlspy: rect/round/ellipse/textbox presets, pixel size, fill and
+  line colors, formatted multi-line text, optional custom name, and a
+  `LinkCell` TxLink field with a deterministic uuid5 id). Drawing XML is
+  byte-identical to xlspy in both formats; Excel COM confirms the shapes
+  and the live linked text.
 - Sparklines in both writers (`SheetOptions.Sparklines` with the
   `SparklineGroup` model mirroring xlspy: data/location expansion, kinds,
   colors, point markers, empty-cell modes and axis bounds; XLSX

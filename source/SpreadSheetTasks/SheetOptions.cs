@@ -166,6 +166,13 @@ public sealed class SheetOptions
     /// <c>extLst</c>, XLSB future-record block).
     /// </summary>
     public IReadOnlyList<SparklineGroup>? Sparklines { get; init; }
+
+    /// <summary>
+    /// Drawn shapes and text boxes placed over the written sheet (rectangles,
+    /// rounded rectangles, ellipses and text boxes, optionally linked to a
+    /// cell's live value). Supported by both writers.
+    /// </summary>
+    public IReadOnlyList<Shape>? Shapes { get; init; }
 }
 
 /// <summary>Validated, format-independent form of <see cref="SheetOptions"/>.</summary>
@@ -187,6 +194,7 @@ internal sealed class ResolvedSheetOptions
     public required SheetComment[] Comments { get; init; }
     public required SheetThreadedComment[] ThreadedComments { get; init; }
     public required SparklineGroup[] Sparklines { get; init; }
+    public required Shape[] Shapes { get; init; }
     public PrintSettings? PrintSettings { get; init; }
     public SheetProtection? SheetProtection { get; init; }
     public (int XSplit, int YSplit, string TopLeftCell, string ActivePane)? Freeze { get; init; }
@@ -214,6 +222,7 @@ internal sealed class ResolvedSheetOptions
         if (DataValidations.Length > 0) yield return nameof(SheetOptions.DataValidations);
         if (ConditionalFormats.Length > 0) yield return nameof(SheetOptions.ConditionalFormats);
         if (Sparklines.Length > 0) yield return nameof(SheetOptions.Sparklines);
+        if (Shapes.Length > 0) yield return nameof(SheetOptions.Shapes);
     }
 
     public static ResolvedSheetOptions Resolve(SheetOptions options)
@@ -489,6 +498,7 @@ internal sealed class ResolvedSheetOptions
         }
 
         SparklineGroup[] sparklines = SparklineParts.Normalize(options.Sparklines);
+        Shape[] shapes = ShapeParts.Normalize(options.Shapes);
 
         return new ResolvedSheetOptions
         {
@@ -508,6 +518,7 @@ internal sealed class ResolvedSheetOptions
             Comments = comments,
             ThreadedComments = threadedComments,
             Sparklines = sparklines,
+            Shapes = shapes,
             PrintSettings = options.PrintSettings,
             SheetProtection = options.SheetProtection,
             Freeze = freeze,

@@ -25,6 +25,7 @@ namespace SpreadSheetTasks
         private readonly Dictionary<int, List<Image>> _sheetImages = [];
         private readonly Dictionary<int, List<string>> _sheetImageMedia = [];
         private readonly Dictionary<int, List<Chart>> _sheetCharts = [];
+        private readonly Dictionary<int, List<Shape>> _sheetShapes = [];
         private readonly Dictionary<int, List<int>> _sheetChartIds = [];
         private readonly Dictionary<int, List<SheetComment>> _sheetComments = [];
         private readonly Dictionary<int, List<SheetThreadedComment>> _sheetThreadedComments = [];
@@ -33,7 +34,7 @@ namespace SpreadSheetTasks
         private byte[]? _vbaProject;
         private string? _vbaName;
         private bool _threadedPrepared;
-        private bool HasDrawings => _sheetImages.Count > 0 || _sheetCharts.Count > 0;
+        private bool HasDrawings => _sheetImages.Count > 0 || _sheetCharts.Count > 0 || _sheetShapes.Count > 0;
 
         private SortedSet<int> DrawingSheetIndexes()
         {
@@ -46,6 +47,10 @@ namespace SpreadSheetTasks
             {
                 indexes.Add(sheetIndex);
             }
+            foreach (int sheetIndex in _sheetShapes.Keys)
+            {
+                indexes.Add(sheetIndex);
+            }
             return indexes;
         }
 
@@ -53,7 +58,8 @@ namespace SpreadSheetTasks
         {
             bool hasImages = _sheetImages.TryGetValue(sheetIndex, out List<Image>? images) && images.Count > 0;
             bool hasCharts = _sheetCharts.TryGetValue(sheetIndex, out List<Chart>? charts) && charts.Count > 0;
-            return hasImages || hasCharts;
+            bool hasShapes = _sheetShapes.TryGetValue(sheetIndex, out List<Shape>? shapes) && shapes.Count > 0;
+            return hasImages || hasCharts || hasShapes;
         }
 
         private void AssignChartIds()
@@ -892,6 +898,16 @@ namespace SpreadSheetTasks
             _sheetCharts[sheetCnt] = new List<Chart>(charts);
         }
 
+        private void BeginSheetShapes()
+        {
+            Shape[] shapes = _activeSheetOptions?.Shapes ?? [];
+            if (shapes.Length == 0)
+            {
+                return;
+            }
+            _sheetShapes[sheetCnt] = new List<Shape>(shapes);
+        }
+
         private void BeginSheetComments()
         {
             SheetComment[] comments = _activeSheetOptions?.Comments ?? [];
@@ -974,6 +990,7 @@ namespace SpreadSheetTasks
             BeginSheetTables();
             BeginSheetImages();
             BeginSheetCharts();
+            BeginSheetShapes();
             BeginSheetComments();
             BeginSheetThreadedComments();
 
@@ -1899,6 +1916,8 @@ namespace SpreadSheetTasks
                 sheetIndexes.Add(sheetIndex);
             foreach (int sheetIndex in _sheetCharts.Keys)
                 sheetIndexes.Add(sheetIndex);
+            foreach (int sheetIndex in _sheetShapes.Keys)
+                sheetIndexes.Add(sheetIndex);
             foreach (int sheetIndex in _sheetComments.Keys)
                 sheetIndexes.Add(sheetIndex);
             foreach (int sheetIndex in _sheetThreadedComments.Keys)
@@ -2555,10 +2574,13 @@ namespace SpreadSheetTasks
                 List<string> imageMedia = _sheetImageMedia.TryGetValue(sheetIndex, out List<string>? media)
                     ? media
                     : [];
+                List<Shape> shapes = _sheetShapes.TryGetValue(sheetIndex, out List<Shape>? sheetShapes)
+                    ? sheetShapes
+                    : [];
                 var drawingEntry = _excelArchiveFile.CreateEntry($"xl/drawings/drawing{drawingNumber}.xml");
                 using (var drawingWriter = new StreamWriter(drawingEntry.Open(), new UTF8Encoding(false)))
                 {
-                    drawingWriter.Write(DrawingParts.BuildDrawingXml(charts, chartIds, images));
+                    drawingWriter.Write(DrawingParts.BuildDrawingXml(charts, chartIds, images, shapes));
                 }
                 var drawingRelsEntry = _excelArchiveFile.CreateEntry($"xl/drawings/_rels/drawing{drawingNumber}.xml.rels");
                 using var drawingRelsWriter = new StreamWriter(drawingRelsEntry.Open(), new UTF8Encoding(false));
