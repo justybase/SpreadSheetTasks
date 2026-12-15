@@ -4025,6 +4025,488 @@ public sealed class XlsbUpdater : IDisposable
         UpdateCells(hostSheet, cells);
     }
 
+    private static byte[] WideBytes(string value)
+    {
+        byte[] encoded = System.Text.Encoding.Unicode.GetBytes(value);
+        byte[] wide = new byte[4 + encoded.Length];
+        BinaryPrimitives.WriteUInt32LittleEndian(wide.AsSpan(0), (uint)value.Length);
+        encoded.CopyTo(wide.AsSpan(4));
+        return wide;
+    }
+
+    private static (string Value, int Next) ReadStylesWide(byte[] data, int offset, int end)
+    {
+        if (offset + 4 > end)
+            return (string.Empty, end);
+        uint count = BitConverter.ToUInt32(data, offset);
+        offset += 4;
+        if (count == 0xFFFFFFFFu)
+            return (string.Empty, offset);
+        int available = Math.Max(0, (end - offset) / 2);
+        int take = (int)Math.Min(count, (uint)available);
+        return (System.Text.Encoding.Unicode.GetString(data, offset, take * 2), offset + take * 2);
+    }
+
+    private (string Part, string CacheName, string HostSheet, string SheetPath, string RelId) FindXlsbSlicerPart(string name)
+    {
+        foreach (string part in _package.PartNames)
+        {
+            if (!Regex.IsMatch(part, @"^xl/slicers/[^/]+\.bin$", RegexOptions.CultureInvariant))
+                continue;
+            byte[] bytes = _package.GetPart(part);
+            foreach (var record in XlsbFormulaContext.ReadRecords(bytes))
+            {
+                if (record.Id != 0x43B || record.DataEnd - record.DataStart < 21)
+                    continue;
+                (string slicerName, int afterName) = ReadStylesWide(bytes, record.DataStart + 17, record.DataEnd);
+                if (!string.Equals(slicerName, name, StringComparison.Ordinal))
+                    continue;
+                string cacheName = ReadStylesWide(bytes, afterName, record.DataEnd).Value;
+                foreach (var (sheetName, sheetPath) in _sheetNameToPath)
+                {
+                    string relsPath = CommentPartEditing.RelationshipsPathFor(sheetPath);
+                    byte[]? relsBytes = _package.TryGetPart(relsPath);
+                    if (relsBytes is null)
+                        continue;
+                    XDocument relsDoc = CommentPartEditing.LoadRelationships(relsBytes);
+                    XElement relsRoot = relsDoc.Root!;
+                    XNamespace relsNs = relsRoot.Name.Namespace;
+                    string directory = sheetPath[..sheetPath.LastIndexOf('/')];
+                    foreach (XElement rel in relsRoot.Elements(relsNs + "Relationship"))
+                    {
+                        string target = rel.Attribute("Target")?.Value ?? string.Empty;
+                        if (string.Equals(XlsxUpdater.NormalizePartTarget(directory, target), part, StringComparison.Ordinal))
+                            return (part, cacheName, sheetName, sheetPath, rel.Attribute("Id")?.Value ?? string.Empty);
+                    }
+                }
+                throw new InvalidDataException($"XlsbUpdater: slicer '{name}' has no host worksheet.");
+            }
+        }
+        throw new KeyNotFoundException($"XlsbUpdater: slicer '{name}' was not found.");
+    }
+
+    private (string Part, string CacheName, string HostSheet, string SheetPath, string RelId) FindXlsbTimelinePart(string name)
+    {
+        foreach (string part in _package.PartNames)
+        {
+            if (!Regex.IsMatch(part, @"^xl/timelines/[^/]+\.xml$", RegexOptions.CultureInvariant))
+                continue;
+            var doc = UpdaterXmlUtils.LoadDocument(_package.GetPart(part));
+            foreach (XmlElement element in UpdaterXmlUtils.Descendants(doc, "timeline"))
+            {
+                if (!string.Equals(UpdaterXmlUtils.GetAttribute(element, "name"), name, StringComparison.Ordinal))
+                    continue;
+                string cacheName = UpdaterXmlUtils.GetAttribute(element, "cache");
+                foreach (var (sheetName, sheetPath) in _sheetNameToPath)
+                {
+                    string relsPath = CommentPartEditing.RelationshipsPathFor(sheetPath);
+                    byte[]? relsBytes = _package.TryGetPart(relsPath);
+                    if (relsBytes is null)
+                        continue;
+                    XDocument relsDoc = CommentPartEditing.LoadRelationships(relsBytes);
+                    XElement relsRoot = relsDoc.Root!;
+                    XNamespace relsNs = relsRoot.Name.Namespace;
+                    string directory = sheetPath[..sheetPath.LastIndexOf('/')];
+                    foreach (XElement rel in relsRoot.Elements(relsNs + "Relationship"))
+                    {
+                        string target = rel.Attribute("Target")?.Value ?? string.Empty;
+                        if (string.Equals(XlsxUpdater.NormalizePartTarget(directory, target), part, StringComparison.Ordinal))
+                            return (part, cacheName, sheetName, sheetPath, rel.Attribute("Id")?.Value ?? string.Empty);
+                    }
+                }
+                throw new InvalidDataException($"XlsbUpdater: timeline '{name}' has no host worksheet.");
+            }
+        }
+        throw new KeyNotFoundException($"XlsbUpdater: timeline '{name}' was not found.");
+    }
+
+    private void UpdateXlsbDrawingFrames(string sheetPath, string oldName, string? newName)
+    {
+        string relsPath = CommentPartEditing.RelationshipsPathFor(sheetPath);
+        byte[]? relsBytes = _package.TryGetPart(relsPath);
+        if (relsBytes is null)
+            return;
+        XDocument relsDoc = CommentPartEditing.LoadRelationships(relsBytes);
+        XElement relsRoot = relsDoc.Root!;
+        XNamespace relsNs = relsRoot.Name.Namespace;
+        string directory = sheetPath[..sheetPath.LastIndexOf('/')];
+        string? drawingPart = null;
+        foreach (XElement rel in relsRoot.Elements(relsNs + "Relationship"))
+        {
+            string type = rel.Attribute("Type")?.Value ?? string.Empty;
+            if (type.EndsWith("/drawing", StringComparison.Ordinal))
+                drawingPart = XlsxUpdater.NormalizePartTarget(directory, rel.Attribute("Target")?.Value ?? string.Empty);
+        }
+        if (drawingPart is null || !_package.Contains(drawingPart))
+            return;
+        var doc = UpdaterXmlUtils.LoadDocument(_package.GetPart(drawingPart));
+        bool changed = false;
+        foreach (XmlElement anchor in UpdaterXmlUtils.Descendants(doc, "oneCellAnchor"))
+        {
+            XmlElement? cNvPr = UpdaterXmlUtils.Descendants(anchor, "cNvPr").FirstOrDefault();
+            if (cNvPr is null || !string.Equals(UpdaterXmlUtils.GetAttribute(cNvPr, "name"), oldName, StringComparison.Ordinal))
+                continue;
+            if (newName is null)
+            {
+                anchor.ParentNode?.RemoveChild(anchor);
+            }
+            else
+            {
+                UpdaterXmlUtils.SetAttribute(cNvPr, "name", newName);
+                foreach (XmlElement frame in UpdaterXmlUtils.Descendants(anchor, "slicer")
+                    .Concat(UpdaterXmlUtils.Descendants(anchor, "timeslicer")))
+                {
+                    if (string.Equals(UpdaterXmlUtils.GetAttribute(frame, "name"), oldName, StringComparison.Ordinal))
+                        UpdaterXmlUtils.SetAttribute(frame, "name", newName);
+                }
+            }
+            changed = true;
+        }
+        if (changed)
+            _package.SetPart(drawingPart, UpdaterXmlUtils.SaveDocument(doc));
+    }
+
+    private byte[] DropSheetFrtBlock(byte[] sheetBytes, int relRecordId, string relId)
+    {
+        var records = XlsbFormulaContext.ReadRecords(sheetBytes);
+        int targetIndex = -1;
+        for (int i = 0; i < records.Count; i++)
+        {
+            var record = records[i];
+            if (record.Id != relRecordId || record.DataEnd - record.DataStart < 6)
+                continue;
+            ushort count = BinaryPrimitives.ReadUInt16LittleEndian(sheetBytes.AsSpan(record.DataStart + 4));
+            string value = System.Text.Encoding.Unicode.GetString(sheetBytes, record.DataStart + 6, Math.Min(count * 2, record.DataEnd - record.DataStart - 6));
+            if (string.Equals(value, relId, StringComparison.Ordinal))
+            {
+                targetIndex = i;
+                break;
+            }
+        }
+        if (targetIndex < 0)
+            return sheetBytes;
+        int start = targetIndex;
+        while (start > 0 && records[start].Id != 0x23)
+            start--;
+        if (records[start].Id != 0x23)
+            start = targetIndex;
+        int end = targetIndex;
+        while (end + 1 < records.Count && records[end].Id != 0x24)
+            end++;
+        using var output = new MemoryStream();
+        for (int i = 0; i < records.Count; i++)
+        {
+            if (i >= start && i <= end)
+                continue;
+            var record = records[i];
+            output.Write(sheetBytes, record.HeaderStart, record.DataEnd - record.HeaderStart);
+        }
+        return output.ToArray();
+    }
+
+    private List<(string Id, string Target, string Type)> TypedRelationships(string relsPath)
+    {
+        var result = new List<(string, string, string)>();
+        byte[]? bytes = _package.TryGetPart(relsPath);
+        if (bytes is null)
+            return result;
+        using var stream = new MemoryStream(bytes, writable: false);
+        XDocument document = XDocument.Load(stream);
+        XNamespace ns = document.Root!.Name.Namespace;
+        foreach (XElement rel in document.Root.Elements(ns + "Relationship"))
+        {
+            result.Add((
+                rel.Attribute("Id")?.Value ?? string.Empty,
+                rel.Attribute("Target")?.Value ?? string.Empty,
+                rel.Attribute("Type")?.Value ?? string.Empty));
+        }
+        return result;
+    }
+
+    private void RemoveXlsbRelationship(string relsPath, string relId, Dictionary<string, byte[]> updates)
+    {
+        XDocument relsDoc = CommentPartEditing.LoadRelationships(_package.GetPart(relsPath));
+        XElement relsRoot = relsDoc.Root!;
+        XNamespace relsNs = relsRoot.Name.Namespace;
+        foreach (XElement rel in relsRoot.Elements(relsNs + "Relationship").ToList())
+        {
+            if (string.Equals(rel.Attribute("Id")?.Value, relId, StringComparison.Ordinal))
+                rel.Remove();
+        }
+        updates[relsPath] = UpdaterXmlUtils.SaveXDocument(relsDoc);
+    }
+
+    private void RemoveContentTypeOverrides(Dictionary<string, byte[]> updates, IEnumerable<string> removedParts)
+    {
+        const string contentTypesPath = "[Content_Types].xml";
+        byte[]? contentTypes = updates.TryGetValue(contentTypesPath, out byte[]? pending) ? pending : _package.TryGetPart(contentTypesPath);
+        if (contentTypes is null)
+            return;
+        using var stream = new MemoryStream(contentTypes);
+        XDocument types = XDocument.Load(stream);
+        XElement typesRoot = types.Root!;
+        XNamespace typesNs = typesRoot.Name.Namespace;
+        var names = new HashSet<string>(removedParts.Select(p => "/" + p), StringComparer.Ordinal);
+        foreach (XElement element in typesRoot.Elements(typesNs + "Override").ToList())
+        {
+            if (names.Contains(element.Attribute("PartName")?.Value ?? string.Empty))
+                element.Remove();
+        }
+        updates[contentTypesPath] = UpdaterXmlUtils.SaveXDocument(types);
+    }
+
+    /// <summary>Renames a slicer (display name) in its binary part and drawing frame.</summary>
+    public void RenameSlicer(string oldName, string newName)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(oldName);
+        ArgumentException.ThrowIfNullOrWhiteSpace(newName);
+        var found = FindXlsbSlicerPart(oldName);
+        foreach (string part in _package.PartNames)
+        {
+            if (!Regex.IsMatch(part, @"^xl/slicers/[^/]+\.bin$", RegexOptions.CultureInvariant) || part == found.Part)
+                continue;
+            foreach (var record in XlsbFormulaContext.ReadRecords(_package.GetPart(part)))
+            {
+                if (record.Id == 0x43B && record.DataEnd - record.DataStart >= 21
+                    && string.Equals(ReadStylesWide(_package.GetPart(part), record.DataStart + 17, record.DataEnd).Value, newName, StringComparison.Ordinal))
+                {
+                    throw new ArgumentException($"A slicer named '{newName}' already exists.", nameof(newName));
+                }
+            }
+        }
+        byte[] bytes = _package.GetPart(found.Part);
+        using var rebuilt = new MemoryStream();
+        foreach (var record in XlsbFormulaContext.ReadRecords(bytes))
+        {
+            if (record.Id == 0x43B)
+            {
+                (string slicerName, int afterName) = ReadStylesWide(bytes, record.DataStart + 17, record.DataEnd);
+                if (string.Equals(slicerName, oldName, StringComparison.Ordinal))
+                {
+                    byte[] payload = new byte[17 + 4 + newName.Length * 2 + (record.DataEnd - afterName)];
+                    Array.Copy(bytes, record.DataStart, payload, 0, 17);
+                    WideBytes(newName).CopyTo(payload.AsSpan(17));
+                    Array.Copy(bytes, afterName, payload, 17 + 4 + newName.Length * 2, record.DataEnd - afterName);
+                    byte[] recordBytes = Biff12UpdaterUtils.BuildRecord(0x43B, payload);
+                    rebuilt.Write(recordBytes, 0, recordBytes.Length);
+                    continue;
+                }
+            }
+            rebuilt.Write(bytes, record.HeaderStart, record.DataEnd - record.HeaderStart);
+        }
+        _package.SetPart(found.Part, rebuilt.ToArray());
+        UpdateXlsbDrawingFrames(found.SheetPath, oldName, newName);
+    }
+
+    /// <summary>Renames a timeline (display name) in its part and drawing frame.</summary>
+    public void RenameTimeline(string oldName, string newName)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(oldName);
+        ArgumentException.ThrowIfNullOrWhiteSpace(newName);
+        var found = FindXlsbTimelinePart(oldName);
+        foreach (string part in _package.PartNames)
+        {
+            if (part == found.Part || !Regex.IsMatch(part, @"^xl/timelines/[^/]+\.xml$", RegexOptions.CultureInvariant))
+                continue;
+            var doc = UpdaterXmlUtils.LoadDocument(_package.GetPart(part));
+            foreach (XmlElement element in UpdaterXmlUtils.Descendants(doc, "timeline"))
+            {
+                if (string.Equals(UpdaterXmlUtils.GetAttribute(element, "name"), newName, StringComparison.Ordinal))
+                    throw new ArgumentException($"A timeline named '{newName}' already exists.", nameof(newName));
+            }
+        }
+        var partDoc = UpdaterXmlUtils.LoadDocument(_package.GetPart(found.Part));
+        foreach (XmlElement element in UpdaterXmlUtils.Descendants(partDoc, "timeline"))
+        {
+            if (string.Equals(UpdaterXmlUtils.GetAttribute(element, "name"), oldName, StringComparison.Ordinal))
+                UpdaterXmlUtils.SetAttribute(element, "name", newName);
+        }
+        _package.SetPart(found.Part, UpdaterXmlUtils.SaveDocument(partDoc));
+        UpdateXlsbDrawingFrames(found.SheetPath, oldName, newName);
+    }
+
+    /// <summary>Removes a slicer: binary part entry, cache part, drawing frame, FRT blocks, relationships and cache defined name.</summary>
+    public void RemoveSlicer(string name)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(name);
+        var found = FindXlsbSlicerPart(name);
+
+        string? cachePart = null;
+        string? cacheRelId = null;
+        {
+            var wbRels = TypedRelationships("xl/_rels/workbook.bin.rels");
+            foreach (var (id, target, type) in wbRels)
+            {
+                if (!type.EndsWith("/slicerCache", StringComparison.Ordinal))
+                    continue;
+                string candidate = XlsxUpdater.NormalizePartTarget("xl", target);
+                if (!_package.Contains(candidate))
+                    continue;
+                byte[] bytes = _package.GetPart(candidate);
+                foreach (var record in XlsbFormulaContext.ReadRecords(bytes))
+                {
+                    if (record.Id == 0x435 && record.DataEnd - record.DataStart >= 4
+                        && string.Equals(ReadStylesWide(bytes, record.DataStart, record.DataEnd).Value, found.CacheName, StringComparison.Ordinal))
+                    {
+                        cachePart = candidate;
+                        cacheRelId = id;
+                    }
+                }
+            }
+        }
+
+        var updates = new Dictionary<string, byte[]>();
+        var removedParts = new List<string>();
+        byte[] partBytes = _package.GetPart(found.Part);
+        using (var rebuilt = new MemoryStream())
+        {
+            bool inTargetSlicer = false;
+            foreach (var record in XlsbFormulaContext.ReadRecords(partBytes))
+            {
+                if (record.Id == 0x43B)
+                {
+                    string slicerName = ReadStylesWide(partBytes, record.DataStart + 17, record.DataEnd).Value;
+                    inTargetSlicer = string.Equals(slicerName, name, StringComparison.Ordinal);
+                    if (inTargetSlicer)
+                        continue;
+                }
+                else if (record.Id == 0x43C && inTargetSlicer)
+                {
+                    inTargetSlicer = false;
+                    continue;
+                }
+                rebuilt.Write(partBytes, record.HeaderStart, record.DataEnd - record.HeaderStart);
+            }
+            byte[] rebuiltBytes = rebuilt.ToArray();
+            bool anyLeft = XlsbFormulaContext.ReadRecords(rebuiltBytes).Any(r => r.Id == 0x43B);
+            if (anyLeft)
+            {
+                updates[found.Part] = rebuiltBytes;
+            }
+            else
+            {
+                removedParts.Add(found.Part);
+                string partRels = CommentPartEditing.RelationshipsPathFor(found.Part);
+                if (_package.Contains(partRels))
+                    removedParts.Add(partRels);
+                RemoveXlsbRelationship(CommentPartEditing.RelationshipsPathFor(found.SheetPath), found.RelId, updates);
+                byte[] sheetBytes = _package.GetPart(found.SheetPath);
+                updates[found.SheetPath] = DropSheetFrtBlock(sheetBytes, 0x439, found.RelId);
+            }
+        }
+
+        if (cachePart is not null)
+        {
+            removedParts.Add(cachePart);
+            string cacheRels = CommentPartEditing.RelationshipsPathFor(cachePart);
+            if (_package.Contains(cacheRels))
+                removedParts.Add(cacheRels);
+            if (cacheRelId is not null)
+            {
+                RemoveXlsbRelationship("xl/_rels/workbook.bin.rels", cacheRelId, updates);
+                byte[] workbook = _package.GetPart("xl/workbook.bin");
+                using var rebuiltWb = new MemoryStream();
+                foreach (var record in XlsbFormulaContext.ReadRecords(workbook))
+                {
+                    if (record.Id == 0x81C && record.DataEnd - record.DataStart >= 6)
+                    {
+                        ushort count = BinaryPrimitives.ReadUInt16LittleEndian(workbook.AsSpan(record.DataStart + 4));
+                        string value = System.Text.Encoding.Unicode.GetString(workbook, record.DataStart + 6, Math.Min(count * 2, record.DataEnd - record.DataStart - 6));
+                        if (string.Equals(value, cacheRelId, StringComparison.Ordinal))
+                            continue;
+                    }
+                    rebuiltWb.Write(workbook, record.HeaderStart, record.DataEnd - record.HeaderStart);
+                }
+                updates["xl/workbook.bin"] = rebuiltWb.ToArray();
+            }
+        }
+
+        UpdateXlsbDrawingFrames(found.SheetPath, name, newName: null);
+        RemoveDefinedName(found.CacheName);
+        RemoveContentTypeOverrides(updates, removedParts);
+        InvalidateCalculation(updates, removedParts);
+        ApplyParts(updates, removedParts);
+    }
+
+    /// <summary>Removes a timeline: XML part, cache part, drawing frame, FRT blocks, relationships and cache defined name.</summary>
+    public void RemoveTimeline(string name)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(name);
+        var found = FindXlsbTimelinePart(name);
+
+        string? cachePart = null;
+        string? cacheRelId = null;
+        {
+            var wbRels = TypedRelationships("xl/_rels/workbook.bin.rels");
+            foreach (var (id, target, type) in wbRels)
+            {
+                if (!type.EndsWith("/timelineCache", StringComparison.Ordinal))
+                    continue;
+                string candidate = XlsxUpdater.NormalizePartTarget("xl", target);
+                if (!_package.Contains(candidate))
+                    continue;
+                var doc = UpdaterXmlUtils.LoadDocument(_package.GetPart(candidate));
+                XmlElement? root = doc.DocumentElement;
+                if (root is not null && string.Equals(UpdaterXmlUtils.GetAttribute(root, "name"), found.CacheName, StringComparison.Ordinal))
+                {
+                    cachePart = candidate;
+                    cacheRelId = id;
+                }
+            }
+        }
+
+        var updates = new Dictionary<string, byte[]>();
+        var removedParts = new List<string> { found.Part };
+        string partRels = CommentPartEditing.RelationshipsPathFor(found.Part);
+        if (_package.Contains(partRels))
+            removedParts.Add(partRels);
+        if (cachePart is not null)
+        {
+            removedParts.Add(cachePart);
+            string cacheRels = CommentPartEditing.RelationshipsPathFor(cachePart);
+            if (_package.Contains(cacheRels))
+                removedParts.Add(cacheRels);
+            if (cacheRelId is not null)
+            {
+                RemoveXlsbRelationship("xl/_rels/workbook.bin.rels", cacheRelId, updates);
+                byte[] workbook = _package.GetPart("xl/workbook.bin");
+                using var rebuiltWb = new MemoryStream();
+                var wbRecords = XlsbFormulaContext.ReadRecords(workbook);
+                for (int i = 0; i < wbRecords.Count; i++)
+                {
+                    var record = wbRecords[i];
+                    if (record.Id == 0x825 && record.DataEnd - record.DataStart >= 6)
+                    {
+                        ushort count = BinaryPrimitives.ReadUInt16LittleEndian(workbook.AsSpan(record.DataStart + 4));
+                        string value = System.Text.Encoding.Unicode.GetString(workbook, record.DataStart + 6, Math.Min(count * 2, record.DataEnd - record.DataStart - 6));
+                        if (string.Equals(value, cacheRelId, StringComparison.Ordinal))
+                        {
+                            if (i + 1 < wbRecords.Count && wbRecords[i + 1].Id == 0x826)
+                                i++;
+                            continue;
+                        }
+                    }
+                    rebuiltWb.Write(workbook, record.HeaderStart, record.DataEnd - record.HeaderStart);
+                }
+                updates["xl/workbook.bin"] = rebuiltWb.ToArray();
+            }
+        }
+
+        RemoveXlsbRelationship(CommentPartEditing.RelationshipsPathFor(found.SheetPath), found.RelId, updates);
+        byte[] sheetBytes = _package.GetPart(found.SheetPath);
+        updates[found.SheetPath] = DropSheetFrtBlock(sheetBytes, 0x829, found.RelId);
+
+        UpdateXlsbDrawingFrames(found.SheetPath, name, newName: null);
+        RemoveDefinedName(found.CacheName);
+        RemoveContentTypeOverrides(updates, removedParts);
+        InvalidateCalculation(updates, removedParts);
+        ApplyParts(updates, removedParts);
+    }
+
     /// <summary>
     /// Removes a pivot table: its part (and its cache part and workbook cache
     /// entry when no other pivot uses the cache), the sheet/workbook

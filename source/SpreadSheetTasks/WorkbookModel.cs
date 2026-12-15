@@ -593,9 +593,17 @@ public sealed class Workbook : IDisposable
             foreach (Worksheet sheet in _sheets)
             {
                 if (slicersBySheet.TryGetValue(sheet.Name, out var slicers))
+                {
+                    foreach (SlicerInfo slicer in slicers)
+                        slicer.OriginalName = slicer.Name;
                     sheet.SetSlicers(slicers);
+                }
                 if (timelinesBySheet.TryGetValue(sheet.Name, out var timelines))
+                {
+                    foreach (TimelineInfo timeline in timelines)
+                        timeline.OriginalName = timeline.Name;
                     sheet.SetTimelines(timelines);
+                }
             }
         }
         catch (Exception ex) when (ex is InvalidDataException or IOException or System.Xml.XmlException or KeyNotFoundException)
@@ -1293,6 +1301,14 @@ public sealed class Workbook : IDisposable
                 xlsxUpdater.AddNamedStyle(style);
             foreach (Worksheet sheet in _sheets)
             {
+                foreach ((string oldName, string newName) in sheet.RenamedSlicers)
+                    xlsxUpdater.RenameSlicer(oldName, newName);
+                foreach (string slicerName in sheet.RemovedSlicers)
+                    xlsxUpdater.RemoveSlicer(slicerName);
+                foreach ((string oldName, string newName) in sheet.RenamedTimelines)
+                    xlsxUpdater.RenameTimeline(oldName, newName);
+                foreach (string timelineName in sheet.RemovedTimelines)
+                    xlsxUpdater.RemoveTimeline(timelineName);
                 foreach ((string oldName, string newName) in sheet.RenamedPivots)
                     xlsxUpdater.RenamePivotTable(oldName, newName);
                 foreach (string pivotName in sheet.RemovedPivots)
@@ -1323,6 +1339,14 @@ public sealed class Workbook : IDisposable
                 xlsbUpdater.AddNamedStyle(style);
             foreach (Worksheet sheet in _sheets)
             {
+                foreach ((string oldName, string newName) in sheet.RenamedSlicers)
+                    xlsbUpdater.RenameSlicer(oldName, newName);
+                foreach (string slicerName in sheet.RemovedSlicers)
+                    xlsbUpdater.RemoveSlicer(slicerName);
+                foreach ((string oldName, string newName) in sheet.RenamedTimelines)
+                    xlsbUpdater.RenameTimeline(oldName, newName);
+                foreach (string timelineName in sheet.RemovedTimelines)
+                    xlsbUpdater.RemoveTimeline(timelineName);
                 foreach ((string oldName, string newName) in sheet.RenamedPivots)
                     xlsbUpdater.RenamePivotTable(oldName, newName);
                 foreach (string pivotName in sheet.RemovedPivots)
@@ -1752,7 +1776,9 @@ public sealed class PivotInfo
 /// <summary>A slicer definition loaded from the file (hosted on <see cref="Worksheet.Slicers"/>).</summary>
 public sealed class SlicerInfo
 {
-    public required string Name { get; init; }
+    public string Name { get; internal set; } = string.Empty;
+
+    internal string? OriginalName { get; set; }
     public required string CacheName { get; init; }
     public string? Caption { get; init; }
     public int Columns { get; init; } = 1;
@@ -1771,7 +1797,9 @@ public sealed class SlicerInfo
 /// <summary>A timeline definition loaded from the file (hosted on <see cref="Worksheet.Timelines"/>).</summary>
 public sealed class TimelineInfo
 {
-    public required string Name { get; init; }
+    public string Name { get; internal set; } = string.Empty;
+
+    internal string? OriginalName { get; set; }
     public required string CacheName { get; init; }
     public string? Caption { get; init; }
     public string? FieldName { get; init; }
@@ -1832,6 +1860,90 @@ public sealed class Worksheet
     internal void SetSlicers(List<SlicerInfo> slicers) => _slicers = slicers;
 
     internal void SetTimelines(List<TimelineInfo> timelines) => _timelines = timelines;
+
+    private readonly List<(string OldName, string NewName)> _renamedSlicers = [];
+    private readonly List<string> _removedSlicers = [];
+    private readonly List<(string OldName, string NewName)> _renamedTimelines = [];
+    private readonly List<string> _removedTimelines = [];
+
+    internal IReadOnlyList<(string OldName, string NewName)> RenamedSlicers => _renamedSlicers;
+    internal IReadOnlyList<string> RemovedSlicers => _removedSlicers;
+    internal IReadOnlyList<(string OldName, string NewName)> RenamedTimelines => _renamedTimelines;
+    internal IReadOnlyList<string> RemovedTimelines => _removedTimelines;
+
+    /// <summary>Renames a slicer on this worksheet (staged until save).</summary>
+    public void RenameSlicer(string oldName, string newName)
+    {
+        ArgumentNullException.ThrowIfNull(oldName);
+        ArgumentException.ThrowIfNullOrWhiteSpace(newName);
+        SlicerInfo? slicer = _slicers.FirstOrDefault(s => string.Equals(s.Name, oldName, StringComparison.Ordinal));
+        if (slicer is null)
+            throw new KeyNotFoundException($"Slicer '{oldName}' was not found on worksheet '{Name}'.");
+        if (_slicers.Any(s => !ReferenceEquals(s, slicer) && string.Equals(s.Name, newName, StringComparison.Ordinal))
+            || _timelines.Any(t => string.Equals(t.Name, newName, StringComparison.Ordinal)))
+        {
+            throw new ArgumentException($"A slicer or timeline named '{newName}' already exists on worksheet '{Name}'.", nameof(newName));
+        }
+        RenameStaged(slicer.OriginalName ?? slicer.Name, newName, _renamedSlicers);
+        slicer.Name = newName;
+    }
+
+    /// <summary>Removes a slicer from this worksheet on save (parts, cache, drawing frame and cache defined name).</summary>
+    public void RemoveSlicer(string name)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        SlicerInfo? slicer = _slicers.FirstOrDefault(s => string.Equals(s.Name, name, StringComparison.Ordinal));
+        if (slicer is null)
+            throw new KeyNotFoundException($"Slicer '{name}' was not found on worksheet '{Name}'.");
+        _slicers.Remove(slicer);
+        _removedSlicers.Add(slicer.OriginalName ?? slicer.Name);
+        _renamedSlicers.RemoveAll(r => string.Equals(r.OldName, slicer.OriginalName ?? slicer.Name, StringComparison.Ordinal));
+    }
+
+    /// <summary>Renames a timeline on this worksheet (staged until save).</summary>
+    public void RenameTimeline(string oldName, string newName)
+    {
+        ArgumentNullException.ThrowIfNull(oldName);
+        ArgumentException.ThrowIfNullOrWhiteSpace(newName);
+        TimelineInfo? timeline = _timelines.FirstOrDefault(t => string.Equals(t.Name, oldName, StringComparison.Ordinal));
+        if (timeline is null)
+            throw new KeyNotFoundException($"Timeline '{oldName}' was not found on worksheet '{Name}'.");
+        if (_timelines.Any(t => !ReferenceEquals(t, timeline) && string.Equals(t.Name, newName, StringComparison.Ordinal))
+            || _slicers.Any(s => string.Equals(s.Name, newName, StringComparison.Ordinal)))
+        {
+            throw new ArgumentException($"A slicer or timeline named '{newName}' already exists on worksheet '{Name}'.", nameof(newName));
+        }
+        RenameStaged(timeline.OriginalName ?? timeline.Name, newName, _renamedTimelines);
+        timeline.Name = newName;
+    }
+
+    /// <summary>Removes a timeline from this worksheet on save (parts, cache, drawing frame and cache defined name).</summary>
+    public void RemoveTimeline(string name)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        TimelineInfo? timeline = _timelines.FirstOrDefault(t => string.Equals(t.Name, name, StringComparison.Ordinal));
+        if (timeline is null)
+            throw new KeyNotFoundException($"Timeline '{name}' was not found on worksheet '{Name}'.");
+        _timelines.Remove(timeline);
+        _removedTimelines.Add(timeline.OriginalName ?? timeline.Name);
+        _renamedTimelines.RemoveAll(r => string.Equals(r.OldName, timeline.OriginalName ?? timeline.Name, StringComparison.Ordinal));
+    }
+
+    private static void RenameStaged(string fileName, string newName, List<(string OldName, string NewName)> staged)
+    {
+        int existing = staged.FindIndex(r => string.Equals(r.OldName, fileName, StringComparison.Ordinal));
+        if (existing >= 0)
+        {
+            if (string.Equals(fileName, newName, StringComparison.Ordinal))
+                staged.RemoveAt(existing);
+            else
+                staged[existing] = (fileName, newName);
+        }
+        else if (!string.Equals(fileName, newName, StringComparison.Ordinal))
+        {
+            staged.Add((fileName, newName));
+        }
+    }
 
     private readonly List<string> _removedPivots = [];
     private readonly List<(string OldName, string NewName)> _renamedPivots = [];
@@ -2064,6 +2176,14 @@ public sealed class Worksheet
         _renamedPivots.Clear();
         foreach (PivotInfo pivot in _pivots)
             pivot.AcceptDefinition();
+        _renamedSlicers.Clear();
+        _removedSlicers.Clear();
+        _renamedTimelines.Clear();
+        _removedTimelines.Clear();
+        foreach (SlicerInfo slicer in _slicers)
+            slicer.OriginalName = slicer.Name;
+        foreach (TimelineInfo timeline in _timelines)
+            timeline.OriginalName = timeline.Name;
     }
 
     private static bool ValuesEqual(object? left, object? right)

@@ -462,6 +462,73 @@ public class WorkbookModelTests
         }
     }
 
+    [Theory]
+    [InlineData(".xlsx")]
+    [InlineData(".xlsb")]
+    public void Workbook_RenameAndRemoveSlicerTimeline_RoundTrips(string extension)
+    {
+        string path = SylvanInteropTestHelpers.CreateTempExcelPath(extension);
+        string output = SylvanInteropTestHelpers.CreateTempExcelPath(extension);
+        try
+        {
+            var table = new ExcelTable("SalesTable", "A1:C4");
+            using (var writer = ExcelWriter.CreateWriter(path))
+            {
+                writer.AddSheet("Data");
+                writer.WriteSheet(new object?[][]
+                {
+                    ["Region", "When", "Sales"],
+                    ["North", new DateTime(2024, 1, 15), 1300],
+                    ["South", new DateTime(2024, 6, 20), 1600],
+                    ["North", new DateTime(2024, 11, 5), 1400],
+                }, new SheetOptions
+                {
+                    Tables = [table],
+                    Slicers = [new Slicer("SalesTable", "Region", anchor: "D2", width: 160, height: 200)],
+                    Pivots =
+                    [
+                        new PivotTable(table, rows: "Region",
+                            values: [new PivotValue("Sales")], location: "A6", name: "ByRegion"),
+                    ],
+                    Timelines = [new Timeline("ByRegion", "When", anchor: "E5")],
+                }, headers: false);
+            }
+
+            using (var workbook = Workbook.Load(path))
+            {
+                string slicerName = workbook["Data"].Slicers[0].Name;
+                string timelineName = workbook["Data"].Timelines[0].Name;
+                workbook["Data"].RenameSlicer(slicerName, "RegionPicker");
+                workbook["Data"].RenameTimeline(timelineName, "WhenPicker");
+                workbook.Save(output);
+            }
+
+            using (var workbook = Workbook.Load(output))
+            {
+                Assert.Equal("RegionPicker", Assert.Single(workbook["Data"].Slicers).Name);
+                Assert.Equal("WhenPicker", Assert.Single(workbook["Data"].Timelines).Name);
+                workbook["Data"].RemoveSlicer("RegionPicker");
+                workbook["Data"].RemoveTimeline("WhenPicker");
+                workbook.Save();
+            }
+
+            using var reloaded = Workbook.Load(output);
+            Assert.Empty(reloaded["Data"].Slicers);
+            Assert.Empty(reloaded["Data"].Timelines);
+            Assert.Single(reloaded["Data"].Pivots);
+            using var archive = System.IO.Compression.ZipFile.OpenRead(output);
+            Assert.DoesNotContain(archive.Entries, e => e.FullName.StartsWith("xl/slicers/", StringComparison.Ordinal));
+            Assert.DoesNotContain(archive.Entries, e => e.FullName.StartsWith("xl/slicerCaches/", StringComparison.Ordinal));
+            Assert.DoesNotContain(archive.Entries, e => e.FullName.StartsWith("xl/timelines/", StringComparison.Ordinal));
+            Assert.DoesNotContain(archive.Entries, e => e.FullName.StartsWith("xl/timelineCaches/", StringComparison.Ordinal));
+        }
+        finally
+        {
+            File.Delete(path);
+            File.Delete(output);
+        }
+    }
+
     [Fact]
     public void Workbook_SaveInPlace_OverwritesSource()
     {

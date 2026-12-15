@@ -8,6 +8,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Slicer/timeline rename and removal on loaded workbooks:
+  `Worksheet.RenameSlicer`/`RemoveSlicer`/`RenameTimeline`/`RemoveTimeline`
+  staged to updater methods in both formats (parts, caches, drawing frames,
+  extLst/FRT references, relationships and cache defined names handled).
 - Loaded slicer/timeline definitions on the Workbook model:
   `Worksheet.Slicers`/`Timelines` (`SlicerInfo`/`TimelineInfo`) parsed from
   slicer/timeline/cache parts in both formats, anchors from the drawing.

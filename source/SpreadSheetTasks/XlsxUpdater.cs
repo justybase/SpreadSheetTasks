@@ -1485,6 +1485,263 @@ public sealed class XlsxUpdater : IDisposable
         RebuildSheetIndex(order, null);
     }
 
+    private (string Part, string CacheName, string HostSheet, string SheetPath, string RelId) FindDrawingObjectPart(
+        string name, bool timeline)
+    {
+        string pattern = timeline ? @"^xl/timelines/[^/]+\.xml$" : @"^xl/slicers/[^/]+\.xml$";
+        string elementName = timeline ? "timeline" : "slicer";
+        foreach (string part in _package.PartNames)
+        {
+            if (!Regex.IsMatch(part, pattern, RegexOptions.CultureInvariant))
+                continue;
+            var doc = UpdaterXmlUtils.LoadDocument(_package.GetPart(part));
+            foreach (XmlElement element in UpdaterXmlUtils.Descendants(doc, elementName))
+            {
+                if (string.Equals(UpdaterXmlUtils.GetAttribute(element, "name"), name, StringComparison.Ordinal))
+                {
+                    string cacheName = UpdaterXmlUtils.GetAttribute(element, "cache");
+                    foreach (var (sheetName, sheetPath) in _sheetNameToPath)
+                    {
+                        string relsPath = CommentPartEditing.RelationshipsPathFor(sheetPath);
+                        byte[]? relsBytes = _package.TryGetPart(relsPath);
+                        if (relsBytes is null)
+                            continue;
+                        XDocument relsDoc = CommentPartEditing.LoadRelationships(relsBytes);
+                        XElement relsRoot = relsDoc.Root!;
+                        XNamespace relsNs = relsRoot.Name.Namespace;
+                        string directory = sheetPath[..sheetPath.LastIndexOf('/')];
+                        foreach (XElement rel in relsRoot.Elements(relsNs + "Relationship"))
+                        {
+                            string target = rel.Attribute("Target")?.Value ?? string.Empty;
+                            if (string.Equals(NormalizePartTarget(directory, target), part, StringComparison.Ordinal))
+                                return (part, cacheName, sheetName, sheetPath, rel.Attribute("Id")?.Value ?? string.Empty);
+                        }
+                    }
+                    throw new InvalidDataException($"XlsxUpdater: {(timeline ? "timeline" : "slicer")} '{name}' has no host worksheet.");
+                }
+            }
+        }
+        throw new KeyNotFoundException($"XlsxUpdater: {(timeline ? "timeline" : "slicer")} '{name}' was not found.");
+    }
+
+    private void UpdateDrawingObjectFrames(string sheetPath, string oldName, string? newName)
+    {
+        string relsPath = CommentPartEditing.RelationshipsPathFor(sheetPath);
+        byte[]? relsBytes = _package.TryGetPart(relsPath);
+        if (relsBytes is null)
+            return;
+        XDocument relsDoc = CommentPartEditing.LoadRelationships(relsBytes);
+        XElement relsRoot = relsDoc.Root!;
+        XNamespace relsNs = relsRoot.Name.Namespace;
+        string directory = sheetPath[..sheetPath.LastIndexOf('/')];
+        string? drawingPart = null;
+        foreach (XElement rel in relsRoot.Elements(relsNs + "Relationship"))
+        {
+            string type = rel.Attribute("Type")?.Value ?? string.Empty;
+            if (type.EndsWith("/drawing", StringComparison.Ordinal))
+                drawingPart = NormalizePartTarget(directory, rel.Attribute("Target")?.Value ?? string.Empty);
+        }
+        if (drawingPart is null || !_package.Contains(drawingPart))
+            return;
+        var doc = UpdaterXmlUtils.LoadDocument(_package.GetPart(drawingPart));
+        bool changed = false;
+        foreach (XmlElement anchor in UpdaterXmlUtils.Descendants(doc, "oneCellAnchor"))
+        {
+            XmlElement? cNvPr = UpdaterXmlUtils.Descendants(anchor, "cNvPr").FirstOrDefault();
+            if (cNvPr is null || !string.Equals(UpdaterXmlUtils.GetAttribute(cNvPr, "name"), oldName, StringComparison.Ordinal))
+                continue;
+            if (newName is null)
+            {
+                anchor.ParentNode?.RemoveChild(anchor);
+            }
+            else
+            {
+                UpdaterXmlUtils.SetAttribute(cNvPr, "name", newName);
+                foreach (XmlElement frame in UpdaterXmlUtils.Descendants(anchor, "slicer")
+                    .Concat(UpdaterXmlUtils.Descendants(anchor, "timeslicer")))
+                {
+                    if (string.Equals(UpdaterXmlUtils.GetAttribute(frame, "name"), oldName, StringComparison.Ordinal))
+                        UpdaterXmlUtils.SetAttribute(frame, "name", newName);
+                }
+            }
+            changed = true;
+        }
+        if (changed)
+            _package.SetPart(drawingPart, UpdaterXmlUtils.SaveDocument(doc));
+    }
+
+    private static bool RemoveExtLstItemsByRelId(XmlDocument document, string relId)
+    {
+        bool changed = false;
+        foreach (XmlElement extLst in UpdaterXmlUtils.Descendants(document, "extLst").ToList())
+        {
+            foreach (XmlElement item in UpdaterXmlUtils.Descendants(extLst, "slicer")
+                .Concat(UpdaterXmlUtils.Descendants(extLst, "slicerCache"))
+                .Concat(UpdaterXmlUtils.Descendants(extLst, "timelineRef"))
+                .Concat(UpdaterXmlUtils.Descendants(extLst, "timelineCacheRef"))
+                .ToList())
+            {
+                string? itemRelId = null;
+                foreach (XmlAttribute attr in item.Attributes)
+                {
+                    if (attr.LocalName == "id")
+                        itemRelId = attr.Value;
+                }
+                if (string.Equals(itemRelId, relId, StringComparison.Ordinal))
+                {
+                    item.ParentNode?.RemoveChild(item);
+                    changed = true;
+                }
+            }
+            // Prune containers left empty by the removal (list -> ext -> extLst).
+            XmlNode? node = extLst;
+            while (node is XmlElement element && !element.ChildNodes.Cast<XmlNode>().OfType<XmlElement>().Any())
+            {
+                XmlNode? parent = element.ParentNode;
+                if (parent is null || parent is XmlDocument)
+                    break;
+                parent.RemoveChild(element);
+                node = parent;
+                if (node is XmlElement { LocalName: "extLst" })
+                    break;
+            }
+        }
+        return changed;
+    }
+
+    private void RenameDrawingObject(string oldName, string newName, bool timeline)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(oldName);
+        ArgumentException.ThrowIfNullOrWhiteSpace(newName);
+        var found = FindDrawingObjectPart(oldName, timeline);
+        // Duplicate check across both kinds (they share the drawing namespace).
+        foreach (bool otherKind in new[] { false, true })
+        {
+            string pattern = otherKind ? @"^xl/timelines/[^/]+\.xml$" : @"^xl/slicers/[^/]+\.xml$";
+            string elementName = otherKind ? "timeline" : "slicer";
+            foreach (string part in _package.PartNames)
+            {
+                if (!Regex.IsMatch(part, pattern, RegexOptions.CultureInvariant) || part == found.Part)
+                    continue;
+                var doc = UpdaterXmlUtils.LoadDocument(_package.GetPart(part));
+                foreach (XmlElement element in UpdaterXmlUtils.Descendants(doc, elementName))
+                {
+                    if (string.Equals(UpdaterXmlUtils.GetAttribute(element, "name"), newName, StringComparison.Ordinal))
+                        throw new ArgumentException($"A {(timeline ? "timeline" : "slicer")} named '{newName}' already exists.", nameof(newName));
+                }
+            }
+        }
+        var partDoc = UpdaterXmlUtils.LoadDocument(_package.GetPart(found.Part));
+        foreach (XmlElement element in UpdaterXmlUtils.Descendants(partDoc, timeline ? "timeline" : "slicer"))
+        {
+            if (string.Equals(UpdaterXmlUtils.GetAttribute(element, "name"), oldName, StringComparison.Ordinal))
+                UpdaterXmlUtils.SetAttribute(element, "name", newName);
+        }
+        _package.SetPart(found.Part, UpdaterXmlUtils.SaveDocument(partDoc));
+        UpdateDrawingObjectFrames(found.SheetPath, oldName, newName);
+    }
+
+    /// <summary>Renames a slicer (display name) in its part and drawing frame.</summary>
+    public void RenameSlicer(string oldName, string newName) => RenameDrawingObject(oldName, newName, timeline: false);
+
+    /// <summary>Renames a timeline (display name) in its part and drawing frame.</summary>
+    public void RenameTimeline(string oldName, string newName) => RenameDrawingObject(oldName, newName, timeline: true);
+
+    private void RemoveDrawingObject(string name, bool timeline)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(name);
+        var found = FindDrawingObjectPart(name, timeline);
+
+        // Cache part + workbook relationship, matched by cache name.
+        string cachePattern = timeline ? @"^xl/timelineCaches/[^/]+\.xml$" : @"^xl/slicerCaches/[^/]+\.xml$";
+        string cacheRootName = timeline ? "timelineCacheDefinition" : "slicerCacheDefinition";
+        string? cachePart = null;
+        foreach (string part in _package.PartNames)
+        {
+            if (!Regex.IsMatch(part, cachePattern, RegexOptions.CultureInvariant))
+                continue;
+            var doc = UpdaterXmlUtils.LoadDocument(_package.GetPart(part));
+            XmlElement? root = UpdaterXmlUtils.FirstDescendant(doc, cacheRootName);
+            if (root is not null && string.Equals(UpdaterXmlUtils.GetAttribute(root, "name"), found.CacheName, StringComparison.Ordinal))
+                cachePart = part;
+        }
+
+        var updates = new Dictionary<string, byte[]>();
+        var removedParts = new List<string> { found.Part };
+        string partRels = CommentPartEditing.RelationshipsPathFor(found.Part);
+        if (_package.Contains(partRels))
+            removedParts.Add(partRels);
+        if (cachePart is not null)
+        {
+            removedParts.Add(cachePart);
+            string cacheRels = CommentPartEditing.RelationshipsPathFor(cachePart);
+            if (_package.Contains(cacheRels))
+                removedParts.Add(cacheRels);
+        }
+
+        // Sheet relationship + sheet extLst item.
+        {
+            string relsPath = CommentPartEditing.RelationshipsPathFor(found.SheetPath);
+            XDocument relsDoc = CommentPartEditing.LoadRelationships(_package.GetPart(relsPath));
+            XElement relsRoot = relsDoc.Root!;
+            XNamespace relsNs = relsRoot.Name.Namespace;
+            foreach (XElement rel in relsRoot.Elements(relsNs + "Relationship").ToList())
+            {
+                if (string.Equals(rel.Attribute("Id")?.Value, found.RelId, StringComparison.Ordinal))
+                    rel.Remove();
+            }
+            updates[relsPath] = UpdaterXmlUtils.SaveXDocument(relsDoc);
+
+            var sheetDoc = UpdaterXmlUtils.LoadDocument(_package.GetPart(found.SheetPath));
+            if (RemoveExtLstItemsByRelId(sheetDoc, found.RelId))
+                updates[found.SheetPath] = UpdaterXmlUtils.SaveDocument(sheetDoc);
+        }
+
+        // Workbook cache relationship + workbook extLst item.
+        if (cachePart is not null)
+        {
+            const string wbRelsPath = "xl/_rels/workbook.xml.rels";
+            XDocument wbRels = CommentPartEditing.LoadRelationships(_package.GetPart(wbRelsPath));
+            XElement wbRelsRoot = wbRels.Root!;
+            XNamespace wbRelsNs = wbRelsRoot.Name.Namespace;
+            string? cacheRelId = null;
+            foreach (XElement rel in wbRelsRoot.Elements(wbRelsNs + "Relationship").ToList())
+            {
+                string target = rel.Attribute("Target")?.Value ?? string.Empty;
+                if (string.Equals(NormalizePartTarget("xl", target), cachePart, StringComparison.Ordinal))
+                {
+                    cacheRelId = rel.Attribute("Id")?.Value;
+                    rel.Remove();
+                }
+            }
+            updates[wbRelsPath] = UpdaterXmlUtils.SaveXDocument(wbRels);
+
+            var workbookDoc = UpdaterXmlUtils.LoadDocument(_package.GetPart("xl/workbook.xml"));
+            if (cacheRelId is not null && RemoveExtLstItemsByRelId(workbookDoc, cacheRelId))
+                updates["xl/workbook.xml"] = UpdaterXmlUtils.SaveDocument(workbookDoc);
+        }
+
+        // The cache link defined name (Slicer_<field> / Timeline_<field>).
+        RemoveDefinedName(found.CacheName);
+
+        UpdateDrawingObjectFrames(found.SheetPath, name, newName: null);
+
+        XDocument types = CommentPartEditing.LoadContentTypes(_package.GetPart("[Content_Types].xml"));
+        RemovePartOverrides(types, removedParts);
+        updates["[Content_Types].xml"] = UpdaterXmlUtils.SaveXDocument(types);
+
+        RecalculateXlsx(updates, removedParts);
+        ApplyParts(updates, removedParts);
+    }
+
+    /// <summary>Removes a slicer: its part, cache part, drawing frame, extLst items, relationships and cache defined name.</summary>
+    public void RemoveSlicer(string name) => RemoveDrawingObject(name, timeline: false);
+
+    /// <summary>Removes a timeline: its part, cache part, drawing frame, extLst items, relationships and cache defined name.</summary>
+    public void RemoveTimeline(string name) => RemoveDrawingObject(name, timeline: true);
+
     /// <summary>
     /// Replaces a pivot table's cache and table parts with a newly rendered
     /// definition (from the Workbook model's pivot editing): registers value
