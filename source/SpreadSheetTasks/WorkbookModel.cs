@@ -97,9 +97,9 @@ public sealed class Workbook : IDisposable
 
     /// <summary>
     /// Registers a named cell style, replacing any style with the same name.
-    /// Loaded workbooks refuse new definitions on save (they need updater
-    /// support); workbooks from <see cref="Create"/> write them through the
-    /// streaming writers.
+    /// New definitions are written on save: through the streaming writers for
+    /// workbooks from <see cref="Create"/>, through the format updaters for
+    /// loaded workbooks.
     /// </summary>
     public void AddNamedStyle(NamedStyle style)
     {
@@ -425,19 +425,23 @@ public sealed class Workbook : IDisposable
             throw new NotSupportedException(
                 "A workbook loaded from a remote (http/https) URI is read-only and cannot be saved.");
         }
-        bool hasNewNamedStyles = _namedStyles.Any(style => !_persistedNamedStyles.Contains(style.Name));
         bool hasStyleAssignments = _sheets.Any(sheet => sheet.StyleAssignments.Count > 0);
-        if (hasNewNamedStyles || hasStyleAssignments)
+        if (hasStyleAssignments)
         {
             throw new UnsupportedFeatureException(
-                "Registering named styles or assigning cell styles on a loaded workbook is not supported yet; "
+                "Assigning cell styles on a loaded workbook is not supported yet; "
                 + "named styles can be defined and applied in a workbook built with Workbook.Create().");
         }
+        List<NamedStyle> pendingNamedStyles = _namedStyles
+            .Where(style => !_persistedNamedStyles.Contains(style.Name))
+            .ToList();
         using IDisposable updater = _isXlsb
             ? new XlsbUpdater(_sourcePath)
             : (IDisposable)new XlsxUpdater(_sourcePath);
         if (updater is XlsxUpdater xlsxUpdater)
         {
+            foreach (NamedStyle style in pendingNamedStyles)
+                xlsxUpdater.AddNamedStyle(style);
             ApplySheetStructure(
                 name => xlsxUpdater.RemoveSheet(name),
                 (from, to) => xlsxUpdater.RenameSheet(from, to),
@@ -454,6 +458,8 @@ public sealed class Workbook : IDisposable
         }
         else if (updater is XlsbUpdater xlsbUpdater)
         {
+            foreach (NamedStyle style in pendingNamedStyles)
+                xlsbUpdater.AddNamedStyle(style);
             ApplySheetStructure(
                 name => xlsbUpdater.RemoveSheet(name),
                 (from, to) => xlsbUpdater.RenameSheet(from, to),
@@ -470,6 +476,8 @@ public sealed class Workbook : IDisposable
         }
         foreach (Worksheet sheet in _sheets)
             sheet.AcceptChanges();
+        foreach (NamedStyle style in _namedStyles)
+            _persistedNamedStyles.Add(style.Name);
         _originalSheetOrder = _sheets.Select(sheet => sheet.Name).ToList();
         if (path is not null)
         {

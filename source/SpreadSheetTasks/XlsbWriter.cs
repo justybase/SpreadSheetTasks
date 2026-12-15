@@ -3293,7 +3293,7 @@ namespace SpreadSheetTasks
             return data;
         }
 
-        private static byte[] BuildXfRecord(int ifmt, int fontId, int fillId, int borderId, ushort flags,
+        internal static byte[] BuildXfRecord(int ifmt, int fontId, int fillId, int borderId, ushort flags,
             Alignment? alignment = null, Protection? protection = null, ushort ixfeParent = 0)
         {
             var data = new byte[18];
@@ -3477,7 +3477,7 @@ namespace SpreadSheetTasks
             return ms.ToArray();
         }
 
-        private static byte[] BuildFontRecord(Font font)
+        internal static byte[] BuildFontRecord(Font font)
         {
             var payload = new MemoryStream();
             using var bw = new BinaryWriter(payload, Encoding.UTF8, leaveOpen: true);
@@ -3549,7 +3549,7 @@ namespace SpreadSheetTasks
             ["mediumDashDotDot"] = 0x0C, ["slantDashDot"] = 0x0D,
         };
 
-        private static byte[] BuildFillRecord(IFill fill)
+        internal static byte[] BuildFillRecord(IFill fill)
         {
             var payload = new MemoryStream();
             using var bw = new BinaryWriter(payload, Encoding.UTF8, leaveOpen: true);
@@ -3602,7 +3602,7 @@ namespace SpreadSheetTasks
             return BuildBrtRecord(0x002D, payload.ToArray());
         }
 
-        private static byte[] BuildBorderRecord(Border border)
+        internal static byte[] BuildBorderRecord(Border border)
         {
             var payload = new MemoryStream();
             using var bw = new BinaryWriter(payload, Encoding.UTF8, leaveOpen: true);

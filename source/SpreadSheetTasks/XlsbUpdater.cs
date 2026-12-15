@@ -3378,6 +3378,180 @@ public sealed class XlsbUpdater : IDisposable
         return true;
     }
 
+    /// <summary>
+    /// Appends a named style definition (a style XF with parent 0xFFFF and a
+    /// BrtStyle record) to the styles part, registering its font, fill, border
+    /// and number format components first. Returns the new style XF index.
+    /// </summary>
+    public int AddNamedStyle(NamedStyle style)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(style);
+        if (_stylesPath is null || _package.TryGetPart(_stylesPath) is null)
+            throw new InvalidDataException("XlsbUpdater: the workbook has no styles part.");
+        byte[] data = _package.GetPart(_stylesPath);
+
+        var records = new List<(int Id, int HeaderStart, int DataStart, int DataEnd)>();
+        int position = 0;
+        while (TryReadRecordOrThrow(data, position, out var record))
+        {
+            records.Add(((int)record.Id, position, record.DataStart, record.DataEnd));
+            position = record.DataEnd;
+        }
+
+        int CountOf(int id) => records.Count(r => r.Id == id);
+        int HeaderStartOf(int id, string what)
+        {
+            foreach (var r in records)
+            {
+                if (r.Id == id)
+                    return r.HeaderStart;
+            }
+            throw new InvalidDataException($"XlsbUpdater: the styles part has no {what} section.");
+        }
+
+        var formats = new Dictionary<int, string>();
+        bool inStyleXfs = false;
+        int styleXfCount = 0;
+        foreach (var record in records)
+        {
+            if (record.Id == 0x272) { inStyleXfs = true; continue; }
+            if (record.Id == 0x273) { inStyleXfs = false; continue; }
+            if (inStyleXfs && record.Id == 0x2F)
+                styleXfCount++;
+            if (record.Id == 0x2C && record.DataEnd - record.DataStart >= 6)
+            {
+                int ifmt = BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan(record.DataStart));
+                uint count = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(record.DataStart + 2));
+                int available = (record.DataEnd - record.DataStart - 6) / 2;
+                formats[ifmt] = System.Text.Encoding.Unicode.GetString(data, record.DataStart + 6, (int)Math.Min(count, (uint)available) * 2);
+            }
+            if (record.Id == 0x30 && record.DataEnd - record.DataStart >= 12)
+            {
+                uint count = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(record.DataStart + 8));
+                int available = (record.DataEnd - record.DataStart - 12) / 2;
+                string existing = System.Text.Encoding.Unicode.GetString(data, record.DataStart + 12, (int)Math.Min(count, (uint)available) * 2);
+                if (string.Equals(existing, style.Name, StringComparison.OrdinalIgnoreCase))
+                    throw new ArgumentException($"A named style '{style.Name}' already exists.", nameof(style));
+            }
+        }
+
+        var insertions = new Dictionary<int, List<byte[]>>();
+        void QueueInsertion(int endRecordId, byte[] recordBytes)
+        {
+            if (!insertions.TryGetValue(endRecordId, out var list))
+                insertions[endRecordId] = list = [];
+            list.Add(recordBytes);
+        }
+
+        var deltas = new Dictionary<int, int>();
+        int fontId = 0;
+        if (style.Font is not null)
+        {
+            fontId = CountOf(0x2B);
+            QueueInsertion(0x264, XlsbWriter.BuildFontRecord(style.Font));
+            deltas[0x263] = 1;
+        }
+        int fillId = 0;
+        if (style.Fill is not null)
+        {
+            fillId = CountOf(0x2D);
+            QueueInsertion(0x25C, XlsbWriter.BuildFillRecord(style.Fill));
+            deltas[0x25B] = 1;
+        }
+        int borderId = 0;
+        if (style.Border is not null)
+        {
+            borderId = CountOf(0x2E);
+            QueueInsertion(0x266, XlsbWriter.BuildBorderRecord(style.Border));
+            deltas[0x265] = 1;
+        }
+
+        int numFmtId = 0;
+        if (!string.IsNullOrEmpty(style.NumberFormat) && !string.Equals(style.NumberFormat, "General", StringComparison.OrdinalIgnoreCase))
+        {
+            int? found = null;
+            foreach (var pair in formats)
+            {
+                if (string.Equals(pair.Value, style.NumberFormat, StringComparison.Ordinal))
+                {
+                    found = pair.Key;
+                    break;
+                }
+            }
+            if (found is { } existingId)
+            {
+                numFmtId = existingId;
+            }
+            else
+            {
+                numFmtId = Math.Max(164, formats.Count == 0 ? 164 : formats.Keys.Max() + 1);
+                byte[] codeBytes = System.Text.Encoding.Unicode.GetBytes(style.NumberFormat);
+                byte[] payload = new byte[6 + codeBytes.Length];
+                BinaryPrimitives.WriteUInt16LittleEndian(payload.AsSpan(0), (ushort)numFmtId);
+                BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(2), (uint)style.NumberFormat.Length);
+                codeBytes.CopyTo(payload.AsSpan(6));
+                QueueInsertion(0x268, Biff12UpdaterUtils.BuildRecord(0x2C, payload));
+                deltas[0x267] = 1;
+            }
+        }
+
+        Alignment? alignment = style.Alignment is { IsEmpty: false } ? style.Alignment : null;
+        Protection? protection = style.Protection is { IsEmpty: false } ? style.Protection : null;
+        ushort flags = (ushort)(
+            (numFmtId != 0 ? 0x01 : 0)
+            | (fontId != 0 ? 0x02 : 0)
+            | (alignment is not null ? 0x04 : 0)
+            | (borderId != 0 ? 0x08 : 0)
+            | (fillId != 0 ? 0x10 : 0)
+            | (protection is not null ? 0x20 : 0));
+        byte[] styleXf = XlsbWriter.BuildXfRecord(numFmtId, fontId, fillId, borderId, flags, alignment, protection, ixfeParent: 0xFFFF);
+        QueueInsertion(0x273, styleXf);
+        deltas[0x272] = 1;
+
+        ushort grbit = (ushort)((style.BuiltinId is not null ? 0x01 : 0) | (style.Hidden ? 0x02 : 0));
+        byte[] nameBytes = System.Text.Encoding.Unicode.GetBytes(style.Name);
+        byte[] cellStylePayload = new byte[12 + nameBytes.Length];
+        BinaryPrimitives.WriteUInt32LittleEndian(cellStylePayload.AsSpan(0), (uint)styleXfCount);
+        BinaryPrimitives.WriteUInt16LittleEndian(cellStylePayload.AsSpan(4), grbit);
+        cellStylePayload[6] = (byte)(style.BuiltinId ?? 0);
+        cellStylePayload[7] = 0xFF;
+        BinaryPrimitives.WriteUInt32LittleEndian(cellStylePayload.AsSpan(8), (uint)style.Name.Length);
+        nameBytes.CopyTo(cellStylePayload.AsSpan(12));
+        QueueInsertion(0x26C, Biff12UpdaterUtils.BuildRecord(0x30, cellStylePayload));
+        deltas[0x26B] = 1;
+
+        foreach (int endId in insertions.Keys)
+            _ = HeaderStartOf(endId, "end record");
+
+        using var output = new MemoryStream();
+        foreach (var record in records)
+        {
+            if (insertions.TryGetValue(record.Id, out var list))
+            {
+                foreach (byte[] bytes in list)
+                    output.Write(bytes, 0, bytes.Length);
+            }
+            output.Write(data, record.HeaderStart, record.DataEnd - record.HeaderStart);
+        }
+
+        byte[] result = output.ToArray();
+        // Patch begin-record counts in the rebuilt part.
+        int pos = 0;
+        while (TryReadRecordOrThrow(result, pos, out var record))
+        {
+            if (deltas.TryGetValue((int)record.Id, out int delta) && record.Length >= 4)
+            {
+                uint count = BinaryPrimitives.ReadUInt32LittleEndian(result.AsSpan(record.DataStart));
+                BinaryPrimitives.WriteUInt32LittleEndian(result.AsSpan(record.DataStart), count + (uint)delta);
+            }
+            pos = record.DataEnd;
+        }
+
+        _package.SetPart(_stylesPath, result);
+        return styleXfCount;
+    }
+
     private void ThrowIfDisposed()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);

@@ -162,8 +162,47 @@ public class NamedStyleTests
         }
     }
 
+    [Theory]
+    [InlineData(".xlsx")]
+    [InlineData(".xlsb")]
+    public void Workbook_Loaded_AddNamedStyle_SaveRoundTrips(string extension)
+    {
+        string path = SylvanInteropTestHelpers.CreateTempExcelPath(extension);
+        string output = SylvanInteropTestHelpers.CreateTempExcelPath(extension);
+        try
+        {
+            using (var writer = ExcelWriter.CreateWriter(path))
+            {
+                writer.AddSheet("Data");
+                writer.WriteSheet(new object?[][] { ["x"] }, headers: false);
+            }
+            using (var workbook = Workbook.Load(path))
+            {
+                workbook.AddNamedStyle(Title());
+                workbook["Data"]["A1"] = "changed";
+                workbook.Save(output);
+                // Definition is persisted now: a second save must not re-add it.
+                workbook.Save(output);
+            }
+
+            using var loaded = Workbook.Load(output);
+            Assert.Contains("Title", loaded.NamedStyles.Select(s => s.Name));
+            Assert.Equal(2, loaded.NamedStyles.Count); // built-in Normal (template-localized name in XLSB) + Title
+            Assert.Equal("changed", loaded["Data"]["A1"]);
+
+            using var source = Workbook.Load(path);
+            Assert.DoesNotContain("Title", source.NamedStyles.Select(s => s.Name));
+            Assert.Equal("x", source["Data"]["A1"]);
+        }
+        finally
+        {
+            File.Delete(path);
+            File.Delete(output);
+        }
+    }
+
     [Fact]
-    public void Workbook_Loaded_SaveWithNewNamedStyle_Throws()
+    public void Workbook_Loaded_CellStyleAssignment_Throws()
     {
         string path = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsx");
         try
@@ -175,13 +214,40 @@ public class NamedStyleTests
             }
             using var workbook = Workbook.Load(path);
             workbook.AddNamedStyle(Title());
-            Assert.Throws<UnsupportedFeatureException>(() => workbook.Save(SylvanInteropTestHelpers.CreateTempExcelPath(".xlsx")));
-            workbook.AddNamedStyle(Title()); // replaces; still not persisted
-            Assert.Single(workbook.NamedStyles, s => s.Name == "Title");
+            workbook["Data"].SetCellStyleName("A1", "Title");
+            Assert.Throws<UnsupportedFeatureException>(() => workbook.Save());
         }
         finally
         {
             File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void XlsxUpdater_AddNamedStyle_DuplicateThrowsAndReturnsIndex()
+    {
+        string path = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsx");
+        string output = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsx");
+        try
+        {
+            using (var writer = new XlsxWriter(path))
+            {
+                writer.AddSheet("Data");
+                writer.WriteSheet(new object?[][] { ["x"] }, headers: false);
+            }
+            using (var updater = new XlsxUpdater(path))
+            {
+                Assert.Equal(1, updater.AddNamedStyle(Title()));
+                Assert.Throws<ArgumentException>(() => updater.AddNamedStyle(Title()));
+                updater.Save(output);
+            }
+            using var loaded = Workbook.Load(output);
+            Assert.Contains("Title", loaded.NamedStyles.Select(s => s.Name));
+        }
+        finally
+        {
+            File.Delete(path);
+            File.Delete(output);
         }
     }
 
