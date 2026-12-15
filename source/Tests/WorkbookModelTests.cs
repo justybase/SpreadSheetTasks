@@ -277,6 +277,74 @@ public class WorkbookModelTests
         }
     }
 
+    [Theory]
+    [InlineData(".xlsx")]
+    [InlineData(".xlsb")]
+    public void Workbook_RenamePivot_RoundTrips(string extension)
+    {
+        string path = SylvanInteropTestHelpers.CreateTempExcelPath(extension);
+        string output = SylvanInteropTestHelpers.CreateTempExcelPath(extension);
+        try
+        {
+            var table = new ExcelTable("SalesTable", "A1:C4");
+            using (var writer = ExcelWriter.CreateWriter(path))
+            {
+                writer.AddSheet("Data");
+                writer.WriteSheet(new object?[][]
+                {
+                    ["Region", "When", "Sales"],
+                    ["North", new DateTime(2024, 1, 15), 1300],
+                    ["South", new DateTime(2024, 6, 20), 1600],
+                    ["North", new DateTime(2024, 11, 5), 1400],
+                }, new SheetOptions
+                {
+                    Tables = [table],
+                    Pivots =
+                    [
+                        new PivotTable(table, rows: "Region",
+                            values: [new PivotValue("Sales")], location: "A6", name: "ByRegion"),
+                    ],
+                    PivotSlicers = [new PivotSlicer("ByRegion", "Region", anchor: "E2")],
+                }, headers: false);
+            }
+
+            using (var workbook = Workbook.Load(path))
+            {
+                workbook["Data"].RenamePivot("ByRegion", "ByProduct");
+                workbook["Data"].RenamePivot("ByProduct", "ByCat");
+                Assert.Equal("ByCat", workbook["Data"].Pivots[0].Name);
+                workbook.Save(output);
+            }
+
+            using var reloaded = Workbook.Load(output);
+            PivotInfo pivot = Assert.Single(reloaded["Data"].Pivots);
+            Assert.Equal("ByCat", pivot.Name);
+            Assert.Equal("SalesTable", pivot.SourceTableName);
+
+            using var archive = System.IO.Compression.ZipFile.OpenRead(output);
+            if (extension == ".xlsx")
+            {
+                using var stream = archive.GetEntry("xl/slicerCaches/slicerCache1.xml")!.Open();
+                using var reader = new StreamReader(stream);
+                Assert.Contains("name=\"ByCat\"", reader.ReadToEnd());
+            }
+            else
+            {
+                using var stream = archive.GetEntry("xl/slicerCaches/slicerCache1.bin")!.Open();
+                using var memory = new MemoryStream();
+                stream.CopyTo(memory);
+                byte[] bytes = memory.ToArray();
+                Assert.True(bytes.AsSpan().IndexOf(System.Text.Encoding.Unicode.GetBytes("ByCat")) >= 0);
+                Assert.True(bytes.AsSpan().IndexOf(System.Text.Encoding.Unicode.GetBytes("ByRegion")) < 0);
+            }
+        }
+        finally
+        {
+            File.Delete(path);
+            File.Delete(output);
+        }
+    }
+
     [Fact]
     public void Workbook_SaveInPlace_OverwritesSource()
     {

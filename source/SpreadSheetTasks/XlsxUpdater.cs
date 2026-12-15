@@ -1486,6 +1486,58 @@ public sealed class XlsxUpdater : IDisposable
     }
 
     /// <summary>
+    /// Renames a pivot table everywhere it is referenced by name: the table
+    /// definition and the pivot slicer/timeline cache definitions.
+    /// </summary>
+    public void RenamePivotTable(string oldName, string newName)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(oldName);
+        ArgumentException.ThrowIfNullOrWhiteSpace(newName);
+
+        string? pivotPart = null;
+        foreach (string part in _package.PartNames)
+        {
+            if (!Regex.IsMatch(part, @"^xl/pivotTables/[^/]+\.xml$", RegexOptions.CultureInvariant))
+                continue;
+            var doc = UpdaterXmlUtils.LoadDocument(_package.GetPart(part));
+            XmlElement? root = UpdaterXmlUtils.FirstDescendant(doc, "pivotTableDefinition");
+            if (root is null)
+                continue;
+            string name = UpdaterXmlUtils.GetAttribute(root, "name");
+            if (string.Equals(name, newName, StringComparison.Ordinal))
+                throw new ArgumentException($"A pivot table named '{newName}' already exists.", nameof(newName));
+            if (string.Equals(name, oldName, StringComparison.Ordinal))
+                pivotPart = part;
+        }
+        if (pivotPart is null)
+            throw new KeyNotFoundException($"XlsxUpdater: pivot table '{oldName}' was not found.");
+
+        var pivotDoc = UpdaterXmlUtils.LoadDocument(_package.GetPart(pivotPart));
+        XmlElement pivotRoot = UpdaterXmlUtils.FirstDescendant(pivotDoc, "pivotTableDefinition")!;
+        UpdaterXmlUtils.SetAttribute(pivotRoot, "name", newName);
+        _package.SetPart(pivotPart, UpdaterXmlUtils.SaveDocument(pivotDoc));
+
+        foreach (string part in _package.PartNames)
+        {
+            if (!Regex.IsMatch(part, @"^xl/(slicerCaches|timelineCaches)/[^/]+\.xml$", RegexOptions.CultureInvariant))
+                continue;
+            var doc = UpdaterXmlUtils.LoadDocument(_package.GetPart(part));
+            bool changed = false;
+            foreach (XmlElement element in UpdaterXmlUtils.Descendants(doc, "pivotTable"))
+            {
+                if (string.Equals(UpdaterXmlUtils.GetAttribute(element, "name"), oldName, StringComparison.Ordinal))
+                {
+                    UpdaterXmlUtils.SetAttribute(element, "name", newName);
+                    changed = true;
+                }
+            }
+            if (changed)
+                _package.SetPart(part, UpdaterXmlUtils.SaveDocument(doc));
+        }
+    }
+
+    /// <summary>
     /// Removes a pivot table: its part (and its cache part and workbook entry
     /// when no other pivot uses the cache), the sheet/workbook relationships
     /// and content-type overrides, and clears the rendered pivot range.

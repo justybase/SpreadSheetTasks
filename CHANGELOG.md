@@ -8,6 +8,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Pivot rename on loaded workbooks: `Worksheet.RenamePivot` staged to
+  `XlsxUpdater.RenamePivotTable`/`XlsbUpdater.RenamePivotTable` (definition
+  and slicer/timeline cache references rewritten).
 - Pivot removal on loaded workbooks: `Worksheet.RemovePivot` staged to
   `XlsxUpdater.RemovePivotTable`/`XlsbUpdater.RemovePivotTable` (parts,
   relationships, content types and workbook cache entry removed, rendered

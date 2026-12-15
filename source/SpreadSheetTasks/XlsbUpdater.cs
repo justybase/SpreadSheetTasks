@@ -3,6 +3,7 @@ using System.Data;
 using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Xml;
 using System.Xml.Linq;
 
 namespace SpreadSheetTasks;
@@ -3725,6 +3726,128 @@ public sealed class XlsbUpdater : IDisposable
         }
         _package.SetPart(_stylesPath, data);
         UpdateCells(sheetName, cells, xfStyles);
+    }
+
+    /// <summary>
+    /// Renames a pivot table everywhere it is referenced by name: the table
+    /// definition (SXView name) and the pivot slicer/timeline cache definitions.
+    /// </summary>
+    public void RenamePivotTable(string oldName, string newName)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(oldName);
+        ArgumentException.ThrowIfNullOrWhiteSpace(newName);
+
+        static string? ReadSxViewName(byte[] bytes, out int cacheId)
+        {
+            cacheId = -1;
+            foreach (var record in XlsbFormulaContext.ReadRecords(bytes))
+            {
+                if (record.Id != 0x118 || record.DataEnd - record.DataStart < 36)
+                    continue;
+                cacheId = (int)BitConverter.ToUInt32(bytes, record.DataStart + 28);
+                uint count = BitConverter.ToUInt32(bytes, record.DataStart + 32);
+                int available = (record.DataEnd - record.DataStart - 36) / 2;
+                return System.Text.Encoding.Unicode.GetString(bytes, record.DataStart + 36, (int)Math.Min(count, (uint)available) * 2);
+            }
+            return null;
+        }
+
+        string? pivotPart = null;
+        foreach (string part in _package.PartNames)
+        {
+            if (!Regex.IsMatch(part, @"^xl/pivotTables/[^/]+\.bin$", RegexOptions.CultureInvariant))
+                continue;
+            string? name = ReadSxViewName(_package.GetPart(part), out _);
+            if (string.Equals(name, newName, StringComparison.Ordinal))
+                throw new ArgumentException($"A pivot table named '{newName}' already exists.", nameof(newName));
+            if (string.Equals(name, oldName, StringComparison.Ordinal))
+                pivotPart = part;
+        }
+        if (pivotPart is null)
+            throw new KeyNotFoundException($"XlsbUpdater: pivot table '{oldName}' was not found.");
+
+        byte[] WideBytes(string value)
+        {
+            byte[] encoded = System.Text.Encoding.Unicode.GetBytes(value);
+            byte[] wide = new byte[4 + encoded.Length];
+            BinaryPrimitives.WriteUInt32LittleEndian(wide.AsSpan(0), (uint)value.Length);
+            encoded.CopyTo(wide.AsSpan(4));
+            return wide;
+        }
+
+        byte[] pivotBytes = _package.GetPart(pivotPart);
+        byte[] rebuiltPivot;
+        using (var rebuilt = new MemoryStream())
+        {
+            foreach (var record in XlsbFormulaContext.ReadRecords(pivotBytes))
+            {
+                if (record.Id == 0x118)
+                {
+                    uint oldCount = BitConverter.ToUInt32(pivotBytes, record.DataStart + 32);
+                    int afterName = record.DataStart + 36 + (int)oldCount * 2;
+                    byte[] newPayload = new byte[32 + 4 + newName.Length * 2 + (record.DataEnd - afterName)];
+                    Array.Copy(pivotBytes, record.DataStart, newPayload, 0, 32);
+                    WideBytes(newName).CopyTo(newPayload.AsSpan(32));
+                    Array.Copy(pivotBytes, afterName, newPayload, 32 + 4 + newName.Length * 2, record.DataEnd - afterName);
+                    byte[] recordBytes = Biff12UpdaterUtils.BuildRecord(0x118, newPayload);
+                    rebuilt.Write(recordBytes, 0, recordBytes.Length);
+                }
+                else
+                {
+                    rebuilt.Write(pivotBytes, record.HeaderStart, record.DataEnd - record.HeaderStart);
+                }
+            }
+            rebuiltPivot = rebuilt.ToArray();
+        }
+        _package.SetPart(pivotPart, rebuiltPivot);
+
+        foreach (string part in _package.PartNames)
+        {
+            if (Regex.IsMatch(part, @"^xl/slicerCaches/[^/]+\.bin$", RegexOptions.CultureInvariant))
+            {
+                byte[] bytes = _package.GetPart(part);
+                using var rebuiltCache = new MemoryStream();
+                bool changed = false;
+                foreach (var record in XlsbFormulaContext.ReadRecords(bytes))
+                {
+                    if (record.Id == 0x43D && record.DataEnd - record.DataStart >= 12)
+                    {
+                        uint count = BitConverter.ToUInt32(bytes, record.DataStart + 8);
+                        int available = (record.DataEnd - record.DataStart - 12) / 2;
+                        string referenced = System.Text.Encoding.Unicode.GetString(bytes, record.DataStart + 12, (int)Math.Min(count, (uint)available) * 2);
+                        if (string.Equals(referenced, oldName, StringComparison.Ordinal))
+                        {
+                            byte[] payload = new byte[8 + 4 + newName.Length * 2];
+                            Array.Copy(bytes, record.DataStart, payload, 0, 8);
+                            WideBytes(newName).CopyTo(payload.AsSpan(8));
+                            byte[] recordBytes = Biff12UpdaterUtils.BuildRecord(0x43D, payload);
+                            rebuiltCache.Write(recordBytes, 0, recordBytes.Length);
+                            changed = true;
+                            continue;
+                        }
+                    }
+                    rebuiltCache.Write(bytes, record.HeaderStart, record.DataEnd - record.HeaderStart);
+                }
+                if (changed)
+                    _package.SetPart(part, rebuiltCache.ToArray());
+            }
+            else if (Regex.IsMatch(part, @"^xl/timelineCaches/[^/]+\.xml$", RegexOptions.CultureInvariant))
+            {
+                var doc = UpdaterXmlUtils.LoadDocument(_package.GetPart(part));
+                bool changed = false;
+                foreach (XmlElement element in UpdaterXmlUtils.Descendants(doc, "pivotTable"))
+                {
+                    if (string.Equals(UpdaterXmlUtils.GetAttribute(element, "name"), oldName, StringComparison.Ordinal))
+                    {
+                        UpdaterXmlUtils.SetAttribute(element, "name", newName);
+                        changed = true;
+                    }
+                }
+                if (changed)
+                    _package.SetPart(part, UpdaterXmlUtils.SaveDocument(doc));
+            }
+        }
     }
 
     /// <summary>

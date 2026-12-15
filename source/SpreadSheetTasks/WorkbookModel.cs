@@ -379,6 +379,7 @@ public sealed class Workbook : IDisposable
         return new PivotInfo
         {
             Name = root.Attribute("name")?.Value ?? string.Empty,
+            OriginalName = root.Attribute("name")?.Value ?? string.Empty,
             CacheId = cacheId,
             LocationRef = root.Element(ns + "location")?.Attribute("ref")?.Value,
             SourceTableName = cache.Table,
@@ -524,6 +525,7 @@ public sealed class Workbook : IDisposable
                 pivots.Add(new PivotInfo
                 {
                     Name = name,
+                    OriginalName = name,
                     CacheId = cacheId,
                     LocationRef = locationRef,
                     SourceTableName = cacheInfo.Table,
@@ -812,6 +814,8 @@ public sealed class Workbook : IDisposable
                 xlsxUpdater.AddNamedStyle(style);
             foreach (Worksheet sheet in _sheets)
             {
+                foreach ((string oldName, string newName) in sheet.RenamedPivots)
+                    xlsxUpdater.RenamePivotTable(oldName, newName);
                 foreach (string pivotName in sheet.RemovedPivots)
                     xlsxUpdater.RemovePivotTable(pivotName);
             }
@@ -838,6 +842,8 @@ public sealed class Workbook : IDisposable
                 xlsbUpdater.AddNamedStyle(style);
             foreach (Worksheet sheet in _sheets)
             {
+                foreach ((string oldName, string newName) in sheet.RenamedPivots)
+                    xlsbUpdater.RenamePivotTable(oldName, newName);
                 foreach (string pivotName in sheet.RemovedPivots)
                     xlsbUpdater.RemovePivotTable(pivotName);
             }
@@ -1020,7 +1026,9 @@ public sealed record PivotValueInfo(int FieldIndex, string Function, string? Cap
 /// </summary>
 public sealed class PivotInfo
 {
-    public required string Name { get; init; }
+    public string Name { get; internal set; } = string.Empty;
+
+    internal string? OriginalName { get; set; }
     public required int CacheId { get; init; }
     public string? LocationRef { get; init; }
     public string? SourceTableName { get; init; }
@@ -1071,8 +1079,41 @@ public sealed class Worksheet
     internal void SetPivots(List<PivotInfo> pivots) => _pivots = pivots;
 
     private readonly List<string> _removedPivots = [];
+    private readonly List<(string OldName, string NewName)> _renamedPivots = [];
 
     internal IReadOnlyList<string> RemovedPivots => _removedPivots;
+
+    internal IReadOnlyList<(string OldName, string NewName)> RenamedPivots => _renamedPivots;
+
+    /// <summary>
+    /// Renames a pivot table hosted on this worksheet (staged until save;
+    /// slicer/timeline cache references follow). Renaming the same pivot
+    /// twice before saving renames it once from its file name.
+    /// </summary>
+    public void RenamePivot(string oldName, string newName)
+    {
+        ArgumentNullException.ThrowIfNull(oldName);
+        ArgumentException.ThrowIfNullOrWhiteSpace(newName);
+        PivotInfo? pivot = _pivots.FirstOrDefault(p => string.Equals(p.Name, oldName, StringComparison.Ordinal));
+        if (pivot is null)
+            throw new KeyNotFoundException($"Pivot table '{oldName}' was not found on worksheet '{Name}'.");
+        if (_pivots.Any(p => !ReferenceEquals(p, pivot) && string.Equals(p.Name, newName, StringComparison.Ordinal)))
+            throw new ArgumentException($"A pivot table named '{newName}' already exists on worksheet '{Name}'.", nameof(newName));
+        string fileName = pivot.OriginalName ?? pivot.Name;
+        pivot.Name = newName;
+        int existing = _renamedPivots.FindIndex(r => string.Equals(r.OldName, fileName, StringComparison.Ordinal));
+        if (existing >= 0)
+        {
+            if (string.Equals(fileName, newName, StringComparison.Ordinal))
+                _renamedPivots.RemoveAt(existing);
+            else
+                _renamedPivots[existing] = (fileName, newName);
+        }
+        else if (!string.Equals(fileName, newName, StringComparison.Ordinal))
+        {
+            _renamedPivots.Add((fileName, newName));
+        }
+    }
 
     /// <summary>
     /// Removes a pivot table hosted on this worksheet: on save its parts,
@@ -1262,6 +1303,9 @@ public sealed class Worksheet
             _original[key] = value;
         OriginalName = Name;
         _removedPivots.Clear();
+        _renamedPivots.Clear();
+        foreach (PivotInfo pivot in _pivots)
+            pivot.OriginalName = pivot.Name;
     }
 
     private static bool ValuesEqual(object? left, object? right)
