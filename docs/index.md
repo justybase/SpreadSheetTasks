@@ -15,6 +15,7 @@
    - [Conditional formatting](#conditional-formatting)
    - [Data validation](#data-validation)
    - [Print settings](#print-settings)
+   - [Images](#images)
    - [Formulas](#formulas)
    - [Rich text](#rich-text)
    - [Multi-sheet write](#multi-sheet-write)
@@ -483,6 +484,41 @@ may hold up to 255 characters and use Excel's `&L`/`&C`/`&R` codes. Leaving
 `PrintSettings` unset keeps the default margins and emits no page setup.
 Print area and titles become built-in `Print_Area`/`Print_Titles` workbook
 names, so Excel applies them when printing.
+
+### Images
+
+Place PNG, JPEG, GIF or BMP pictures on a sheet through
+`SheetOptions.Images`. `Image` can be created from a file path, `byte[]`,
+`ReadOnlyMemory<byte>` or a readable `Stream`; its format and natural pixel
+size are read from the image header, so no imaging library is needed.
+Both `XlsxWriter` and `XlsbWriter` write the same drawing parts and media.
+
+```csharp
+using SpreadSheetTasks;
+
+using var writer = new XlsxWriter("report.xlsx"); // works the same with XlsbWriter
+writer.AddSheet("Brand");
+writer.WriteSheet(
+    new object?[][] { ["Metric", "Value"], ["A", 1], ["B", 2] },
+    new SheetOptions
+    {
+        Images =
+        [
+            new Image("logo.png", anchor: "D1", width: 180, height: 60, description: "Company logo"),
+            new Image(photoBytes, anchor: "D10"),
+        ],
+    });
+```
+
+`Anchor` is a single A1 cell (range anchors are refused). When only `width`
+or only `height` is given, the other side keeps the image's aspect ratio;
+both must be between 1 and 16 384 pixels. `Description` is the alternative
+text saved in the drawing part. Identical bytes are stored once in
+`xl/media/imageN.ext` (the lowercase SHA-256 `Digest` identifies the part).
+Unsupported formats, empty or truncated headers and non-XML-safe description
+text are rejected when the `Image` is created; an `Images` list containing
+`null` is refused before rows are written. Excel COM and openpyxl confirm
+picture positions, sizes and alternative text in `.xlsx` and `.xlsb`.
 
 ### Formulas
 

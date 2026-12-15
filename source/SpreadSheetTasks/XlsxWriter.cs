@@ -21,6 +21,10 @@ namespace SpreadSheetTasks
         private readonly Dictionary<int, List<(string Reference, Hyperlink Link)>> _sheetHyperlinks = [];
         private readonly Dictionary<int, string> _tablesXml = [];
         private readonly Dictionary<int, List<int>> _sheetTableIds = [];
+        internal readonly MediaParts _mediaParts = new();
+        private readonly Dictionary<int, List<Image>> _sheetImages = [];
+        private readonly Dictionary<int, List<string>> _sheetImageMedia = [];
+        private bool HasDrawings => _sheetImages.Count > 0;
         private List<TableWriteState>? _activeTables;
         private int? _hyperlinkStyleXf;
         internal readonly List<DifferentialStyle> _dxfList = [];
@@ -812,6 +816,36 @@ namespace SpreadSheetTasks
             builder.Append("</tableParts>");
             return builder.ToString();
         }
+
+        private void BeginSheetImages()
+        {
+            Image[] images = _activeSheetOptions?.Images ?? [];
+            if (images.Length == 0)
+            {
+                return;
+            }
+            _sheetImages[sheetCnt] = new List<Image>(images);
+            var names = new List<string>(images.Length);
+            foreach (Image image in images)
+            {
+                names.Add(_mediaParts.Name(image));
+            }
+            _sheetImageMedia[sheetCnt] = names;
+        }
+
+        private string BuildDrawingElementXml()
+        {
+            if (!_sheetImages.TryGetValue(sheetCnt, out List<Image>? images) || images.Count == 0)
+            {
+                return string.Empty;
+            }
+            int tableCount = _sheetTableIds.TryGetValue(sheetCnt, out List<int>? tableIds) ? tableIds.Count : 0;
+            int linkCount = _sheetHyperlinks.TryGetValue(sheetCnt, out var links)
+                ? links.Count(entry => !entry.Link.IsInternal)
+                : 0;
+            int relationId = tableCount + linkCount + 1;
+            return $"<drawing r:id=\"rId{relationId.ToString(CultureInfo.InvariantCulture)}\"/>";
+        }
         private int WriteSheet(StreamWriter sheetWritter, int startingRow, int startingColumn, bool doAutofilter = false)
         {
             if (_activeSheetOptions?.PrintSettings is { } printSettings && sheetCnt >= 0 && sheetCnt < _sheetList.Count)
@@ -832,6 +866,7 @@ namespace SpreadSheetTasks
             typesArray = new int[ColumnCount];
             _newTypes = new TypeCode[ColumnCount];
             BeginSheetTables();
+            BeginSheetImages();
 
             if (_inMemoryMode)
             {
@@ -1028,6 +1063,7 @@ namespace SpreadSheetTasks
                 throw;
             }
             sheetWritter.Write(PrintSettingsWriter.BuildXlsxSheetTailXml(_activeSheetOptions?.PrintSettings));
+            sheetWritter.Write(BuildDrawingElementXml());
             sheetWritter.Write(BuildTablePartsXml());
             sheetWritter.Write("</worksheet>");
             _activeTables = null;
@@ -1727,6 +1763,8 @@ namespace SpreadSheetTasks
                 sheetIndexes.Add(sheetIndex);
             foreach (int sheetIndex in _sheetTableIds.Keys)
                 sheetIndexes.Add(sheetIndex);
+            foreach (int sheetIndex in _sheetImages.Keys)
+                sheetIndexes.Add(sheetIndex);
             foreach (int sheetIndex in sheetIndexes)
             {
                 List<int>? tableIds = _sheetTableIds.TryGetValue(sheetIndex, out var ids) ? ids : null;
@@ -1737,7 +1775,8 @@ namespace SpreadSheetTasks
                 }
                 bool hasTables = tableIds is { Count: > 0 };
                 bool hasLinks = external is { Count: > 0 };
-                if (!hasTables && !hasLinks)
+                bool hasDrawing = _sheetImages.TryGetValue(sheetIndex, out List<Image>? images) && images.Count > 0;
+                if (!hasTables && !hasLinks && !hasDrawing)
                     continue;
                 string archiveName = _sheetList[sheetIndex].nameInArchive;
                 var entry = _excelArchiveFile.CreateEntry($"xl/worksheets/_rels/{archiveName}.xml.rels");
@@ -1760,6 +1799,11 @@ namespace SpreadSheetTasks
                         writer.Write($"<Relationship Id=\"rId{relId}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"{EscapeXmlAttribute(link.Target)}\" TargetMode=\"External\"/>");
                     }
                 }
+                if (hasDrawing)
+                {
+                    relId++;
+                    writer.Write($"<Relationship Id=\"rId{relId}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing\" Target=\"../drawings/drawing{sheetIndex + 1}.xml\"/>");
+                }
                 writer.Write("</Relationships>");
             }
         }
@@ -1778,6 +1822,7 @@ namespace SpreadSheetTasks
                 writer.Write("xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">");
                 writer.Write("<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>");
                 writer.Write("<Default Extension=\"xml\" ContentType=\"application/xml\"/>");
+                writer.Write(_mediaParts.ContentTypeDefaults());
                 if (HasDocumentProperties)
                 {
                     writer.Write("<Override PartName=\"/docProps/app.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.extended-properties+xml\"/>");
@@ -1801,6 +1846,14 @@ namespace SpreadSheetTasks
                 foreach (int tableId in _tablesXml.Keys.OrderBy(id => id))
                 {
                     writer.Write($"<Override PartName=\"/xl/tables/table{tableId}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml\"/>");
+                }
+                foreach (int sheetIndex in _sheetImages.Keys.OrderBy(index => index))
+                {
+                    writer.Write($"<Override PartName=\"/xl/drawings/drawing{sheetIndex + 1}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.drawing+xml\"/>");
+                }
+                if (HasDrawings)
+                {
+                    writer.Write("<Override PartName=\"/xl/theme/theme1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.theme+xml\"/>");
                 }
                 if (_useScharedStrings)
                 {
@@ -1906,10 +1959,17 @@ namespace SpreadSheetTasks
                 {
                     writer.Write($"<Relationship Id=\"rId{i + 1}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/{_sheetList[i].nameInArchive}.xml\"/>");
                 }
-                writer.Write($"<Relationship Id=\"rId{_sheetList.Count + 1}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>");
+                int relationCount = _sheetList.Count + 1;
+                writer.Write($"<Relationship Id=\"rId{relationCount}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>");
                 if (_useScharedStrings)
                 {
-                    writer.Write($"<Relationship Id=\"rId{_sheetList.Count + 2}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings\" Target=\"sharedStrings.xml\"/>");
+                    relationCount++;
+                    writer.Write($"<Relationship Id=\"rId{relationCount}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings\" Target=\"sharedStrings.xml\"/>");
+                }
+                if (HasDrawings)
+                {
+                    relationCount++;
+                    writer.Write($"<Relationship Id=\"rId{relationCount}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme\" Target=\"theme/theme1.xml\"/>");
                 }
                 writer.Write($"</Relationships>");
             }
@@ -2106,6 +2166,33 @@ namespace SpreadSheetTasks
                 var tableEntry = _excelArchiveFile.CreateEntry($"xl/tables/table{tableId}.xml");
                 using var tableWriter = new StreamWriter(tableEntry.Open(), new UTF8Encoding(false));
                 tableWriter.Write(tableXml);
+            }
+
+            foreach (int sheetIndex in _sheetImages.Keys.OrderBy(index => index))
+            {
+                int drawingNumber = sheetIndex + 1;
+                var drawingEntry = _excelArchiveFile.CreateEntry($"xl/drawings/drawing{drawingNumber}.xml");
+                using (var drawingWriter = new StreamWriter(drawingEntry.Open(), new UTF8Encoding(false)))
+                {
+                    drawingWriter.Write(DrawingParts.BuildDrawingXml(_sheetImages[sheetIndex]));
+                }
+                var drawingRelsEntry = _excelArchiveFile.CreateEntry($"xl/drawings/_rels/drawing{drawingNumber}.xml.rels");
+                using var drawingRelsWriter = new StreamWriter(drawingRelsEntry.Open(), new UTF8Encoding(false));
+                drawingRelsWriter.Write(DrawingParts.BuildDrawingRelsXml(_sheetImageMedia[sheetIndex]));
+            }
+
+            foreach (var (mediaName, mediaData) in _mediaParts.Parts)
+            {
+                var mediaEntry = _excelArchiveFile.CreateEntry($"xl/media/{mediaName}");
+                using var mediaStream = mediaEntry.Open();
+                mediaStream.Write(mediaData, 0, mediaData.Length);
+            }
+
+            if (HasDrawings)
+            {
+                var themeEntry = _excelArchiveFile.CreateEntry("xl/theme/theme1.xml");
+                using var themeWriter = new StreamWriter(themeEntry.Open(), new UTF8Encoding(false));
+                themeWriter.Write(ThemeXml.OfficeTheme);
             }
 
             if (_useScharedStrings)

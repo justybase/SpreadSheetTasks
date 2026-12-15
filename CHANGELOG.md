@@ -8,6 +8,18 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Pictures in both writers via `SheetOptions.Images`: `Image` accepts a path,
+  `byte[]`, `ReadOnlyMemory<byte>` or `Stream`, reads pixel dimensions from
+  PNG/JPEG/GIF/BMP headers, supports a single-cell A1 anchor, optional
+  proportional width/height (1-16384 pixels), alternative text
+  (`Description`) and a SHA-256 `Digest`. Identical image bytes share one
+  `xl/media/imageN.ext` part; XLSX and XLSB write matching
+  `xl/drawings/drawingN.xml` and relationship parts, with the drawing placed
+  after print settings and before `<tableParts>` (XLSX) or linked through a
+  `BrtDrawing` record before the table list parts (XLSB). XLSX emits the
+  Office theme only when drawings exist; XLSB keeps its existing theme.
+  Validated with openpyxl and Excel COM (shape positions, sizes and
+  alternative text in `.xlsx` and `.xlsb`).
 - Conditional formatting rules for XLSX via `SheetOptions.ConditionalFormats`:
   `CellIsRule`, `FormulaRule`, `ColorScaleRule`, `DataBarRule`, `IconSetRule`,
   `TopBottomRule`, `AboveAverageRule`, `TextRule`, `DuplicateRule`,

@@ -331,6 +331,10 @@ namespace SpreadSheetTasks
         private List<FilterData> _filteredDict;
         private readonly Dictionary<int, byte[]> _tablesBin = [];
         private readonly Dictionary<int, List<(int TableId, string RelId)>> _sheetTables = [];
+        internal readonly MediaParts _mediaParts = new();
+        private readonly Dictionary<int, List<Image>> _sheetImages = [];
+        private readonly Dictionary<int, List<string>> _sheetImageMedia = [];
+        private bool HasDrawings => _sheetImages.Count > 0;
         private List<TableWriteState>? _activeTables;
 
         public override void WriteSheet(IDataReader dataReader, Boolean headers = true, int maxRows = -1, int startingRow = 0, int startingColumn = 0, bool doAutofilter = false)
@@ -412,6 +416,7 @@ namespace SpreadSheetTasks
                 _sheetPrintSettings[sheetCnt - 1] = printSettings;
             }
             BeginSheetTables(sheetId);
+            BeginSheetImages(sheetId);
             var newEntry = _excelArchiveFile.CreateEntry(_sheetList[sheetCnt - 1].pathInArchive);
             _stream = new BufferedStream(newEntry.Open(), 65_536);
             try
@@ -510,6 +515,12 @@ namespace SpreadSheetTasks
                 else
                 {
                     _stream.Write(_sheet1Bytes[290..346].AsSpan());
+                }
+                if (_sheetImages.TryGetValue(sheetId, out List<Image>? sheetImages) && sheetImages.Count > 0)
+                {
+                    int tableCount = _sheetTables.TryGetValue(sheetId, out var drawingTableEntries) ? drawingTableEntries.Count : 0;
+                    string drawingRel = $"rId{2 + tableCount}";
+                    TableRules.WriteBrtRecord(_stream, 0x226, TableRules.NullableWideString(drawingRel));
                 }
                 if (_sheetTables.TryGetValue(sheetId, out var sheetTables) && sheetTables.Count > 0)
                 {
@@ -894,6 +905,43 @@ namespace SpreadSheetTasks
             }
             DoOnCompress();
             Save();
+        }
+
+        private void WriteDrawingParts()
+        {
+            foreach (int sheetId in _sheetImages.Keys.OrderBy(id => id))
+            {
+                var drawingEntry = _excelArchiveFile.CreateEntry($"xl/drawings/drawing{sheetId}.xml");
+                using (var drawingWriter = new StreamWriter(drawingEntry.Open(), new UTF8Encoding(false)))
+                {
+                    drawingWriter.Write(DrawingParts.BuildDrawingXml(_sheetImages[sheetId]));
+                }
+                var drawingRelsEntry = _excelArchiveFile.CreateEntry($"xl/drawings/_rels/drawing{sheetId}.xml.rels");
+                using var drawingRelsWriter = new StreamWriter(drawingRelsEntry.Open(), new UTF8Encoding(false));
+                drawingRelsWriter.Write(DrawingParts.BuildDrawingRelsXml(_sheetImageMedia[sheetId]));
+            }
+            foreach (var (mediaName, mediaData) in _mediaParts.Parts)
+            {
+                var mediaEntry = _excelArchiveFile.CreateEntry($"xl/media/{mediaName}");
+                using var mediaStream = mediaEntry.Open();
+                mediaStream.Write(mediaData, 0, mediaData.Length);
+            }
+        }
+
+        private void BeginSheetImages(int sheetId)
+        {
+            Image[] images = _activeSheetOptions?.Images ?? [];
+            if (images.Length == 0)
+            {
+                return;
+            }
+            _sheetImages[sheetId] = new List<Image>(images);
+            var names = new List<string>(images.Length);
+            foreach (Image image in images)
+            {
+                names.Add(_mediaParts.Name(image));
+            }
+            _sheetImageMedia[sheetId] = names;
         }
 
         private void BeginSheetTables(int sheetId)
@@ -2124,6 +2172,7 @@ namespace SpreadSheetTasks
                 using var tableStream = tableEntry.Open();
                 tableStream.Write(tableBin, 0, tableBin.Length);
             }
+            WriteDrawingParts();
             var newEntry = _excelArchiveFile.CreateEntry(@"xl/styles.bin");
             using (var str = newEntry.Open())
             {
@@ -2193,6 +2242,7 @@ namespace SpreadSheetTasks
                 sw.Write(@"<Default Extension=""bin"" ContentType=""application/vnd.ms-excel.sheet.binary.macroEnabled.main""/>");
                 sw.Write(@"<Default Extension=""rels"" ContentType=""application/vnd.openxmlformats-package.relationships+xml""/>");
                 sw.Write(@"<Default Extension=""xml"" ContentType=""application/xml""/>");
+                sw.Write(_mediaParts.ContentTypeDefaults());
 
                 for (int i = 0; i < _sheetList.Count; i++)
                 {
@@ -2211,6 +2261,10 @@ namespace SpreadSheetTasks
                 foreach (int tableId in _tablesBin.Keys.OrderBy(id => id))
                 {
                     sw.Write($@"<Override PartName=""/xl/tables/table{tableId}.bin"" ContentType=""application/vnd.ms-excel.table""/>");
+                }
+                foreach (int sheetId in _sheetImages.Keys.OrderBy(id => id))
+                {
+                    sw.Write($@"<Override PartName=""/xl/drawings/drawing{sheetId}.xml"" ContentType=""application/vnd.openxmlformats-officedocument.drawing+xml""/>");
                 }
 
                 if (HasDocumentProperties)
@@ -2356,6 +2410,11 @@ namespace SpreadSheetTasks
                     {
                         sw.Write($@"<Relationship Id=""{relId}"" Type=""http://schemas.openxmlformats.org/officeDocument/2006/relationships/table"" Target=""../tables/table{tableId}.bin""/>");
                     }
+                }
+                if (_sheetImages.TryGetValue(sheetId, out List<Image>? relImages) && relImages.Count > 0)
+                {
+                    int tableCount = _sheetTables.TryGetValue(sheetId, out var relTables) ? relTables.Count : 0;
+                    sw.Write($@"<Relationship Id=""rId{2 + tableCount}"" Type=""http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing"" Target=""../drawings/drawing{sheetId}.xml""/>");
                 }
                 sw.Write(@"</Relationships>");
             }

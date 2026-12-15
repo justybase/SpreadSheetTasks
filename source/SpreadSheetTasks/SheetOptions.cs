@@ -114,6 +114,12 @@ public sealed class SheetOptions
     public IReadOnlyList<ConditionalFormatRule>? ConditionalFormats { get; init; }
 
     /// <summary>
+    /// Pictures (PNG, JPEG, GIF or BMP) placed on cells of the written sheet.
+    /// Identical images share one media part; supported by both writers.
+    /// </summary>
+    public IReadOnlyList<Image>? Images { get; init; }
+
+    /// <summary>
     /// Print layout (page margins, paper/orientation, fit-to-page or scale,
     /// header/footer, print area, repeating titles and manual page breaks).
     /// Supported by both writers; print area and titles become built-in
@@ -136,6 +142,7 @@ internal sealed class ResolvedSheetOptions
     public required ExcelTable[] Tables { get; init; }
     public required DataValidation[] DataValidations { get; init; }
     public required ConditionalFormatRule[] ConditionalFormats { get; init; }
+    public required Image[] Images { get; init; }
     public PrintSettings? PrintSettings { get; init; }
     public (int XSplit, int YSplit, string TopLeftCell, string ActivePane)? Freeze { get; init; }
     public string? TabColorRgb { get; init; }
@@ -318,6 +325,17 @@ internal sealed class ResolvedSheetOptions
             }
         }
 
+        Image[] images = [];
+        if (options.Images is not null)
+        {
+            images = new Image[options.Images.Count];
+            for (int i = 0; i < images.Length; i++)
+            {
+                images[i] = options.Images[i]
+                    ?? throw new ArgumentException("Images cannot contain null entries.", nameof(options.Images));
+            }
+        }
+
         return new ResolvedSheetOptions
         {
             Source = options,
@@ -331,6 +349,7 @@ internal sealed class ResolvedSheetOptions
             Tables = tables,
             DataValidations = dataValidations,
             ConditionalFormats = conditionalFormats,
+            Images = images,
             PrintSettings = options.PrintSettings,
             Freeze = freeze,
             TabColorRgb = tabColor is null ? null : "FF" + tabColor,
