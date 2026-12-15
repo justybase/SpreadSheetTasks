@@ -58,7 +58,8 @@ Status levels:
 | Future functions (`_xlfn.`) / `LET`/`LAMBDA` (`_xlpm.`) | L1 | L0 | XLSX writer prefixes post-2007 functions and `LET`/`LAMBDA` parameters. |
 | Hyperlinks | L1 | L0 | XLSX write implemented (Faza 1): external (http/https/mailto/ftp, tooltip) and internal (`#Sheet!A1`) targets, per-sheet rels, internal targets validated at save. XLSB refused. Streaming reader does not report links (as in xlspy); model read planned (Faza 5). |
 | Rich text cells | L0 | L0 | Read back as plain text today. Planned (Faza 1). |
-| Input coercion (`strings_to_*`, NaN/Inf policy) | L0 | L0 | Planned (Faza 1). |
+| Input coercion (`StringsToNumbers`/`StringsToFormulas`/`StringsToUrls`) | L1 | L1 | Implemented (Faza 1), opt-in properties on `ExcelWriter`. XLSX converts all three; XLSB converts numbers and refuses formulas/URLs with `UnsupportedFeatureException`. |
+| NaN/Inf policy + 32 767-char cell text limit | L1 | L1 | Implemented (Faza 1): default refuses non-finite numbers; `NaNInfToErrors` writes `#NUM!`/`#DIV/0!` error cells (XLSX `t="e"`, XLSB `BrtCellError` with BIFF codes). Text-limit refusal is opt-in via `EnforceMaxCellTextLength` (xlspy always refuses; SST historically writes oversized cells, kept for compatibility). |
 
 ## Workbook objects (writer)
 

@@ -28,6 +28,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   locations, written with per-sheet relationships; internal targets are
   validated against the workbook's sheets at save. XLSB refuses hyperlink
   values for now.
+- Writer input coercion (all opt-in, off by default): `StringsToNumbers`
+  (plain decimal literals only), `StringsToFormulas`, `StringsToUrls` and
+  `NaNInfToErrors` (NaN → `#NUM!`, infinities → `#DIV/0!`; without the flag
+  a non-finite number now raises `ArgumentException` instead of writing an
+  invalid numeric cell, in writers and through `FormattedCell`).
+- Optional strict cell-text limit: `EnforceMaxCellTextLength` makes the
+  writers refuse text over 32 767 UTF-16 code units (Excel's limit) with
+  `ArgumentException` instead of writing it. Off by default for
+  compatibility with the historical oversized-cell behaviour.
 - `docs/parity.md`: a living feature-parity matrix against xlspy that tracks
   what is implemented, per format, and what is planned.
 

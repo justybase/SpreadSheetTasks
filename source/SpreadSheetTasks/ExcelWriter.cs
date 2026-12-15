@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Data;
+using System.Globalization;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
@@ -907,6 +908,117 @@ namespace SpreadSheetTasks
         /// are suppressed (skipped) when writing DateTime cells.
         /// </summary>
         public bool SuppressYear1000Dates { get; set; }
+
+        /// <summary>
+        /// Input coercion, off by default (matching xlspy): plain strings stay
+        /// text unless one of these flags converts them. A plain decimal
+        /// literal (<c>"42"</c>, <c>"-1.5e3"</c>) is written as a number.
+        /// </summary>
+        public bool StringsToNumbers { get; set; }
+
+        /// <summary>
+        /// Input coercion, off by default: a string starting with <c>=</c> is
+        /// written as a formula instead of text. (XLSX only; XLSB refuses.)
+        /// </summary>
+        public bool StringsToFormulas { get; set; }
+
+        /// <summary>
+        /// Input coercion, off by default: an <c>http://</c> or <c>https://</c>
+        /// string is written as a hyperlink cell. (XLSX only; XLSB refuses.)
+        /// </summary>
+        public bool StringsToUrls { get; set; }
+
+        /// <summary>
+        /// When true, NaN is written as <c>#NUM!</c> and positive/negative
+        /// infinity as <c>#DIV/0!</c> error cells. When false (the default),
+        /// a non-finite number raises <see cref="ArgumentException"/> instead
+        /// of being written as an invalid numeric cell.
+        /// </summary>
+        public bool NaNInfToErrors { get; set; }
+
+        /// <summary>
+        /// When true, cell text longer than Excel's 32 767-character limit is
+        /// refused with <see cref="ArgumentException"/> instead of being written
+        /// (xlspy always refuses; Excel itself will not open over-limit cells).
+        /// Defaults to false for compatibility: SpreadSheetTasks has historically
+        /// written oversized cells that its own reader can round-trip.
+        /// </summary>
+        public bool EnforceMaxCellTextLength { get; set; }
+
+        /// <summary>Excel's cell text limit in UTF-16 code units (<see cref="string.Length"/> counts the same units).</summary>
+        internal const int MaxCellTextLength = 32_767;
+
+        internal void ValidateCellText(string value)
+        {
+            if (EnforceMaxCellTextLength && value.Length > MaxCellTextLength)
+            {
+                throw new ArgumentException(
+                    $"Cell text exceeds Excel's limit of {MaxCellTextLength} characters (got {value.Length}). Nothing was truncated.");
+            }
+        }
+
+        internal static string NonFiniteErrorLiteral(double value)
+            => double.IsNaN(value) ? "#NUM!" : "#DIV/0!";
+
+        internal void ThrowIfNonFinite(double value)
+        {
+            if (!double.IsFinite(value) && !NaNInfToErrors)
+            {
+                throw new ArgumentException(
+                    $"Non-finite number '{value}' cannot be written to Excel. Set NaNInfToErrors to write it as an error cell instead.");
+            }
+        }
+
+        internal static bool TryParsePlainDecimal(string text, out object number)
+        {
+            number = null!;
+            if (!IsPlainDecimalLiteral(text))
+                return false;
+            if (long.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out long integral))
+            {
+                number = integral;
+                return true;
+            }
+
+            if (double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out double real) && double.IsFinite(real))
+            {
+                number = real;
+                return true;
+            }
+
+            return false;
+        }
+
+        internal static bool IsPlainDecimalLiteral(string text)
+        {
+            int i = 0;
+            if (i < text.Length && (text[i] is '+' or '-')) i++;
+            int digitsStart = i;
+            while (i < text.Length && char.IsAsciiDigit(text[i])) i++;
+            if (i == digitsStart) return false;
+            if (i < text.Length && text[i] == '.')
+            {
+                i++;
+                int fractionStart = i;
+                while (i < text.Length && char.IsAsciiDigit(text[i])) i++;
+                if (i == fractionStart) return false;
+            }
+
+            if (i < text.Length && text[i] is 'e' or 'E')
+            {
+                i++;
+                if (i < text.Length && text[i] is '+' or '-') i++;
+                int exponentStart = i;
+                while (i < text.Length && char.IsAsciiDigit(text[i])) i++;
+                if (i == exponentStart) return false;
+            }
+
+            return i == text.Length;
+        }
+
+        internal static bool IsCoercibleUrl(string text)
+            => Uri.TryCreate(text, UriKind.Absolute, out Uri? uri)
+                && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps);
 
         /// <summary>
         /// Obsolete. Use <see cref="SuppressYear1000Dates"/> instead.

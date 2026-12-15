@@ -390,6 +390,34 @@ namespace SpreadSheetTasks
             return $"<sheetViews><sheetView{tabSelected} workbookViewId=\"0\"{viewAttributes}>{pane}</sheetView></sheetViews><sheetFormatPr defaultRowHeight=\"15\"/>";
         }
 
+        private int HyperlinkStyleXf(CellStyle? cellStyle)
+            => cellStyle is not null
+                ? RegisterStyle(cellStyle)
+                : (_hyperlinkStyleXf ??= RegisterStyle(new CellStyle { FontColor = "0563C1", Underline = true }));
+
+        private bool TryWriteCoercedFormattedString(string text, int xfIndex, int column, int rowNumber, bool hasGap)
+        {
+            if (StringsToFormulas && text.Length > 1 && text[0] == '=')
+            {
+                WriteFormulaCell(new Formula(text), hasGap, column, rowNumber, xfIndex);
+                return true;
+            }
+
+            if (StringsToNumbers && TryParsePlainDecimal(text, out object number))
+            {
+                WriteFormattedCell(number, xfIndex, column, rowNumber, hasGap);
+                return true;
+            }
+
+            if (StringsToUrls && IsCoercibleUrl(text))
+            {
+                WriteHyperlinkCell(new Hyperlink(text), hasGap, column, rowNumber, xfIndex);
+                return true;
+            }
+
+            return false;
+        }
+
         private void WriteHyperlinkCell(Hyperlink hyperlink, bool hasGap, int column, int rowNumber, int styleXf)
         {
             string reference = _letters[column + _currentStartingColumn] + rowNumber;
@@ -401,6 +429,7 @@ namespace SpreadSheetTasks
             links.Add((reference, hyperlink));
 
             string label = hyperlink.Text;
+            ValidateCellText(label);
             WriteCellStart(hasGap, column, rowNumber, styleXf);
             if (!_useScharedStrings)
             {
@@ -786,9 +815,17 @@ namespace SpreadSheetTasks
                     WriteStringToBuffer("</v></c>");
                     return true;
                 case float or double or decimal:
+                    double doubleValue = Convert.ToDouble(value, CultureInfo.InvariantCulture);
                     WriteCellStart(hasGap, column, rowNumber, cellStyle is not null ? RegisterStyle(cellStyle) : -1);
+                    if (!double.IsFinite(doubleValue))
+                    {
+                        ThrowIfNonFinite(doubleValue);
+                        WriteStringToBuffer(" t=\"e\"><v>" + NonFiniteErrorLiteral(doubleValue) + "</v></c>");
+                        return true;
+                    }
+
                     WriteStringToBuffer("><v>");
-                    WriteDoubleToBuffer(Convert.ToDouble(value, CultureInfo.InvariantCulture));
+                    WriteDoubleToBuffer(doubleValue);
                     WriteStringToBuffer("</v></c>");
                     return true;
                 default:
@@ -840,6 +877,10 @@ namespace SpreadSheetTasks
                         WriteDataTableFormulaCell(innerDataTable, hasGap, column, rowNumber, fmtXfIndex);
                     else if (innerVal is Hyperlink innerHyperlink)
                         WriteHyperlinkCell(innerHyperlink, hasGap, column, rowNumber, fmtXfIndex);
+                    else if (innerVal is string innerString && TryWriteCoercedFormattedString(innerString, fmtXfIndex, column, rowNumber, hasGap))
+                    {
+                        // Coerced to a formula, number or hyperlink; its format style is kept.
+                    }
                     else
                         WriteFormattedCell(innerVal, fmtXfIndex, column, rowNumber, hasGap);
                     lastWrittenColumn = column;
@@ -848,10 +889,7 @@ namespace SpreadSheetTasks
 
                 if (rawVal is Hyperlink hyperlink)
                 {
-                    int hyperlinkStyleXf = cellStyle is not null
-                        ? RegisterStyle(cellStyle)
-                        : (_hyperlinkStyleXf ??= RegisterStyle(new CellStyle { FontColor = "0563C1", Underline = true }));
-                    WriteHyperlinkCell(hyperlink, hasGap, column, rowNumber, hyperlinkStyleXf);
+                    WriteHyperlinkCell(hyperlink, hasGap, column, rowNumber, HyperlinkStyleXf(cellStyle));
                     lastWrittenColumn = column;
                     continue;
                 }
@@ -895,6 +933,37 @@ namespace SpreadSheetTasks
                         stringValue = _dataColReader.GetValue(column).ToString()!;
                     }
 
+                    if (StringsToFormulas && stringValue.Length > 1 && stringValue[0] == '=')
+                    {
+                        int coercionStyleXf = cellStyle is not null ? RegisterStyle(cellStyle) : (boldedStyle ? XfStyleBoldHeader : -1);
+                        WriteFormulaCell(new Formula(stringValue), hasGap, column, rowNumber, coercionStyleXf);
+                        lastWrittenColumn = column;
+                        continue;
+                    }
+
+                    if (StringsToNumbers && TryParsePlainDecimal(stringValue, out object parsedNumber))
+                    {
+                        int coercionStyleXf = cellStyle is not null ? RegisterStyle(cellStyle) : (boldedStyle ? XfStyleBoldHeader : -1);
+                        WriteCellStart(hasGap, column, rowNumber, coercionStyleXf);
+                        WriteStringToBuffer("><v>");
+                        if (parsedNumber is long integral)
+                            WriteInt64ToBuffer(integral);
+                        else
+                            WriteDoubleToBuffer((double)parsedNumber);
+                        WriteStringToBuffer("</v></c>");
+                        lastWrittenColumn = column;
+                        continue;
+                    }
+
+                    if (StringsToUrls && IsCoercibleUrl(stringValue))
+                    {
+                        WriteHyperlinkCell(new Hyperlink(stringValue), hasGap, column, rowNumber, HyperlinkStyleXf(cellStyle));
+                        lastWrittenColumn = column;
+                        continue;
+                    }
+
+                    ValidateCellText(stringValue);
+
                     if (!_inMemoryMode)
                     {
                         if (_colWidthsArray[column] < stringValue.Length * 1.25 + 2.0)
@@ -937,6 +1006,22 @@ namespace SpreadSheetTasks
                 }
                 else if (typesArray[column] == 1)//number
                 {
+                    if (_newTypes[column] is TypeCode.Single or TypeCode.Double)
+                    {
+                        // GetDouble would InvalidCast a float column on some readers; use the typed getter.
+                        double typedValue = _newTypes[column] == TypeCode.Single
+                            ? _dataColReader.GetFloat(column)
+                            : _dataColReader.GetDouble(column);
+                        if (!double.IsFinite(typedValue))
+                        {
+                            ThrowIfNonFinite(typedValue);
+                            WriteCellStart(hasGap, column, rowNumber, cellStyle is not null ? RegisterStyle(cellStyle) : -1);
+                            WriteStringToBuffer(" t=\"e\"><v>" + NonFiniteErrorLiteral(typedValue) + "</v></c>");
+                            lastWrittenColumn = column;
+                            continue;
+                        }
+                    }
+
                     WriteCellStart(hasGap, column, rowNumber, cellStyle is not null ? RegisterStyle(cellStyle) : -1);
                     WriteStringToBuffer("><v>");
 
@@ -1065,14 +1150,27 @@ namespace SpreadSheetTasks
                 }
             }
 
-            WriteCellStart(hasGap, column, rowNumber, styleXf);
-            string? typeAttribute = formula.Value switch
+            string? errorLiteral = null;
+            if (formula.Value is double or float)
             {
-                bool => " t=\"b\"",
-                string text when IsErrorLiteral(text) => " t=\"e\"",
-                string => " t=\"str\"",
-                _ => null,
-            };
+                double dv = Convert.ToDouble(formula.Value, CultureInfo.InvariantCulture);
+                if (!double.IsFinite(dv))
+                {
+                    ThrowIfNonFinite(dv);
+                    errorLiteral = NonFiniteErrorLiteral(dv);
+                }
+            }
+
+            WriteCellStart(hasGap, column, rowNumber, styleXf);
+            string? typeAttribute = errorLiteral is not null
+                ? " t=\"e\""
+                : formula.Value switch
+                {
+                    bool => " t=\"b\"",
+                    string text when IsErrorLiteral(text) => " t=\"e\"",
+                    string => " t=\"str\"",
+                    _ => null,
+                };
             if (typeAttribute is not null)
                 WriteStringToBuffer(typeAttribute);
             WriteStringToBuffer("><f");
@@ -1085,12 +1183,18 @@ namespace SpreadSheetTasks
             if (formula.Value is not null)
             {
                 WriteStringToBuffer("<v>");
-                switch (formula.Value)
+                if (errorLiteral is not null)
+                {
+                    WriteStringToBuffer(errorLiteral);
+                    WriteStringToBuffer("</v>");
+                }
+                else switch (formula.Value)
                 {
                     case bool boolValue:
                         _buffer[_currentBufferOffset++] = boolValue ? '1' : '0';
                         break;
                     case string stringValue:
+                        ValidateCellText(stringValue);
                         WriteXmlEscapedToBuffer(stringValue);
                         break;
                     case DateTime dateValue:
@@ -1136,8 +1240,19 @@ namespace SpreadSheetTasks
                 WriteInt32ToBuffer(rowNumber);
                 WriteStringToBuffer("\"");
             }
-            if (val is string strVal)
+            if ((val is double || val is float) && !double.IsFinite(Convert.ToDouble(val, CultureInfo.InvariantCulture)))
             {
+                double dv = Convert.ToDouble(val, CultureInfo.InvariantCulture);
+                ThrowIfNonFinite(dv);
+                WriteStringToBuffer(" t=\"e\" s=\"");
+                WriteInt32ToBuffer(xfIndex);
+                WriteStringToBuffer("\"><v>");
+                WriteStringToBuffer(NonFiniteErrorLiteral(dv));
+                WriteStringToBuffer("</v></c>");
+            }
+            else if (val is string strVal)
+            {
+                ValidateCellText(strVal);
                 WriteStringToBuffer(" t=\"inlineStr\" s=\"");
                 WriteInt32ToBuffer(xfIndex);
                 WriteStringToBuffer("\"><is><t>");

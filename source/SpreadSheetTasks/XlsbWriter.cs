@@ -529,7 +529,8 @@ namespace SpreadSheetTasks
                 if (_newTypes[column] == TypeCode.String) // string
                 {
                     string stringValue = _dataColReader.GetString(column);
-                    WriteString(stringValue, column, boldedStyle, styleXf);
+                    if (!TryWriteCoercedString(stringValue, column, styleXf >= 0 ? styleXf : 0))
+                        WriteString(stringValue, column, boldedStyle, styleXf);
                 }
                 else if (typesArray[column] == 5) // Memory<byte>
                 {
@@ -542,7 +543,8 @@ namespace SpreadSheetTasks
                     if (!TryWriteObjectValue(rawVal, column, cellStyle))
                     {
                         string stringValue = rawVal.ToString()!;
-                        WriteString(stringValue, column, bolded: false, styleOverride: styleXf);
+                        if (!(rawVal is string rawString && TryWriteCoercedString(rawString, column, styleXf >= 0 ? styleXf : 0)))
+                            WriteString(stringValue, column, bolded: false, styleOverride: styleXf);
                     }
                 }
                 else if (_newTypes[column] == TypeCode.Boolean) // bool
@@ -584,11 +586,27 @@ namespace SpreadSheetTasks
                             break;
                         case TypeCode.Single:
                             float floatVal = _dataColReader.GetFloat(column);
-                            WriteDouble(Convert.ToDouble(floatVal), column, styleNum);
+                            if (!double.IsFinite(floatVal))
+                            {
+                                ThrowIfNonFinite(floatVal);
+                                WriteErrorCell(column, styleNum, NonFiniteErrorLiteral(floatVal));
+                            }
+                            else
+                            {
+                                WriteDouble(Convert.ToDouble(floatVal), column, styleNum);
+                            }
                             break;
                         case TypeCode.Double:
                             double doubleVal = _dataColReader.GetDouble(column);
-                            WriteDouble(doubleVal, column, styleNum);
+                            if (!double.IsFinite(doubleVal))
+                            {
+                                ThrowIfNonFinite(doubleVal);
+                                WriteErrorCell(column, styleNum, NonFiniteErrorLiteral(doubleVal));
+                            }
+                            else
+                            {
+                                WriteDouble(doubleVal, column, styleNum);
+                            }
                             break;
                         case TypeCode.Decimal:
                             decimal decimalVal = _dataColReader.GetDecimal(column);
@@ -665,9 +683,23 @@ namespace SpreadSheetTasks
                     WriteDouble((double)ulVal, column, styleNum);
                     return true;
                 case float fVal:
+                    if (!double.IsFinite(fVal))
+                    {
+                        ThrowIfNonFinite(fVal);
+                        WriteErrorCell(column, styleNum, NonFiniteErrorLiteral(fVal));
+                        return true;
+                    }
+
                     WriteDouble(fVal, column, styleNum);
                     return true;
                 case double dVal:
+                    if (!double.IsFinite(dVal))
+                    {
+                        ThrowIfNonFinite(dVal);
+                        WriteErrorCell(column, styleNum, NonFiniteErrorLiteral(dVal));
+                        return true;
+                    }
+
                     WriteDouble(dVal, column, styleNum);
                     return true;
                 case decimal mVal:
@@ -690,6 +722,19 @@ namespace SpreadSheetTasks
             {
                 throw new UnsupportedFeatureException(
                     "Writing hyperlinks to XLSB is not supported yet; write XLSX, or pass the link text only.");
+            }
+
+            if ((val is double || val is float) && !double.IsFinite(Convert.ToDouble(val)))
+            {
+                double dv = Convert.ToDouble(val);
+                ThrowIfNonFinite(dv);
+                WriteErrorCell(column, xfIndex, NonFiniteErrorLiteral(dv));
+                return;
+            }
+
+            if (val is string coercedText && TryWriteCoercedString(coercedText, column, xfIndex))
+            {
+                return;
             }
 
             if (val is string s)
@@ -912,6 +957,56 @@ namespace SpreadSheetTasks
             WriteToRowBuffer(buff);
         }
 
+        private void WriteErrorCell(int colNum, int styleNum, string errorLiteral)
+        {
+            // BrtCellError (0x0003): column, style, BErr byte. The codes are the
+            // BIFF error codes (0=#NULL!, 7=#DIV/0!, 15=#VALUE!, 23=#REF!,
+            // 29=#NAME?, 36=#NUM!, 42=#N/A, 43=#GETTING_DATA), not 0..6.
+            byte errorByte = errorLiteral switch
+            {
+                "#DIV/0!" => 7,
+                "#NUM!" => 36,
+                "#NULL!" => 0,
+                "#VALUE!" => 15,
+                "#REF!" => 23,
+                "#NAME?" => 29,
+                "#N/A" => 42,
+                _ => 15,
+            };
+            Span<byte> buff = stackalloc byte[11];
+            buff[0] = 0x03;
+            buff[1] = 8 + 1;
+            BitConverter.TryWriteBytes(buff[2..], colNum + _currentStartingColumn);
+            BitConverter.TryWriteBytes(buff[6..], styleNum);
+            buff[10] = errorByte;
+            WriteToRowBuffer(buff);
+        }
+
+        private bool TryWriteCoercedString(string text, int column, int styleNum)
+        {
+            if (StringsToFormulas && text.Length > 1 && text[0] == '=')
+            {
+                throw new UnsupportedFeatureException(
+                    "Writing formulas to XLSB is not supported yet (the BIFF12 formula compiler is planned); write XLSX.");
+            }
+
+            if (StringsToNumbers && TryParsePlainDecimal(text, out object number))
+            {
+                if (number is long integral)
+                    WriteInt64Number(integral, column, styleNum);
+                else
+                    WriteDouble((double)number, column, styleNum);
+                return true;
+            }
+
+            if (StringsToUrls && IsCoercibleUrl(text))
+            {
+                throw new UnsupportedFeatureException("Writing hyperlinks to XLSB is not supported yet; write XLSX.");
+            }
+
+            return false;
+        }
+
         private void WriteBlank(int colNum, int styleNum = 0)
         {
             Span<byte> buff = stackalloc byte[10];
@@ -976,6 +1071,7 @@ namespace SpreadSheetTasks
 
         private void WriteString(string stringValue, int colNum, bool bolded = false, int styleOverride = -1)
         {
+            ValidateCellText(stringValue);
             if (!_useSharedStrings)
             {
                 WriteInlineString(stringValue, colNum, bolded, styleOverride);

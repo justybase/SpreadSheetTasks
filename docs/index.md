@@ -307,6 +307,28 @@ writer.WriteSheet(new object?[][]
 
 XLSX only for now; the XLSB writer refuses `Hyperlink` values.
 
+### Writer input coercion
+
+Writers can convert ambiguous strings on the way in. All flags are opt-in
+properties on the writer (default off); a converted cell keeps its style,
+including a `FormattedCell`'s number format. XLSB converts numbers and
+refuses formula/URL coercion.
+
+```csharp
+using var writer = new XlsxWriter("report.xlsx")
+{
+    StringsToNumbers = true,   // "42" -> 42 (plain decimal literals only)
+    StringsToFormulas = true,  // "=SUM(A1:A2)" -> formula
+    StringsToUrls = true,      // "https://..." -> hyperlink cell
+    NaNInfToErrors = true,     // NaN -> #NUM!, Infinity -> #DIV/0!
+};
+```
+
+Without `NaNInfToErrors`, a non-finite number raises `ArgumentException`
+instead of producing an invalid file. Set `EnforceMaxCellTextLength = true`
+to also refuse cell text over Excel's 32 767 character limit (off by
+default for compatibility with the historical oversized-cell behaviour).
+
 ### Multi-sheet write
 
 ```csharp
