@@ -8,6 +8,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Pivot table creation in `XlsbWriter`: the same feeder/render as XLSX
+  (tracking every field for the binary cache) writing BIFF12 cache/table
+  parts (`BrtBeginPCDField` type flags and shared items, `BrtBeginSXView`
+  layout, workbook cache-id list) byte-identical to xlspy, with pivot rows
+  appended/overlaid in the binary sheet stream.
 - Pivot table creation in `XlsxWriter` (`SheetOptions.Pivots` with
   `PivotTable`/`PivotValue` models mirroring xlspy): streaming aggregation
   over a same-call table, compact-layout rendering (same-sheet below the

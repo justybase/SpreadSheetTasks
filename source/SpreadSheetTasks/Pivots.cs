@@ -1,4 +1,6 @@
+using System.Buffers.Binary;
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 
@@ -508,6 +510,9 @@ internal sealed class PivotStats
     internal bool Blank { get; private set; }
     internal bool Other { get; private set; }
     internal bool Text { get; private set; }
+    internal bool Unsupported { get; private set; }
+    internal int Booleans { get; private set; }
+    internal int Nonfinite { get; private set; }
     internal int Count { get; private set; }
     internal bool Integer { get; private set; } = true;
     internal double? Low { get; private set; }
@@ -526,6 +531,7 @@ internal sealed class PivotStats
         if (value is bool)
         {
             Other = true;
+            Booleans++;
             return;
         }
         if (value is DateTime or DateOnly or DateTimeOffset)
@@ -549,12 +555,15 @@ internal sealed class PivotStats
             Other = true;
             if (value is string)
                 Text = true;
+            else
+                Unsupported = true;
             return;
         }
         double number = Convert.ToDouble(value, CultureInfo.InvariantCulture);
         if (!double.IsFinite(number))
         {
             Other = true;
+            Nonfinite++;
             return;
         }
         Count++;
@@ -600,6 +609,7 @@ internal sealed class PivotFeeder
 {
     private readonly PivotPlan _plan;
     private readonly TableBounds _bounds;
+    private readonly bool _trackAllFields;
     private string[]? _names;
     private int _rowIndex = -1;
     private int? _colIndex;
@@ -615,10 +625,11 @@ internal sealed class PivotFeeder
     private readonly Dictionary<int, Dictionary<object, int>> _filterSeen = new();
     private readonly Dictionary<int, PivotStats> _valueStats = new();
 
-    internal PivotFeeder(PivotPlan plan)
+    internal PivotFeeder(PivotPlan plan, bool trackAllFields = false)
     {
         _plan = plan;
         _bounds = plan.Table.Bounds;
+        _trackAllFields = trackAllFields;
     }
 
     private int LastSourceRow => _plan.Table.TotalsRow ? _bounds.LastRow - 1 : _bounds.LastRow;
@@ -660,7 +671,18 @@ internal sealed class PivotFeeder
         _colIndex = _plan.Pivot.Columns.Count > 0 ? Find(_plan.Pivot.Columns[0]) : null;
         _filterIndices = _plan.Pivot.Filters.Select(Find).ToList();
         _valueIndices = _plan.Pivot.Values.Select(spec => Find(spec.Field)).ToList();
-        foreach (int index in _valueIndices.Distinct().OrderBy(value => value))
+        var statFields = new HashSet<int>(_valueIndices);
+        if (_trackAllFields)
+        {
+            var axes = new HashSet<int> { _rowIndex, _colIndex ?? -1 };
+            axes.UnionWith(_filterIndices);
+            for (int i = 0; i < names.Length; i++)
+            {
+                if (!axes.Contains(i))
+                    statFields.Add(i);
+            }
+        }
+        foreach (int index in statFields.OrderBy(value => value))
             _valueStats[index] = new PivotStats();
         _grand = NewMetrics(_plan.Pivot.Values.Count);
     }
@@ -1101,13 +1123,588 @@ internal static class PivotXml
             + "</pivotTableDefinition>";
     }
 
-    internal static string BuildTableRelsXml(int cacheId)
+    internal static string BuildTableRelsXml(int cacheId, string extension = ".xml")
     {
         return "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
             + "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
             + "<Relationship Id=\"rId1\" "
             + "Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotCacheDefinition\" "
-            + $"Target=\"../pivotCache/pivotCacheDefinition{cacheId}.xml\"/>"
+            + $"Target=\"../pivotCache/pivotCacheDefinition{cacheId}{extension}\"/>"
             + "</Relationships>";
+    }
+}
+
+/// <summary>
+/// BIFF12 pivot cache/table builders, ported from xlspy's _xlsb_pivots
+/// (layouts mapped from files Excel saved; fixed bytes are Excel's own).
+/// </summary>
+internal static class PivotBinaryXml
+{
+    private static readonly byte[] AcHeader = Convert.FromHexString("010000100080");
+    private static readonly byte[] ViewPrefixBytes = Convert.FromHexString("08414000f2650b20df02000002000803ffffffff0100000000000000");
+    private static readonly byte[] VdTail = Convert.FromHexString("010010000000005fa104000a000000ffffffff");
+    private static readonly byte[] FieldPrefix = BuildFieldPrefix();
+    private static readonly byte[] CacheFlags = Convert.FromHexString("08030814ffffffff");
+    private static readonly byte[] PageItemTail = Convert.FromHexString("fe001000ffffffff00");
+    private static readonly byte[] UrlNamespaceBytes = Convert.FromHexString("6ba7b8119dad11d180b400c04fd430c8");
+
+    private static byte[] BuildFieldPrefix()
+    {
+        byte[] prefix = new byte[20];
+        BinaryPrimitives.WriteUInt32LittleEndian(prefix, 4);
+        return prefix;
+    }
+
+    private static byte[] Uid(string kind, int number, string name)
+    {
+        byte[] input = new byte[UrlNamespaceBytes.Length + Encoding.UTF8.GetByteCount($"xlspy:pivot:{kind}:{number}:{name}")];
+        UrlNamespaceBytes.CopyTo(input, 0);
+        Encoding.UTF8.GetBytes($"xlspy:pivot:{kind}:{number}:{name}", input.AsSpan(UrlNamespaceBytes.Length));
+        byte[] hash = SHA1.HashData(input);
+        Span<byte> uuid = hash.AsSpan(0, 16);
+        uuid[6] = (byte)((uuid[6] & 0x0F) | 0x50);
+        uuid[8] = (byte)((uuid[8] & 0x3F) | 0x80);
+        return uuid.ToArray();
+    }
+
+    private static byte[] Header(string kind, int number, string name)
+    {
+        using var output = new MemoryStream();
+        WriteRecord(output, 0x25, AcHeader);
+        WriteRecord(output, 0x0C00, Uid(kind, number, name));
+        WriteRecord(output, 0x26, Array.Empty<byte>());
+        return output.ToArray();
+    }
+
+    private static void WriteRecord(Stream stream, uint recordId, byte[] payload)
+    {
+        byte[] bytes = Biff12UpdaterUtils.BuildRecord(recordId, payload);
+        stream.Write(bytes, 0, bytes.Length);
+    }
+
+    private static byte[] Record(uint recordId, ReadOnlySpan<byte> payload)
+        => Biff12UpdaterUtils.BuildRecord(recordId, payload);
+
+    private static byte[] ViewPrefix(bool autofitColumns)
+    {
+        byte[] prefix = ViewPrefixBytes.ToArray();
+        if (autofitColumns)
+            prefix[5] |= 0x01;
+        else
+            prefix[5] &= 0xFE;
+        return prefix;
+    }
+
+    private static double ExcelSerial(DateTime value)
+    {
+        var epoch = value < new DateTime(1900, 3, 1) ? new DateTime(1899, 12, 31) : new DateTime(1899, 12, 30);
+        return (value - epoch).TotalDays;
+    }
+
+    private const uint FlagBase = 0x0400;
+    private const uint FlagNonDate = 0x0002;
+    private const uint FlagString = 0x0008;
+    private const uint FlagBlank = 0x0010;
+    private const uint FlagSemiMixed = 0x0001;
+    private const uint FlagMixed = 0x0020;
+    private const uint FlagNumber = 0x0140;
+    private const uint FlagInteger = 0x0080;
+    private const uint FlagDate = 0x0004;
+    private const uint FlagRange = 0x0100;
+
+    private static uint TypeFlags(PivotStats stats)
+    {
+        bool stringlike = stats.Text || stats.Booleans > 0 || stats.Nonfinite > 0;
+        bool hasNumber = stats.Count > 0;
+        bool hasDate = stats.Dates > 0;
+        if (!stringlike && !hasNumber && !hasDate)
+        {
+            uint flags = FlagBase | FlagNonDate | FlagString | FlagSemiMixed;
+            return stats.Blank ? flags | FlagBlank : flags;
+        }
+        uint result = FlagBase;
+        if (hasNumber || stringlike)
+            result |= FlagNonDate;
+        if (hasDate)
+            result |= FlagDate;
+        if (stringlike)
+            result |= FlagString | FlagSemiMixed;
+        if (stats.Blank)
+            result |= FlagBlank | FlagSemiMixed;
+        if ((hasNumber ? 1 : 0) + (hasDate ? 1 : 0) + (stringlike ? 1 : 0) > 1)
+            result |= FlagMixed;
+        if (hasNumber && !hasDate)
+            result |= FlagNumber | (stats.Integer ? FlagInteger : 0);
+        if (hasNumber || hasDate)
+            result |= FlagRange;
+        return result;
+    }
+
+    private static byte[] DatePayload(object value)
+    {
+        DateTime stamp = value switch
+        {
+            DateTime dt => dt,
+            DateOnly date => date.ToDateTime(TimeOnly.MinValue),
+            DateTimeOffset dto => dto.DateTime,
+            _ => default,
+        };
+        byte[] payload = new byte[8];
+        BinaryPrimitives.WriteUInt16LittleEndian(payload.AsSpan(0, 2), (ushort)stamp.Year);
+        BinaryPrimitives.WriteUInt16LittleEndian(payload.AsSpan(2, 2), (ushort)stamp.Month);
+        payload[4] = (byte)stamp.Day;
+        payload[5] = (byte)stamp.Hour;
+        payload[6] = (byte)stamp.Minute;
+        payload[7] = (byte)stamp.Second;
+        return payload;
+    }
+
+    private static byte[] FieldItems(PivotStats stats, List<object>? values)
+    {
+        using var output = new MemoryStream();
+        using var payload = new MemoryStream();
+        Span<byte> word = stackalloc byte[8];
+        BinaryPrimitives.WriteUInt16LittleEndian(word, (ushort)TypeFlags(stats));
+        payload.Write(word[..2]);
+        BinaryPrimitives.WriteUInt32LittleEndian(word, (uint)(values?.Count ?? 0));
+        payload.Write(word[..4]);
+        if (stats.Dates > 0)
+        {
+            BinaryPrimitives.WriteDoubleLittleEndian(word, ExcelSerial(stats.LowDate!.Value));
+            payload.Write(word);
+            BinaryPrimitives.WriteDoubleLittleEndian(word, ExcelSerial(stats.HighDate!.Value));
+            payload.Write(word);
+        }
+        else if (stats.Count > 0)
+        {
+            BinaryPrimitives.WriteDoubleLittleEndian(word, stats.Low!.Value);
+            payload.Write(word);
+            BinaryPrimitives.WriteDoubleLittleEndian(word, stats.High!.Value);
+            payload.Write(word);
+        }
+        WriteRecord(output, 0xBD, payload.ToArray());
+        if (values is not null)
+        {
+            foreach (object value in values)
+            {
+                if (ReferenceEquals(value, PivotParts.BlankValue))
+                {
+                    WriteRecord(output, 0x14, Array.Empty<byte>());
+                }
+                else if (value is bool b)
+                {
+                    WriteRecord(output, 0x16, [b ? (byte)1 : (byte)0]);
+                }
+                else if (value is DateTime or DateOnly or DateTimeOffset)
+                {
+                    WriteRecord(output, 0x19, DatePayload(value));
+                }
+                else if (PivotParts.IsNumber(value))
+                {
+                    double number = Convert.ToDouble(value, CultureInfo.InvariantCulture);
+                    if (!double.IsFinite(number))
+                        WriteRecord(output, 0x17, [0x24]);
+                    else
+                        WriteRecord(output, 0x15, BitConverter.GetBytes(number));
+                }
+                else
+                {
+                    WriteRecord(output, 0x18, XlsbFormulaContext.WideString(Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty));
+                }
+            }
+        }
+        WriteRecord(output, 0xBE, Array.Empty<byte>());
+        return output.ToArray();
+    }
+
+    private static byte[] CacheTail(int pivotCacheId = 0)
+    {
+        using var output = new MemoryStream();
+        WriteRecord(output, 0x23, Convert.FromHexString("020e0000"));
+        byte[] tailPayload = new byte[9];
+        BinaryPrimitives.WriteUInt32LittleEndian(tailPayload.AsSpan(5, 4), (uint)pivotCacheId);
+        WriteRecord(output, 0x42A, tailPayload);
+        WriteRecord(output, 0x42B, Array.Empty<byte>());
+        WriteRecord(output, 0x24, Array.Empty<byte>());
+        WriteRecord(output, 0x23, Convert.FromHexString("54000200"));
+        WriteRecord(output, 0x1421, [0x01]);
+        WriteRecord(output, 0x24, Array.Empty<byte>());
+        return output.ToArray();
+    }
+
+    internal static byte[] BuildCacheBin(PivotRender render, int pivotCacheId = 0)
+    {
+        using var output = new MemoryStream();
+        output.Write(Header("cache", render.CacheId, render.Plan.Name));
+        using (var defPayload = new MemoryStream())
+        {
+            defPayload.Write(CacheFlags, 0, CacheFlags.Length);
+            Span<byte> number = stackalloc byte[8];
+            BinaryPrimitives.WriteDoubleLittleEndian(number, 45000.0);
+            defPayload.Write(number);
+            defPayload.WriteByte(0x01);
+            BinaryPrimitives.WriteUInt32LittleEndian(number, (uint)render.Records);
+            defPayload.Write(number[..4]);
+            byte[] refreshedBy = XlsbFormulaContext.WideString("xlspy");
+            defPayload.Write(refreshedBy, 0, refreshedBy.Length);
+            WriteRecord(output, 0xB3, defPayload.ToArray());
+        }
+        WriteRecord(output, 0xB9, new byte[8]);
+        using (var sourcePayload = new MemoryStream())
+        {
+            sourcePayload.Write([0x01, 0x00, 0x00], 0, 3);
+            byte[] nameWide = XlsbFormulaContext.WideString(render.Plan.Table.DisplayName);
+            sourcePayload.Write(nameWide, 0, nameWide.Length);
+            WriteRecord(output, 0xBB, sourcePayload.ToArray());
+        }
+        WriteRecord(output, 0xBC, Array.Empty<byte>());
+        WriteRecord(output, 0xBA, Array.Empty<byte>());
+        WriteRecord(output, 0xB5, BitConverter.GetBytes((uint)render.ColumnNames.Count));
+        for (int index = 0; index < render.ColumnNames.Count; index++)
+        {
+            string name = render.ColumnNames[index];
+            List<object>? values = render.SharedItems.TryGetValue(index, out List<object>? shared) ? shared : null;
+            PivotStats stats;
+            if (values is not null)
+            {
+                stats = new PivotStats();
+                foreach (object value in values)
+                    stats.Add(value);
+            }
+            else
+            {
+                stats = render.ValueStats.TryGetValue(index, out PivotStats? found) ? found : new PivotStats();
+            }
+            if (stats.Unsupported)
+                throw new ArgumentException($"pivot field '{name}' holds values a pivot table in XLSB cannot store");
+            using (var fieldPayload = new MemoryStream())
+            {
+                fieldPayload.Write(FieldPrefix, 0, FieldPrefix.Length);
+                byte[] nameWide = XlsbFormulaContext.WideString(name);
+                fieldPayload.Write(nameWide, 0, nameWide.Length);
+                WriteRecord(output, 0xB7, fieldPayload.ToArray());
+            }
+            byte[] items = FieldItems(stats, values);
+            output.Write(items, 0, items.Length);
+            WriteRecord(output, 0xB8, Array.Empty<byte>());
+        }
+        WriteRecord(output, 0xB6, Array.Empty<byte>());
+        byte[] tail = CacheTail(pivotCacheId);
+        output.Write(tail, 0, tail.Length);
+        WriteRecord(output, 0xB4, Array.Empty<byte>());
+        return output.ToArray();
+    }
+
+    private static byte[] ItemsRecords(List<int> indexes)
+    {
+        using var output = new MemoryStream();
+        WriteRecord(output, 0x11B, BitConverter.GetBytes((uint)(indexes.Count + 1)));
+        foreach (int index in indexes)
+        {
+            byte[] payload = new byte[7];
+            BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(3, 4), (uint)index);
+            WriteRecord(output, 0x11A, payload);
+            WriteRecord(output, 0x119, Array.Empty<byte>());
+        }
+        byte[] defaultPayload = new byte[7];
+        defaultPayload[0] = 0x01;
+        BinaryPrimitives.WriteInt32LittleEndian(defaultPayload.AsSpan(3, 4), -1);
+        WriteRecord(output, 0x11A, defaultPayload);
+        WriteRecord(output, 0x119, Array.Empty<byte>());
+        WriteRecord(output, 0x11C, Array.Empty<byte>());
+        return output.ToArray();
+    }
+
+    private static byte[] Line(int repeat, int kind, List<int> indexes, int data = 0)
+    {
+        using var output = new MemoryStream();
+        byte[] payload = new byte[12];
+        BinaryPrimitives.WriteUInt16LittleEndian(payload.AsSpan(0, 2), (ushort)repeat);
+        BinaryPrimitives.WriteUInt16LittleEndian(payload.AsSpan(2, 2), (ushort)kind);
+        BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(4, 4), (uint)indexes.Count);
+        BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(8, 4), (uint)data);
+        WriteRecord(output, 0x129, payload);
+        if (indexes.Count > 0)
+        {
+            using var indexPayload = new MemoryStream();
+            foreach (int index in indexes)
+            {
+                Span<byte> word = stackalloc byte[4];
+                BinaryPrimitives.WriteUInt32LittleEndian(word, (uint)index);
+                indexPayload.Write(word);
+            }
+            WriteRecord(output, 0x184, indexPayload.ToArray());
+            WriteRecord(output, 0x185, Array.Empty<byte>());
+        }
+        WriteRecord(output, 0x12A, Array.Empty<byte>());
+        return output.ToArray();
+    }
+
+    private static byte[] RowItems(PivotRender render)
+    {
+        using var output = new MemoryStream();
+        var lines = new List<byte[]>();
+        for (int position = 0; position < render.RowItems.Count; position++)
+            lines.Add(Line(0, 0, [position]));
+        lines.Add(Line(0, 0x0D, [0]));
+        WriteRecord(output, 0x12B, BitConverter.GetBytes((uint)lines.Count));
+        foreach (byte[] line in lines)
+            output.Write(line, 0, line.Length);
+        WriteRecord(output, 0x12C, Array.Empty<byte>());
+        return output.ToArray();
+    }
+
+    private static byte[] FieldList(List<int> fields)
+    {
+        using var output = new MemoryStream();
+        using var payload = new MemoryStream();
+        Span<byte> word = stackalloc byte[4];
+        BinaryPrimitives.WriteUInt32LittleEndian(word, (uint)fields.Count);
+        payload.Write(word);
+        foreach (int field in fields)
+        {
+            BinaryPrimitives.WriteInt32LittleEndian(word, field);
+            payload.Write(word);
+        }
+        WriteRecord(output, 0x137, payload.ToArray());
+        WriteRecord(output, 0x138, Array.Empty<byte>());
+        return output.ToArray();
+    }
+
+    private static byte[] ColumnFieldsAndItems(PivotRender render)
+    {
+        using var output = new MemoryStream();
+        int count = render.ValueCaptions.Count;
+        var lines = new List<byte[]>();
+        if (render.ColField is null)
+        {
+            if (count == 1)
+            {
+                lines.Add(Line(0, 0, []));
+            }
+            else
+            {
+                byte[] fields = FieldList([-2]);
+                output.Write(fields, 0, fields.Length);
+                lines.Add(Line(0, 0, [0]));
+                for (int i = 1; i < count; i++)
+                    lines.Add(Line(0, 0, [i], i));
+            }
+        }
+        else if (count == 1)
+        {
+            byte[] fields = FieldList([render.ColField.Value]);
+            output.Write(fields, 0, fields.Length);
+            for (int position = 0; position < render.ColItems.Count; position++)
+                lines.Add(Line(0, 0, [position]));
+            lines.Add(Line(0, 0x0D, [0]));
+        }
+        else
+        {
+            byte[] fields = FieldList([render.ColField.Value, -2]);
+            output.Write(fields, 0, fields.Length);
+            for (int position = 0; position < render.ColItems.Count; position++)
+            {
+                lines.Add(Line(0, 0, [position, 0]));
+                for (int i = 1; i < count; i++)
+                    lines.Add(Line(1, 0, [i], i));
+            }
+            lines.Add(Line(0, 0x0D, [0]));
+            for (int i = 1; i < count; i++)
+                lines.Add(Line(0, 0x0D, [0], i));
+        }
+        WriteRecord(output, 0x12D, BitConverter.GetBytes((uint)lines.Count));
+        foreach (byte[] line in lines)
+            output.Write(line, 0, line.Length);
+        WriteRecord(output, 0x12E, Array.Empty<byte>());
+        return output.ToArray();
+    }
+
+    private static byte[] LocationPayload(PivotRender render)
+    {
+        var bounds = A1Reference.ParseRangeBounds(render.Ref);
+        int pages = render.FilterIndices.Count;
+        byte[] payload = new byte[36];
+        uint[] values =
+        [
+            (uint)bounds.FirstRow, (uint)bounds.LastRow,
+            (uint)bounds.FirstColumn, (uint)bounds.LastColumn,
+            (uint)(bounds.FirstRow + render.FirstHeaderRow),
+            (uint)(bounds.FirstRow + render.FirstDataRow),
+            (uint)(bounds.FirstColumn + 1),
+            (uint)pages,
+            pages > 0 ? 1u : 0u,
+        ];
+        for (int i = 0; i < values.Length; i++)
+            BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(i * 4, 4), values[i]);
+        return payload;
+    }
+
+    private static readonly Dictionary<string, uint> SubtotalCodes = new(StringComparer.Ordinal)
+    {
+        ["sum"] = 0,
+        ["count"] = 1,
+        ["average"] = 2,
+        ["max"] = 3,
+        ["min"] = 4,
+    };
+
+    private static byte[] LayoutBin(PivotRender render, IReadOnlyList<int?> dataFieldFormatIds)
+    {
+        using var output = new MemoryStream();
+        var dataFields = new HashSet<int>(render.ValueIndices);
+        WriteRecord(output, 0x11F, BitConverter.GetBytes((uint)render.ColumnNames.Count));
+        for (int index = 0; index < render.ColumnNames.Count; index++)
+        {
+            byte axis = 0;
+            if (index == render.RowField)
+                axis |= 0x01;
+            if (index == render.ColField)
+                axis |= 0x02;
+            if (render.FilterIndices.Contains(index))
+                axis |= 0x04;
+            if (dataFields.Contains(index))
+                axis |= 0x08;
+            using (var payload = new MemoryStream())
+            {
+                payload.WriteByte(axis);
+                payload.Write(VdTail, 0, VdTail.Length);
+                WriteRecord(output, 0x11D, payload.ToArray());
+            }
+            if (render.SharedItems.TryGetValue(index, out List<object>? values))
+            {
+                List<object> display = index == render.RowField
+                    ? render.RowDisplay
+                    : index == render.ColField
+                        ? render.ColDisplay
+                        : values.OrderBy(value => value, Comparer<object>.Create(PivotParts.CompareKeys)).ToList();
+                var positions = new Dictionary<object, int>();
+                for (int i = 0; i < values.Count; i++)
+                    positions[values[i]] = i;
+                byte[] items = ItemsRecords(display.Select(value => positions[value]).ToList());
+                output.Write(items, 0, items.Length);
+            }
+            WriteRecord(output, 0x11E, Array.Empty<byte>());
+        }
+        WriteRecord(output, 0x120, Array.Empty<byte>());
+        using (var rowFieldsPayload = new MemoryStream())
+        {
+            Span<byte> word = stackalloc byte[4];
+            BinaryPrimitives.WriteUInt32LittleEndian(word, 1);
+            rowFieldsPayload.Write(word);
+            BinaryPrimitives.WriteInt32LittleEndian(word, render.RowField);
+            rowFieldsPayload.Write(word);
+            WriteRecord(output, 0x135, rowFieldsPayload.ToArray());
+        }
+        WriteRecord(output, 0x136, Array.Empty<byte>());
+        byte[] rowItems = RowItems(render);
+        output.Write(rowItems, 0, rowItems.Length);
+        byte[] columnItems = ColumnFieldsAndItems(render);
+        output.Write(columnItems, 0, columnItems.Length);
+        if (render.FilterIndices.Count > 0)
+        {
+            WriteRecord(output, 0x123, BitConverter.GetBytes((uint)render.FilterIndices.Count));
+            foreach (int index in render.FilterIndices)
+            {
+                using var pagePayload = new MemoryStream();
+                pagePayload.Write(BitConverter.GetBytes((uint)index), 0, 4);
+                pagePayload.Write(PageItemTail, 0, PageItemTail.Length);
+                WriteRecord(output, 0x121, pagePayload.ToArray());
+                WriteRecord(output, 0x122, Array.Empty<byte>());
+            }
+            WriteRecord(output, 0x124, Array.Empty<byte>());
+        }
+        WriteRecord(output, 0x127, BitConverter.GetBytes((uint)render.ValueCaptions.Count));
+        for (int i = 0; i < render.ValueIndices.Count; i++)
+        {
+            PivotValue spec = render.Pivot.Values[i];
+            using var payload = new MemoryStream();
+            Span<byte> word = stackalloc byte[4];
+            foreach (uint value in new[]
+            {
+                (uint)render.ValueIndices[i],
+                SubtotalCodes[spec.Function],
+                0u, 0u, 0u,
+                (uint)(dataFieldFormatIds[i] ?? 0),
+            })
+            {
+                BinaryPrimitives.WriteUInt32LittleEndian(word, value);
+                payload.Write(word);
+            }
+            payload.WriteByte(0x01);
+            byte[] caption = XlsbFormulaContext.WideString(spec.Caption);
+            payload.Write(caption, 0, caption.Length);
+            WriteRecord(output, 0x125, payload.ToArray());
+            WriteRecord(output, 0x126, Array.Empty<byte>());
+        }
+        WriteRecord(output, 0x128, Array.Empty<byte>());
+        return output.ToArray();
+    }
+
+    private static byte[] ViewTail()
+    {
+        using var output = new MemoryStream();
+        WriteRecord(output, 0x23, Convert.FromHexString("020e0000"));
+        WriteRecord(output, 0x426, [.. new byte[9], 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        WriteRecord(output, 0x427, Array.Empty<byte>());
+        WriteRecord(output, 0x24, Array.Empty<byte>());
+        WriteRecord(output, 0x23, Convert.FromHexString("03110000"));
+        WriteRecord(output, 0x1388, Convert.FromHexString("010100"));
+        WriteRecord(output, 0x1389, Array.Empty<byte>());
+        WriteRecord(output, 0x24, Array.Empty<byte>());
+        return output.ToArray();
+    }
+
+    internal static byte[] BuildTableBin(PivotRender render, IReadOnlyList<int?> dataFieldFormatIds)
+    {
+        using var output = new MemoryStream();
+        output.Write(Header("table", render.PivotId, render.Plan.Name));
+        using (var viewPayload = new MemoryStream())
+        {
+            byte[] prefix = ViewPrefix(render.Pivot.AutofitColumns);
+            viewPayload.Write(prefix, 0, prefix.Length);
+            viewPayload.Write(BitConverter.GetBytes((uint)render.CacheId), 0, 4);
+            byte[] nameWide = XlsbFormulaContext.WideString(render.Plan.Name);
+            viewPayload.Write(nameWide, 0, nameWide.Length);
+            byte[] captionWide = XlsbFormulaContext.WideString(render.Pivot.DataCaption);
+            viewPayload.Write(captionWide, 0, captionWide.Length);
+            WriteRecord(output, 0x118, viewPayload.ToArray());
+        }
+        WriteRecord(output, 0x13A, LocationPayload(render));
+        WriteRecord(output, 0x139, Array.Empty<byte>());
+        byte[] layout = LayoutBin(render, dataFieldFormatIds);
+        output.Write(layout, 0, layout.Length);
+        using (var stylePayload = new MemoryStream())
+        {
+            Span<byte> word = stackalloc byte[2];
+            BinaryPrimitives.WriteUInt16LittleEndian(word, 0x0033);
+            stylePayload.Write(word);
+            byte[] styleWide = XlsbFormulaContext.WideString(render.Pivot.Style);
+            stylePayload.Write(styleWide, 0, styleWide.Length);
+            WriteRecord(output, 0x201, stylePayload.ToArray());
+        }
+        byte[] tail = ViewTail();
+        output.Write(tail, 0, tail.Length);
+        WriteRecord(output, 0x13B, Array.Empty<byte>());
+        return output.ToArray();
+    }
+
+    internal static byte[] BuildWorkbookCachesBin(IReadOnlyList<(int CacheId, string RelId)> cacheIds)
+    {
+        if (cacheIds.Count == 0)
+            return Array.Empty<byte>();
+        using var output = new MemoryStream();
+        WriteRecord(output, 0x180, Array.Empty<byte>());
+        foreach ((int cacheId, string relId) in cacheIds)
+        {
+            using var payload = new MemoryStream();
+            payload.Write(BitConverter.GetBytes((uint)cacheId), 0, 4);
+            byte[] relWide = XlsbFormulaContext.WideString(relId);
+            payload.Write(relWide, 0, relWide.Length);
+            WriteRecord(output, 0x182, payload.ToArray());
+            WriteRecord(output, 0x183, Array.Empty<byte>());
+        }
+        WriteRecord(output, 0x181, Array.Empty<byte>());
+        return output.ToArray();
     }
 }

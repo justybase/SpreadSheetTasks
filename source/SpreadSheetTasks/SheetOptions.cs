@@ -176,8 +176,8 @@ public sealed class SheetOptions
 
     /// <summary>
     /// Compact-layout pivot tables over a table written by the same
-    /// <c>WriteSheet</c> call. Supported by <c>XlsxWriter</c> (the source
-    /// table must be listed in <see cref="Tables"/> of the same call).
+    /// <c>WriteSheet</c> call (the source table must be listed in
+    /// <see cref="Tables"/> of the same call). Supported by both writers.
     /// </summary>
     public IReadOnlyList<PivotTable>? Pivots { get; init; }
 }

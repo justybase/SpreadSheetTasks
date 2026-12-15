@@ -323,7 +323,8 @@ namespace SpreadSheetTasks
                     && name != nameof(SheetOptions.ShowGridLines)
                     && name != nameof(SheetOptions.ShowRowColHeaders)
                     && name != nameof(SheetOptions.ShowZeroValues)
-                    && name != nameof(SheetOptions.RightToLeft))
+                    && name != nameof(SheetOptions.RightToLeft)
+                    && name != nameof(SheetOptions.Pivots))
                 .ToList();
             if (unsupported.Count > 0)
             {
@@ -374,6 +375,14 @@ namespace SpreadSheetTasks
         private readonly Dictionary<int, List<string>> _sheetImageMedia = [];
         private readonly Dictionary<int, List<Chart>> _sheetCharts = [];
         private readonly Dictionary<int, List<Shape>> _sheetShapes = [];
+        private readonly Dictionary<int, List<PivotRender>> _sheetPivots = [];
+        private readonly Dictionary<string, List<PivotRender>> _pendingPivots = new(StringComparer.OrdinalIgnoreCase);
+        private readonly List<PivotRender> _pivotRenders = [];
+        private readonly HashSet<string> _pivotNames = new(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<int> _writtenSheets = [];
+        private int _nextPivotId = 1;
+        private List<PivotFeeder>? _activePivotFeeders;
+        private Dictionary<(int Row, int Column), object?>? _pivotOverlay;
         private readonly Dictionary<int, ChartCellStore> _sheetChartCells = [];
         private int _nextChartId = 1;
         private readonly Dictionary<int, List<SheetComment>> _sheetComments = [];
@@ -535,6 +544,7 @@ namespace SpreadSheetTasks
             BeginSheetComments(sheetId);
             BeginSheetThreadedComments(sheetId);
             BeginSheetLinks(sheetId);
+            BeginSheetPivots(sheetId);
             ChartCellStore? chartCells = null;
             _sheetChartCells.TryGetValue(sheetId, out chartCells);
             var newEntry = _excelArchiveFile.CreateEntry(_sheetList[sheetCnt - 1].pathInArchive);
@@ -563,6 +573,7 @@ namespace SpreadSheetTasks
 
                     int absoluteRow = writtenRowNum + startingRow;
                     CaptureTableRow(absoluteRow, startingColumn, _columnCount);
+                    FeedPivotRow(absoluteRow, startingColumn, _columnCount);
                     if (chartCells is not null)
                     {
                         chartCells.Capture(absoluteRow, startingColumn, _columnCount,
@@ -593,6 +604,9 @@ namespace SpreadSheetTasks
                         outlineStartRow = finalArrayRow + 1;
                     }
                 }
+
+                writtenRowNum = PlacePivots(writtenRowNum, startingRow, startingColumn, outlineStartRow);
+                outlineStartRow = Math.Max(outlineStartRow, startingRow + writtenRowNum);
 
                 if (_activeSheetOptions?.RowOutline is { } rowOutline)
                 {
@@ -767,8 +781,28 @@ namespace SpreadSheetTasks
             bool wroteAnyCell = false;
             _currentRowStyles = rowStyles;
             _currentRowArrayFollowerColumns.Clear();
-            for (int column = 0; column < _columnCount; column++)
+            int effectiveColumnCount = _columnCount;
+            if (_pivotOverlay is not null)
             {
+                int maxOverlayColumn = -1;
+                foreach (var (overlayRow, overlayColumn) in _pivotOverlay.Keys)
+                {
+                    if (overlayRow == _currentAbsoluteRow && overlayColumn > maxOverlayColumn)
+                        maxOverlayColumn = overlayColumn;
+                }
+                if (maxOverlayColumn >= 0)
+                {
+                    effectiveColumnCount = Math.Max(_columnCount,
+                        maxOverlayColumn - _currentStartingColumn + 1);
+                }
+            }
+            for (int column = 0; column < effectiveColumnCount; column++)
+            {
+                bool inData = column < _columnCount;
+                int overlayAbsoluteColumn = _currentStartingColumn + column;
+                object? pivotOverlayValue = null;
+                bool hasPivotOverlay = _pivotOverlay is not null
+                    && _pivotOverlay.TryGetValue((_currentAbsoluteRow, overlayAbsoluteColumn), out pivotOverlayValue);
                 int absoluteColumn = column + _currentStartingColumn;
                 if (_currentRowArrayFollowerColumns.Contains(column))
                     continue;
@@ -792,10 +826,15 @@ namespace SpreadSheetTasks
                 // Typed primitive columns cannot hold wrapper values (Formula,
                 // StyledCell, ...): skip the boxing GetValue for them and go
                 // straight to the typed getters below.
-                bool plainTyped = _newTypes[column] is not (TypeCode.Object or TypeCode.String)
+                bool plainTyped = inData && !hasPivotOverlay
+                    && _newTypes[column] is not (TypeCode.Object or TypeCode.String)
                     && typesArray[column] != 5;
                 object rawVal;
-                if (plainTyped)
+                if (!inData)
+                {
+                    rawVal = hasPivotOverlay ? pivotOverlayValue! : null!;
+                }
+                else if (plainTyped)
                 {
                     if (_dataColReader.IsDBNull(column))
                     {
@@ -811,6 +850,15 @@ namespace SpreadSheetTasks
                 else
                 {
                     rawVal = _dataColReader.GetValue(column);
+                }
+                if (hasPivotOverlay && inData)
+                {
+                    if (rawVal is not null and not DBNull)
+                    {
+                        throw new ArgumentException(
+                            $"pivot output would overwrite the sheet cell {UpdaterXmlUtils.ColumnToLetters(overlayAbsoluteColumn)}{_currentAbsoluteRow + 1}");
+                    }
+                    rawVal = pivotOverlayValue!;
                 }
                 if (rawVal is StyledCell styledCell)
                 {
@@ -864,6 +912,13 @@ namespace SpreadSheetTasks
                         ? RegisterStyle(CellStyle.Merge(cellStyle, new CellStyle { NumberFormat = fc.Format }))
                         : RegisterFormat(fc.Format);
                     WriteFormattedCellXlsb(fc.Value, fmtXfIndex, column);
+                    continue;
+                }
+
+                if (hasPivotOverlay)
+                {
+                    WritePivotScalarCellBiff(rawVal, column);
+                    wroteAnyCell = true;
                     continue;
                 }
 
@@ -1488,6 +1543,69 @@ namespace SpreadSheetTasks
             Save();
         }
 
+        private List<string> PivotCacheRelIds()
+        {
+            int first = _sheetList.Count + 5;
+            return Enumerable.Range(0, _pivotRenders.Count).Select(index => $"rId{first + index}").ToList();
+        }
+
+        private void WritePivotParts()
+        {
+            if (_pendingPivots.Count > 0)
+            {
+                string names = string.Join(", ", _pendingPivots.Keys.OrderBy(name => name, StringComparer.Ordinal));
+                throw new ArgumentException(
+                    $"pivot target sheet(s) {names} were never written; write each one " +
+                    "with write_sheet (an empty list is enough) after the source sheet");
+            }
+            foreach (PivotRender render in _pivotRenders)
+            {
+                var cacheEntry = _excelArchiveFile.CreateEntry(
+                    $"xl/pivotCache/pivotCacheDefinition{render.CacheId}.bin");
+                using (var cacheStream = cacheEntry.Open())
+                {
+                    byte[] cacheBytes = PivotBinaryXml.BuildCacheBin(render);
+                    cacheStream.Write(cacheBytes, 0, cacheBytes.Length);
+                }
+                var tableEntry = _excelArchiveFile.CreateEntry($"xl/pivotTables/pivotTable{render.PivotId}.bin");
+                using (var tableStream = tableEntry.Open())
+                {
+                    byte[] tableBytes = PivotBinaryXml.BuildTableBin(render, render.NumFmtIds);
+                    tableStream.Write(tableBytes, 0, tableBytes.Length);
+                }
+                var relsEntry = _excelArchiveFile.CreateEntry(
+                    $"xl/pivotTables/_rels/pivotTable{render.PivotId}.bin.rels");
+                using var relsStream = relsEntry.Open();
+                using var relsWriter = new StreamWriter(relsStream, new UTF8Encoding(false));
+                relsWriter.Write(PivotXml.BuildTableRelsXml(render.CacheId, ".bin"));
+            }
+        }
+
+        private byte[] InsertWorkbookPivotCaches(byte[] endBytes)
+        {
+            if (_pivotRenders.Count == 0)
+                return endBytes;
+            List<string> relIds = PivotCacheRelIds();
+            byte[] caches = PivotBinaryXml.BuildWorkbookCachesBin(
+                _pivotRenders.Select((render, index) => (render.CacheId, relIds[index])).ToList());
+            int split = -1;
+            foreach (var record in XlsbFormulaContext.ReadRecords(endBytes))
+            {
+                if (record.Id == 0x9B)
+                {
+                    split = record.HeaderStart;
+                    break;
+                }
+            }
+            if (split < 0)
+                throw new InvalidDataException("XLSB workbook end template has no BrtFileRecover record.");
+            byte[] result = new byte[endBytes.Length + caches.Length];
+            Array.Copy(endBytes, 0, result, 0, split);
+            Array.Copy(caches, 0, result, split, caches.Length);
+            Array.Copy(endBytes, split, result, split + caches.Length, endBytes.Length - split);
+            return result;
+        }
+
         private void WriteDrawingParts()
         {
             foreach (int sheetId in DrawingSheetIds())
@@ -1813,6 +1931,233 @@ namespace SpreadSheetTasks
 
             int bang = location.IndexOf('!');
             return bang > 0 ? location[..bang] : null;
+        }
+
+        private void BeginSheetPivots(int sheetId)
+        {
+            _activePivotFeeders = null;
+            _pivotOverlay = null;
+            int sheetIndex = sheetCnt - 1;
+            _writtenSheets.Add(sheetIndex);
+            string currentSheetName = _currentSheetTitle ?? string.Empty;
+            if (_pendingPivots.TryGetValue(currentSheetName, out List<PivotRender>? pending))
+            {
+                _pendingPivots.Remove(currentSheetName);
+                _pivotOverlay = PivotParts.MergeCells(pending);
+                _sheetPivots[sheetId] = pending.ToList();
+            }
+            PivotTable[] pivots = _activeSheetOptions?.Pivots ?? [];
+            if (pivots.Length == 0)
+            {
+                return;
+            }
+            List<PivotPlan> plans = PivotParts.NormalizePlans(
+                pivots, _activeSheetOptions!.Tables, _pivotNames, currentSheetName);
+            foreach (PivotPlan plan in plans)
+            {
+                int targetIndex = _sheetList.FindIndex(sheet =>
+                    string.Equals(sheet.name, plan.TargetSheet, StringComparison.OrdinalIgnoreCase));
+                if (targetIndex >= 0 && targetIndex != sheetIndex && _writtenSheets.Contains(targetIndex))
+                {
+                    throw new ArgumentException(
+                        $"pivot target sheet '{plan.TargetSheet}' was written before its source sheet; " +
+                        "write the pivot's sheet after the source sheet");
+                }
+            }
+            _activePivotFeeders = plans.Select(plan => new PivotFeeder(plan, trackAllFields: true)).ToList();
+        }
+
+        private void FeedPivotRow(int absoluteRow, int startingColumn, int columnCount)
+        {
+            if (_activePivotFeeders is not { Count: > 0 })
+            {
+                return;
+            }
+            try
+            {
+                foreach (PivotFeeder feeder in _activePivotFeeders)
+                {
+                    feeder.Feed(absoluteRow, absoluteColumn =>
+                    {
+                        int relative = absoluteColumn - startingColumn;
+                        return relative >= 0 && relative < columnCount
+                            ? _dataColReader.GetValue(relative)
+                            : null;
+                    });
+                }
+            }
+            catch
+            {
+                MarkAborted();
+                throw;
+            }
+        }
+
+        private int PlacePivots(int writtenRowNum, int startingRow, int startingColumn, int outlineStartRow)
+        {
+            int sheetId = _sheetList[sheetCnt - 1].sheetId;
+            if (_pivotOverlay is not null)
+            {
+                var tail = new Dictionary<int, Dictionary<int, object?>>();
+                foreach (var ((row, column), value) in _pivotOverlay)
+                {
+                    if (row >= outlineStartRow)
+                    {
+                        if (!tail.TryGetValue(row, out Dictionary<int, object?>? cells))
+                        {
+                            cells = new Dictionary<int, object?>();
+                            tail[row] = cells;
+                        }
+                        cells[column] = value;
+                    }
+                }
+                if (tail.Count > 0)
+                    writtenRowNum = WritePivotRowsBiff(tail, writtenRowNum, startingRow, startingColumn);
+                outlineStartRow = Math.Max(outlineStartRow, startingRow + writtenRowNum);
+            }
+            if (_activePivotFeeders is not { Count: > 0 })
+            {
+                return writtenRowNum;
+            }
+
+            var renders = new List<PivotRender>();
+            foreach (PivotFeeder feeder in _activePivotFeeders)
+            {
+                PivotRender render = feeder.Result();
+                render.PivotId = _nextPivotId;
+                render.CacheId = _nextPivotId++;
+                render.NumFmtIds = render.Pivot.Values
+                    .Select(spec => spec.NumberFormat is null ? (int?)null : RegisterNumberFormatId(spec.NumberFormat))
+                    .ToList();
+                _pivotRenders.Add(render);
+                renders.Add(render);
+            }
+            string currentSheetName = _currentSheetTitle ?? string.Empty;
+            var sameSheet = renders
+                .Where(render => string.Equals(render.Plan.TargetSheet, currentSheetName, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            if (sameSheet.Count > 0)
+            {
+                Dictionary<(int Row, int Column), object?> merged = PivotParts.MergeCells(sameSheet);
+                int firstRow = merged.Keys.Min(key => key.Row);
+                int firstFreeRow = Math.Max(startingRow + writtenRowNum, outlineStartRow);
+                if (firstRow < firstFreeRow)
+                {
+                    throw new ArgumentException(
+                        "a pivot table on the source sheet must start below the sheet's data " +
+                        $"(first free row {firstFreeRow + 1}); got row {firstRow + 1}");
+                }
+                var byRow = new Dictionary<int, Dictionary<int, object?>>();
+                foreach (var ((row, column), value) in merged)
+                {
+                    if (!byRow.TryGetValue(row, out Dictionary<int, object?>? cells))
+                    {
+                        cells = new Dictionary<int, object?>();
+                        byRow[row] = cells;
+                    }
+                    cells[column] = value;
+                }
+                writtenRowNum = WritePivotRowsBiff(byRow, writtenRowNum, startingRow, startingColumn);
+                if (!_sheetPivots.TryGetValue(sheetId, out List<PivotRender>? placed))
+                {
+                    placed = [];
+                    _sheetPivots[sheetId] = placed;
+                }
+                placed.AddRange(sameSheet);
+            }
+            foreach (PivotRender render in renders)
+            {
+                if (sameSheet.Contains(render))
+                    continue;
+                int targetIndex = _sheetList.FindIndex(sheet =>
+                    string.Equals(sheet.name, render.Plan.TargetSheet, StringComparison.OrdinalIgnoreCase));
+                if (targetIndex >= 0 && targetIndex != sheetCnt - 1 && _writtenSheets.Contains(targetIndex))
+                {
+                    throw new ArgumentException(
+                        $"pivot target sheet '{render.Plan.TargetSheet}' was written before its source sheet");
+                }
+                if (!_pendingPivots.TryGetValue(render.Plan.TargetSheet, out List<PivotRender>? queue))
+                {
+                    queue = [];
+                    _pendingPivots[render.Plan.TargetSheet] = queue;
+                }
+                queue.Add(render);
+            }
+            return writtenRowNum;
+        }
+
+        private int WritePivotRowsBiff(
+            Dictionary<int, Dictionary<int, object?>> rowsByRow, int writtenRowNum, int startingRow, int startingColumn)
+        {
+            foreach (int absoluteRow in rowsByRow.Keys.OrderBy(row => row))
+            {
+                Dictionary<int, object?> cells = rowsByRow[absoluteRow];
+                int firstColumn = cells.Keys.Min();
+                int lastColumn = cells.Keys.Max();
+                InitPivotRow(absoluteRow, firstColumn, lastColumn);
+                foreach ((int column, object? value) in cells.OrderBy(pair => pair.Key))
+                {
+                    if (value is null or DBNull)
+                        continue;
+                    WritePivotScalarCellBiff(value, column - startingColumn);
+                }
+                FlushRowBuffer();
+                writtenRowNum = Math.Max(writtenRowNum, absoluteRow + 1 - startingRow);
+            }
+            return writtenRowNum;
+        }
+
+        private void InitPivotRow(int rowNumber, int firstColumn, int lastColumn)
+        {
+            Span<byte> buff = stackalloc byte[27];
+            buff[0] = 0; // BrtRowHdr
+            buff[1] = 25;
+            BitConverter.TryWriteBytes(buff[2..], rowNumber);
+            BitConverter.TryWriteBytes(buff[10..], (ushort)300);
+            buff[15] = 1; // ccolspan
+            BitConverter.TryWriteBytes(buff[19..], firstColumn);
+            BitConverter.TryWriteBytes(buff[23..], lastColumn);
+            WriteToRowBuffer(buff);
+        }
+
+        private void WritePivotScalarCellBiff(object rawVal, int column)
+        {
+            if (rawVal is FormattedCell formatted)
+            {
+                WriteFormattedCellXlsb(formatted.Value, RegisterFormat(formatted.Format), column);
+                return;
+            }
+            switch (rawVal)
+            {
+                case string text:
+                    WriteString(text, column, bolded: false, styleOverride: -1);
+                    break;
+                case bool boolean:
+                    WriteBool(boolean, column, 0);
+                    break;
+                case DateTime dateTime:
+                    WriteDateTime(dateTime, column, XfStyleDateTime);
+                    break;
+                case DateOnly dateOnly:
+                    WriteDate(dateOnly.ToDateTime(TimeOnly.MinValue), column, XfStyleDate);
+                    break;
+                case DateTimeOffset dateTimeOffset:
+                    WriteDateTime(dateTimeOffset.DateTime, column, XfStyleDateTime);
+                    break;
+                case sbyte or byte or short or ushort or int or uint or long or ulong or float or double or decimal:
+                    WriteFormattedCellXlsb(rawVal, 0, column);
+                    break;
+                default:
+                {
+                    object? converted = PivotParts.PivotCellValue(rawVal);
+                    if (converted is not null && !ReferenceEquals(converted, rawVal))
+                        WritePivotScalarCellBiff(converted, column);
+                    else
+                        WriteString(Convert.ToString(rawVal, CultureInfo.InvariantCulture) ?? string.Empty,
+                            column, bolded: false, styleOverride: -1);
+                    break;
+                }
+            }
         }
 
         private void BeginSheetTables(int sheetId)
@@ -3206,6 +3551,7 @@ namespace SpreadSheetTasks
                 using var tableStream = tableEntry.Open();
                 tableStream.Write(tableBin, 0, tableBin.Length);
             }
+            WritePivotParts();
             WriteDrawingParts();
             WriteCommentParts();
             WriteThreadedParts();
@@ -3270,7 +3616,8 @@ namespace SpreadSheetTasks
                 sw.Write(_workbookBinMiddle);
                 WriteDefinedNames(sw);
 
-                sw.Write(_formulaContext is not null ? BuildRecalculationWorkbookEnd() : _workbookBinEnd);
+                sw.Write(InsertWorkbookPivotCaches(
+                    _formulaContext is not null ? BuildRecalculationWorkbookEnd() : _workbookBinEnd));
             }
 
             for (int i = 0; i < _sheetList.Count; i++)
@@ -3335,6 +3682,11 @@ namespace SpreadSheetTasks
                 {
                     sw.Write($@"<Override PartName=""/{ThreadedCommentParts.PersonsPartPath}"" ContentType=""{ThreadedCommentParts.PersonsContentType}""/>");
                 }
+                foreach (PivotRender render in _pivotRenders)
+                {
+                    sw.Write($@"<Override PartName=""/xl/pivotTables/pivotTable{render.PivotId}.bin"" ContentType=""application/vnd.ms-excel.pivotTable""/>");
+                    sw.Write($@"<Override PartName=""/xl/pivotCache/pivotCacheDefinition{render.CacheId}.bin"" ContentType=""application/vnd.ms-excel.pivotCacheDefinition""/>");
+                }
 
                 if (HasDocumentProperties)
                 {
@@ -3368,9 +3720,13 @@ namespace SpreadSheetTasks
                     sw.Write($@"<Relationship Id=""rId{_sheetList.Count + 3}"" Type=""http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings"" Target=""sharedStrings.bin""/>");
                 }
                 sw.Write($@"<Relationship Id=""rId{_sheetList.Count + 4}"" Type=""http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme"" Target=""theme/theme1.xml""/>");
+                foreach ((PivotRender render, string relId) in _pivotRenders.Zip(PivotCacheRelIds()))
+                {
+                    sw.Write($@"<Relationship Id=""{relId}"" Type=""http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotCacheDefinition"" Target=""pivotCache/pivotCacheDefinition{render.CacheId}.bin""/>");
+                }
                 if (_sheetThreadedComments.Count > 0)
                 {
-                    sw.Write($@"<Relationship Id=""rId{_sheetList.Count + 5}"" Type=""{ThreadedCommentParts.PersonRelationshipType}"" Target=""persons/person.xml""/>");
+                    sw.Write($@"<Relationship Id=""rId{_sheetList.Count + 5 + _pivotRenders.Count}"" Type=""{ThreadedCommentParts.PersonRelationshipType}"" Target=""persons/person.xml""/>");
                 }
                 sw.Write(@"</Relationships>");
             }
@@ -3512,6 +3868,35 @@ namespace SpreadSheetTasks
                         {
                             sw.Write($@"<Relationship Id=""{rid}"" Type=""http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink"" Target=""{XlsxWriter.EscapeXmlAttribute(link.Target)}"" TargetMode=""External""/>");
                         }
+                    }
+                }
+                if (_sheetPivots.TryGetValue(sheetId, out var sheetPivots) && sheetPivots.Count > 0)
+                {
+                    int tableCount = _sheetTables.TryGetValue(sheetId, out var pivotTables) ? pivotTables.Count : 0;
+                    int maxRelId = 1 + tableCount;
+                    if (HasSheetDrawing(sheetId))
+                        maxRelId = Math.Max(maxRelId, 2 + tableCount);
+                    if (hasComments)
+                    {
+                        int commentsIndex = 2 + tableCount + (HasSheetDrawing(sheetId) ? 1 : 0);
+                        maxRelId = Math.Max(maxRelId, commentsIndex + 1
+                            + (_sheetThreadedComments.TryGetValue(sheetId, out var threadedForMax) && threadedForMax.Count > 0 ? 1 : 0));
+                    }
+                    if (_sheetHyperlinks.TryGetValue(sheetId, out var pivotLinkRels))
+                    {
+                        foreach (var (_, _, _, rid) in pivotLinkRels)
+                        {
+                            if (rid is not null && rid.StartsWith("rId", StringComparison.Ordinal)
+                                && int.TryParse(rid[3..], out int ridNumber))
+                            {
+                                maxRelId = Math.Max(maxRelId, ridNumber);
+                            }
+                        }
+                    }
+                    foreach (PivotRender render in sheetPivots)
+                    {
+                        maxRelId++;
+                        sw.Write($@"<Relationship Id=""rId{maxRelId}"" Type=""http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotTable"" Target=""../pivotTables/pivotTable{render.PivotId}.bin""/>");
                     }
                 }
                 sw.Write(@"</Relationships>");

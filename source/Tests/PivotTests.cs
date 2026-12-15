@@ -225,28 +225,93 @@ public class PivotTests
     }
 
     [Fact]
-    public void XlsbWriter_Pivots_RefusedForNow()
+    public void XlsbWriter_Pivot_SameSheetBelowTable()
     {
         string path = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsb");
         try
         {
-            using var writer = new XlsbWriter(path);
-            writer.AddSheet("Data");
-            Assert.Throws<UnsupportedFeatureException>(() => writer.WriteSheet(SalesRows(), new SheetOptions
+            using (var writer = new XlsbWriter(path))
             {
-                Tables = [SalesTable()],
-                Pivots =
-                [
-                    new PivotTable(
-                        SalesTable(), rows: "Region",
-                        values: [new PivotValue("Sales")], location: "A6"),
-                ],
-            }, headers: false));
+                writer.AddSheet("Data");
+                var table = SalesTable();
+                writer.WriteSheet(SalesRows(), new SheetOptions
+                {
+                    Tables = [table],
+                    Pivots =
+                    [
+                        new PivotTable(
+                            table, rows: "Region",
+                            values: [new PivotValue("Sales", numberFormat: "#,##0")],
+                            columns: "Quarter", location: "A6"),
+                    ],
+                }, headers: false);
+            }
+
+            using var reader = new XlsxOrXlsbReadOrEdit();
+            reader.Open(path);
+            var rows = reader.GetRowsOfSheet("Data").ToList();
+            Assert.Equal("Sum of Sales", rows[5][0]);
+            Assert.Equal("Column Labels", rows[5][1]);
+            Assert.Equal("Q1", rows[6][1]);
+            Assert.Equal("Grand Total", rows[6][3]);
+            Assert.Equal("North", rows[7][0]);
+            Assert.Equal(1300L, rows[7][1]);
+            Assert.Equal(2700L, rows[7][3]);
+            Assert.Equal("Grand Total", rows[9][0]);
+            Assert.Equal(4300L, rows[9][3]);
+
+            byte[] cache = ReadEntryBytes(path, "xl/pivotCache/pivotCacheDefinition1.bin");
+            var cacheRecords = ReadBiffRecords(cache);
+            Assert.Contains(cacheRecords, record => record.Id == 0xB3);
+            Assert.Contains(cacheRecords, record => record.Id == 0xBB);
+            Assert.Equal(3, cacheRecords.Count(record => record.Id == 0xB7));
+            Assert.Contains(cacheRecords, record => record.Id == 0x18);
+
+            byte[] tableBin = ReadEntryBytes(path, "xl/pivotTables/pivotTable1.bin");
+            var tableRecords = ReadBiffRecords(tableBin);
+            Assert.Contains(tableRecords, record => record.Id == 0x118);
+            Assert.Contains(tableRecords, record => record.Id == 0x13A);
+            Assert.Contains(tableRecords, record => record.Id == 0x125);
+
+            byte[] workbook = ReadEntryBytes(path, "xl/workbook.bin");
+            Assert.Contains(ReadBiffRecords(workbook), record => record.Id == 0x180);
+            string sheetRels = ReadEntry(path, "xl/worksheets/_rels/sheet1.bin.rels");
+            Assert.Contains("pivotTables/pivotTable1.bin", sheetRels);
+            string contentTypes = ReadEntry(path, "[Content_Types].xml");
+            Assert.Contains("pivotCacheDefinition", contentTypes);
+            Assert.Contains("pivotTable", contentTypes);
         }
         finally
         {
-            if (File.Exists(path))
-                File.Delete(path);
+            File.Delete(path);
+        }
+    }
+
+    private static List<(int Id, byte[] Payload)> ReadBiffRecords(byte[] data)
+    {
+        var result = new List<(int, byte[])>();
+        int i = 0;
+        while (i < data.Length)
+        {
+            int id = ReadVarint(data, ref i);
+            int length = ReadVarint(data, ref i);
+            result.Add((id, data[i..(i + length)]));
+            i += length;
+        }
+        return result;
+    }
+
+    private static int ReadVarint(byte[] data, ref int i)
+    {
+        int value = 0;
+        int shift = 0;
+        while (true)
+        {
+            byte b = data[i++];
+            value |= (b & 0x7F) << shift;
+            if ((b & 0x80) == 0)
+                return value;
+            shift += 7;
         }
     }
 }
