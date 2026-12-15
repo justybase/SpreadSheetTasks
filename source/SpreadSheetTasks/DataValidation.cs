@@ -1,6 +1,8 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Text;
 
@@ -16,8 +18,8 @@ namespace SpreadSheetTasks
     /// <c>list</c>, <see cref="Formula1"/> is either a quoted literal list
     /// such as <c>"\"New,Active,Closed\""</c> or a range/formula such as
     /// <c>"Lists!$A$2:$A$9"</c>. For <c>custom</c> it is a formula that must
-    /// evaluate to true. XLSX writes the rules; XLSB refuses them for now
-    /// (its BIFF12 emission is a later slice).
+    /// evaluate to true. Both writers write the rules (XLSB as `BrtDVal`
+    /// records with the operands compiled by the BIFF12 formula compiler).
     /// </remarks>
     public sealed class DataValidation
     {
@@ -482,5 +484,168 @@ namespace SpreadSheetTasks
             => EscapeText(value)
                 .Replace("\"", "&quot;")
                 .Replace("\n", "&#10;");
+    }
+
+    /// <summary>
+    /// XLSB data validations (`BrtBeginDVals`/`BrtDVal`/`BrtEndDVals`), ported
+    /// from xlspy's `_xlsb_validation`. Operands are compiled with the BIFF12
+    /// formula compiler relative to the first range's top-left cell.
+    /// </summary>
+    internal static class DataValidationBinary
+    {
+        private static readonly Dictionary<string, uint> TypeCodes = new(StringComparer.Ordinal)
+        {
+            ["whole"] = 1,
+            ["decimal"] = 2,
+            ["list"] = 3,
+            ["date"] = 4,
+            ["time"] = 5,
+            ["text_length"] = 6,
+            ["custom"] = 7,
+        };
+
+        private static readonly Dictionary<string, uint> ErrorStyleCodes = new(StringComparer.Ordinal)
+        {
+            ["stop"] = 0,
+            ["warning"] = 1,
+            ["information"] = 2,
+        };
+
+        private static readonly Dictionary<string, uint> OperatorCodes = new(StringComparer.Ordinal)
+        {
+            ["between"] = 0,
+            ["not_between"] = 1,
+            ["equal"] = 2,
+            ["not_equal"] = 3,
+            ["greater_than"] = 4,
+            ["less_than"] = 5,
+            ["greater_than_or_equal"] = 6,
+            ["less_than_or_equal"] = 7,
+        };
+
+        public static byte[] BuildValidationsBin(DataValidation[] rules, XlsbFormulaContext context)
+        {
+            if (rules.Length == 0)
+            {
+                return Array.Empty<byte>();
+            }
+            using var output = new MemoryStream();
+            using (var begin = new MemoryStream())
+            {
+                WriteUInt16(begin, 0);
+                WriteUInt32(begin, 0);
+                WriteUInt32(begin, 0);
+                WriteUInt32(begin, 0);
+                WriteUInt32(begin, (uint)rules.Length);
+                TableRules.WriteBrtRecord(output, 0x23D, begin.ToArray());
+            }
+            foreach (DataValidation rule in rules)
+            {
+                TableRules.WriteBrtRecord(output, 0x40, BuildRulePayload(rule, context));
+            }
+            TableRules.WriteBrtRecord(output, 0x23E, Array.Empty<byte>());
+            return output.ToArray();
+        }
+
+        private static byte[] BuildRulePayload(DataValidation rule, XlsbFormulaContext context)
+        {
+            var ranges = rule.Sqref
+                .Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
+                .Select(part => A1Reference.ParseRangeBounds(part))
+                .ToArray();
+            using var payload = new MemoryStream();
+            WriteUInt32(payload, RuleFlags(rule));
+            WriteUInt32(payload, (uint)ranges.Length);
+            foreach (var range in ranges)
+            {
+                WriteUInt32(payload, (uint)range.FirstRow);
+                WriteUInt32(payload, (uint)range.LastRow);
+                WriteUInt32(payload, (uint)range.FirstColumn);
+                WriteUInt32(payload, (uint)range.LastColumn);
+            }
+            WriteNullableWide(payload, rule.ErrorTitle);
+            WriteNullableWide(payload, rule.Error);
+            WriteNullableWide(payload, rule.PromptTitle);
+            WriteNullableWide(payload, rule.Prompt);
+
+            var first = ranges[0];
+            // A list range is a reference; the other operands are values.
+            string operand = rule.Type == "list" ? "R" : "V";
+            foreach (string? text in new[] { rule.Formula1, rule.Formula2 })
+            {
+                if (text is null)
+                {
+                    payload.Write(new byte[8], 0, 8);
+                }
+                else
+                {
+                    byte[] parsed = XlsbFormulaCompiler.Compile(
+                        text,
+                        context,
+                        sheet: null,
+                        originColumn: first.FirstColumn,
+                        originRow: first.FirstRow,
+                        cellRelative: true,
+                        operand: operand);
+                    payload.Write(parsed, 0, parsed.Length);
+                }
+            }
+            return payload.ToArray();
+        }
+
+        private static uint RuleFlags(DataValidation rule)
+        {
+            uint flags = TypeCodes[rule.Type] | (ErrorStyleCodes[rule.ErrorStyle] << 4);
+            if (rule.Type == "list" && rule.Formula1.StartsWith('"'))
+            {
+                flags |= 0x80; // fStrLookup: formula1 is a quoted literal list
+            }
+            if (rule.AllowBlank)
+            {
+                flags |= 0x100;
+            }
+            if (!rule.ShowDropDown)
+            {
+                flags |= 0x200; // fSuppressCombo
+            }
+            if (rule.ShowInputMessage)
+            {
+                flags |= 1u << 18;
+            }
+            if (rule.ShowErrorMessage)
+            {
+                flags |= 1u << 19;
+            }
+            if (rule.Operator is not null)
+            {
+                flags |= OperatorCodes[rule.Operator] << 20;
+            }
+            return flags;
+        }
+
+        private static void WriteNullableWide(Stream stream, string? value)
+        {
+            if (string.IsNullOrEmpty(value))
+            {
+                WriteUInt32(stream, 0xFFFFFFFFu);
+                return;
+            }
+            byte[] wide = XlsbFormulaContext.WideString(value);
+            stream.Write(wide, 0, wide.Length);
+        }
+
+        private static void WriteUInt16(Stream stream, ushort value)
+        {
+            Span<byte> bytes = stackalloc byte[2];
+            BinaryPrimitives.WriteUInt16LittleEndian(bytes, value);
+            stream.Write(bytes);
+        }
+
+        private static void WriteUInt32(Stream stream, uint value)
+        {
+            Span<byte> bytes = stackalloc byte[4];
+            BinaryPrimitives.WriteUInt32LittleEndian(bytes, value);
+            stream.Write(bytes);
+        }
     }
 }

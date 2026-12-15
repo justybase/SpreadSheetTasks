@@ -414,8 +414,9 @@ refuses `ConditionalFormats` with `UnsupportedFeatureException` for now.
 Add dropdown lists, numeric/date limits and custom checks with
 `DataValidation` rules in `SheetOptions.DataValidations`. Dates become Excel
 serials, a leading `=` on formula text is stripped, and a literal list must
-be wrapped in double quotes (`"\"New,Active,Closed\""`). XLSB currently
-refuses validations with `UnsupportedFeatureException`.
+be wrapped in double quotes (`"\"New,Active,Closed\""`). Both writers emit
+the rules; XLSB compiles the operands to BIFF12 tokens relative to each
+range's first cell.
 
 ```csharp
 using SpreadSheetTasks;

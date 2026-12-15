@@ -28,6 +28,54 @@ public class ValidationTests
         return XDocument.Load(memory);
     }
 
+    private static byte[] ReadEntryBytes(string path, string name)
+    {
+        using var archive = ZipFile.OpenRead(path);
+        using var stream = archive.GetEntry(name)!.Open();
+        using var memory = new MemoryStream();
+        stream.CopyTo(memory);
+        return memory.ToArray();
+    }
+
+    private static List<(int Id, int Offset, int Length)> ReadRecords(byte[] data)
+    {
+        var result = new List<(int, int, int)>();
+        int i = 0;
+        while (i < data.Length)
+        {
+            int id = ReadVarint(data, ref i);
+            int length = ReadVarint(data, ref i);
+            result.Add((id, i, length));
+            i += length;
+        }
+        return result;
+    }
+
+    private static int ReadVarint(byte[] data, ref int i)
+    {
+        int value = 0;
+        int shift = 0;
+        while (true)
+        {
+            byte b = data[i++];
+            value |= (b & 0x7F) << shift;
+            if ((b & 0x80) == 0)
+            {
+                return value;
+            }
+            shift += 7;
+        }
+    }
+
+    private static List<(int Id, string Hex)> ValidationRecords(string path)
+    {
+        byte[] sheet = ReadEntryBytes(path, "xl/worksheets/sheet1.bin");
+        return ReadRecords(sheet)
+            .Where(record => record.Id is 0x23D or 0x40 or 0x23E)
+            .Select(record => (record.Id, Convert.ToHexString(sheet.AsSpan(record.Offset, record.Length)).ToLowerInvariant()))
+            .ToList();
+    }
+
     [Theory]
     [InlineData("list", "A1:A5", "\"New,Active,Closed\"", null, null, null)]
     [InlineData("list", "A1:A5", "OFFSET($B$2,0,0,COUNTA($B:$B)-1,1)", null, null, null)]
@@ -264,28 +312,123 @@ public class ValidationTests
     }
 
     [Fact]
-    public void XlsbWriter_RefusesDataValidationsBeforeWritingAndStaysUsable()
+    public void XlsbWriter_DataValidations_WriteRecordsMatchingXlspy()
     {
         string dir = NewTempDir();
         try
         {
-            string path = Path.Combine(dir, "refused.xlsb");
+            string path = Path.Combine(dir, "validations.xlsb");
             using (var writer = new XlsbWriter(path))
             {
                 writer.AddSheet("Data");
-                var ex = Assert.Throws<UnsupportedFeatureException>(() => writer.WriteSheet(
-                    new object?[][] { ["a", 1] },
-                    new SheetOptions
-                    {
-                        DataValidations = [new DataValidation("whole", "A1", 1, 10)],
-                    }, headers: false));
-                Assert.Contains("DataValidations", ex.Message);
-                // Rejected options wrote nothing, so the sheet can still be filled.
-                writer.WriteSheet(new object?[][] { ["a", 1] }, headers: false);
+                writer.WriteSheet(new object?[][] { ["a", 1] }, new SheetOptions
+                {
+                    DataValidations =
+                    [
+                        new DataValidation("list", "A2:A50", "\"North,South,East\""),
+                        new DataValidation("whole", "J2:J50", 1, 100),
+                        new DataValidation("custom", "F1:F5", "MOD(F1,2)=0"),
+                        new DataValidation("list", "G2:G10", "\"a,b\"", allowBlank: false, showDropDown: false,
+                            showInputMessage: true, promptTitle: "Pick", prompt: "Choose one",
+                            showErrorMessage: true, errorTitle: "Bad", error: "Not allowed", errorStyle: "warning"),
+                    ],
+                }, headers: false);
             }
-            using var reader = new XlsxOrXlsbReadOrEdit();
-            reader.Open(path);
-            Assert.Equal(1L, reader.GetRowsOfSheet("Data").First()[1]);
+
+            Assert.Equal(
+            [
+                (0x23D, "000000000000000000000000000004000000"),
+                (0x40, "830108000100000001000000310000000000000000000000ffffffffffffffffffffffffffffffff230000001710004e006f007200740068002c0053006f007500740068002c004500610073007400000000000000000000000000"),
+                (0x40, "010108000100000001000000310000000900000009000000ffffffffffffffffffffffffffffffff030000001e010000000000030000001e640000000000"),
+                (0x40, "070108000100000000000000040000000500000005000000ffffffffffffffffffffffffffffffff110000004c0000000000c01e02004127001e00000b000000000000000000000000"),
+                (0x40, "93020c000100000001000000090000000600000006000000030000004200610064000b0000004e006f007400200061006c006c006f00770065006400040000005000690063006b000a000000430068006f006f007300650020006f006e0065000900000017030061002c006200000000000000000000000000"),
+                (0x23E, ""),
+            ], ValidationRecords(path));
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void XlsbWriter_DataValidationListRange_UsesExternalSheetReference()
+    {
+        string dir = NewTempDir();
+        try
+        {
+            string path = Path.Combine(dir, "list-range.xlsb");
+            using (var writer = new XlsbWriter(path))
+            {
+                writer.AddSheet("Data");
+                writer.WriteSheet(new object?[][] { ["a"] }, new SheetOptions
+                {
+                    DataValidations = [new DataValidation("list", "B2:B50", "Lists!$A$2:$A$9")],
+                }, headers: false);
+                writer.AddSheet("Lists");
+                writer.WriteSheet(new object?[][] { ["one"], ["two"] }, headers: false);
+            }
+
+            Assert.Equal(
+            [
+                (0x23D, "000000000000000000000000000001000000"),
+                (0x40, "030108000100000001000000310000000100000001000000ffffffffffffffffffffffffffffffff0f0000003b0000010000000800000000000000000000000000000000000000"),
+                (0x23E, ""),
+            ], ValidationRecords(path));
+
+            byte[] workbook = ReadEntryBytes(path, "xl/workbook.bin");
+            var externals = Assert.Single(ReadRecords(workbook), r => r.Id == 0x16A);
+            Assert.Equal(1u, BitConverter.ToUInt32(workbook, externals.Offset));
+            Assert.Equal(1, BitConverter.ToInt32(workbook, externals.Offset + 8));
+            Assert.Equal(1, BitConverter.ToInt32(workbook, externals.Offset + 12));
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void XlsbWriter_NoDataValidations_NoValidationRecords()
+    {
+        string dir = NewTempDir();
+        try
+        {
+            string path = Path.Combine(dir, "plain.xlsb");
+            using (var writer = new XlsbWriter(path))
+            {
+                writer.AddSheet("Data");
+                writer.WriteSheet(new object?[][] { ["a", 1] }, new SheetOptions
+                {
+                    DataValidations = [],
+                }, headers: false);
+            }
+            Assert.Empty(ValidationRecords(path));
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void XlsbWriter_DataValidationUnknownSheet_ThrowsAtSaveAndPreservesTarget()
+    {
+        string dir = NewTempDir();
+        try
+        {
+            string path = Path.Combine(dir, "unknown-sheet.xlsb");
+            File.WriteAllText(path, "SENTINEL");
+            Assert.Throws<ArgumentException>(() =>
+            {
+                using var writer = new XlsbWriter(path);
+                writer.AddSheet("Data");
+                writer.WriteSheet(new object?[][] { ["a"] }, new SheetOptions
+                {
+                    DataValidations = [new DataValidation("list", "A2:A50", "Nope!$A$2:$A$9")],
+                }, headers: false);
+            });
+            Assert.Equal("SENTINEL", File.ReadAllText(path));
         }
         finally
         {

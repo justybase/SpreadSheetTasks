@@ -186,9 +186,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   list dropdowns (literal or range/formula), whole/decimal/date/time ranges,
   text length and custom formulas, with operators, prompts, error messages
   and error styles. XLSX writes `<dataValidations>` with normalized operands
-  (dates/times as Excel serials, leading `=` stripped); XLSB refuses the
-  option with `UnsupportedFeatureException` for now. Excel COM confirms all
-  rule kinds round-trip.
+  (dates/times as Excel serials, leading `=` stripped); XLSB writes
+  `BrtBeginDVals`/`BrtDVal`/`BrtEndDVals` records with the operands compiled
+  by the BIFF12 formula compiler, byte-identical to xlspy. Excel COM confirms
+  all rule kinds round-trip.
 - Excel tables (ListObjects) in both writers: `ExcelTable` describes the
   display name, A1 range, optional explicit columns, header/totals rows,
   table style flags and totals-row functions; pass tables in

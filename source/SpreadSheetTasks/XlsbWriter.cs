@@ -311,7 +311,9 @@ namespace SpreadSheetTasks
             // The XLSB sheet is built from a fixed record template; sheet-view,
             // merge and tab-colour records are not emitted yet. Refuse them here,
             // before any row is written, instead of silently dropping them.
-            var unsupported = options.NonDefaultOptionNames().ToList();
+            var unsupported = options.NonDefaultOptionNames()
+                .Where(name => name != nameof(SheetOptions.DataValidations))
+                .ToList();
             if (unsupported.Count > 0)
             {
                 throw new UnsupportedFeatureException(
@@ -617,6 +619,13 @@ namespace SpreadSheetTasks
                             EndRow = filterEndRow,
                         });
                     }
+                }
+
+                if (_activeSheetOptions is { DataValidations.Length: > 0 } resolvedValidations)
+                {
+                    byte[] validationRecords = DataValidationBinary.BuildValidationsBin(
+                        resolvedValidations.DataValidations, GetFormulaContext());
+                    _stream.Write(validationRecords, 0, validationRecords.Length);
                 }
 
                 if (_sheetHyperlinks.TryGetValue(sheetId, out var sheetLinks))
