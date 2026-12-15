@@ -38,6 +38,7 @@ namespace SpreadSheetTasks
         internal List<StyleRange>? _styleRanges;
         internal CellStyle? _headerStyle;
         internal ResolvedSheetOptions? _activeSheetOptions;
+        internal readonly Dictionary<int, PrintSettings> _sheetPrintSettings = new();
         internal int _nextTableId = 1;
         internal readonly HashSet<string> _tableNames = new(StringComparer.OrdinalIgnoreCase);
         internal bool _aborted;

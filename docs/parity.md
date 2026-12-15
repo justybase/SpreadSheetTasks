@@ -47,7 +47,7 @@ Status levels:
 | `SheetOptions`: multiple header rows | L1 | L1 | Header style and AutoFilter start follow the last header row. |
 | Automatic column widths | L2 | L2 | Heuristic today (`1.25·len + 2`, capped); Excel-AutoFit-accurate metrics planned (Faza 6). |
 | Hidden rows/columns, row heights, outline groups | L1 | L1 | Implemented (Faza 1): `SheetOptions.HiddenRows`/`HiddenColumns`/`RowHeights` and nested `RowGroups`/`ColumnGroups` (`Group`, letters or zero-based indexes for columns; up to seven levels, collapsed groups hide their items and mark the summary item). XLSX writes row/col attributes, `<sheetFormatPr>` outline levels and tail rows for groups past the data; XLSB writes `BrtRowHdr` flags/height, `BrtColInfo` flags, `BrtWsFmtInfo` max levels and trailing row headers. Column/row settings past the data get their own `<col>`/`BrtColInfo` entries. |
-| Print settings (margins, area, titles, breaks, header/footer) | L0 | L0 | Planned (Faza 2). |
+| Print settings (margins, area, titles, breaks, header/footer) | L1 | L1 | Implemented (Faza 2): `PrintSettings` and `PageMargins` on `SheetOptions.PrintSettings`. Supports orientation, paper size (name or code), margins, print area (single or comma-separated ranges), repeating rows/columns, fit-to-page width/height or percentage scale, centering, headers/footers and manual row/column breaks. XLSX writes `<sheetPr><pageSetUpPr fitToPage="1"/>`, `<printOptions>`, `<pageMargins>`, `<pageSetup>`, `<headerFooter>`, `<rowBreaks>`/`<colBreaks>` and `_xlnm.Print_Area`/`_xlnm.Print_Titles` defined names; XLSB writes the matching `BrtPrintOptions`, `BrtMargins`, `BrtPageSetup`, header/footer and break records, `fFitToPage` in `BrtWsProp`, and built-in `Print_Area`/`Print_Titles` names with XTI formulas. Excel COM confirms identical page setup (orientation, paper, fit, area, titles, margins, headers/footers, breaks) across `.xlsx` and `.xlsb`. |
 
 ## Cell values beyond scalars
 
@@ -76,7 +76,7 @@ Status levels:
 | Pivot slicers / timelines | L0 | L0 | Planned (Faza 3, after pivot creation). |
 | Classic comments | L0 | L0 | Planned (Faza 2). |
 | Threaded comments | L0 | L0 | Planned (Faza 2). |
-| Defined names (writer CRUD) | L0 | L0 | Only the internal AutoFilter name is emitted today. Planned (Faza 2). |
+| Defined names (writer CRUD) | L0 | L0 | Built-in `_xlnm._FilterDatabase`, `_xlnm.Print_Area` and `_xlnm.Print_Titles` names are emitted by AutoFilter and print settings (with quoted sheet names and shared XLSB XTI table). Public CRUD API planned (Faza 2). |
 | Sheet / workbook protection | L0 | L0 | Planned (Faza 2/3). |
 | Document properties beyond program name | L1 | L1 | Implemented (Faza 1): `DocumentProperties` writes title, subject, author, manager, company, category, keywords, comments, status, timestamps, application override and typed custom properties (`docProps/core.xml`, `app.xml`, `custom.xml`) in XLSX and XLSB. Legacy `DocPropertyProgramName` path unchanged. |
 | VBA project embed (new `.xlsm`) | L0 | n/a | Planned (Faza 3). |

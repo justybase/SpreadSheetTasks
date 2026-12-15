@@ -407,6 +407,10 @@ namespace SpreadSheetTasks
                 _sheet1Bytes[54] = 0x9C; // only first is selected
             }
             int sheetId = _sheetList[sheetCnt - 1].sheetId;
+            if (_activeSheetOptions?.PrintSettings is { } printSettings)
+            {
+                _sheetPrintSettings[sheetCnt - 1] = printSettings;
+            }
             BeginSheetTables(sheetId);
             var newEntry = _excelArchiveFile.CreateEntry(_sheetList[sheetCnt - 1].pathInArchive);
             _stream = new BufferedStream(newEntry.Open(), 65_536);
@@ -498,7 +502,15 @@ namespace SpreadSheetTasks
                     }
                 }
 
-                _stream.Write(_sheet1Bytes[290..346].AsSpan());
+                if (_activeSheetOptions?.PrintSettings is { } sheetPrintSettings)
+                {
+                    byte[] printRecords = PrintSettingsWriter.BuildXlsbPrintRecords(sheetPrintSettings);
+                    _stream.Write(printRecords, 0, printRecords.Length);
+                }
+                else
+                {
+                    _stream.Write(_sheet1Bytes[290..346].AsSpan());
+                }
                 if (_sheetTables.TryGetValue(sheetId, out var sheetTables) && sheetTables.Count > 0)
                 {
                     WriteListParts(_stream, sheetTables.Select(entry => entry.RelId).ToList());
@@ -1132,7 +1144,17 @@ namespace SpreadSheetTasks
             _colA.CopyTo(_sheet1Bytes, 40);
             _colZ.CopyTo(_sheet1Bytes, 44);
 
-            _stream.Write(_sheet1Bytes.AsSpan()[0..84]); // start of file
+            if (_activeSheetOptions?.PrintSettings?.FitToPage == true)
+            {
+                Span<byte> head = stackalloc byte[84];
+                _sheet1Bytes.AsSpan(0, 84).CopyTo(head);
+                head[7] |= 0x01; // fFitToPage in BrtWsProp
+                _stream.Write(head);
+            }
+            else
+            {
+                _stream.Write(_sheet1Bytes.AsSpan()[0..84]); // start of file
+            }
             if (doAutofiler)
             {
                 _stream.Write(_stickHeaderA1bytes);
@@ -2148,7 +2170,7 @@ namespace SpreadSheetTasks
 
 
                 sw.Write(_workbookBinMiddle);
-                WriteFilterDefinedNames(sw);
+                WriteDefinedNames(sw);
 
                 sw.Write(_workbookBinEnd);
             }
@@ -2397,56 +2419,63 @@ namespace SpreadSheetTasks
         ];
         private static readonly byte[] _magicFilterExcel2016Fix2 = [0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF];
         
-        private void WriteFilterDefinedNames(BinaryWriter sw)
+        private void WriteDefinedNames(BinaryWriter sw)
         {
-            int? filteredDictIntemsCnt = _filteredDict?.Count;
-            //temportary fix for https://github.com/KrzysztofDusko/SpreadSheetTasks/issues/2
-            if (_autofilterIsOn && filteredDictIntemsCnt is > 0 && (0x80 + (filteredDictIntemsCnt.Value - 21) * 0x0c) <= Byte.MaxValue)
+            var names = new List<(uint Flags, int ScopeSheet, string Name, byte[] Tokens)>();
+            var xtiSheets = new List<int>();
+
+            int GetXti(int sheetIndex)
             {
-                sw.Write(_magicFilterExcel2016Fix0);
-                if (filteredDictIntemsCnt <= 10)
+                int existing = xtiSheets.IndexOf(sheetIndex);
+                if (existing >= 0)
                 {
-                    sw.Write([(byte)(0x10 + (filteredDictIntemsCnt - 1) * 0x0c), (byte)filteredDictIntemsCnt]);// !!! ? for cnt <=10
-                    sw.Write([0x00, 0x00, 0x00]);
+                    return existing;
                 }
-                else if (filteredDictIntemsCnt <= 20)
+                xtiSheets.Add(sheetIndex);
+                return xtiSheets.Count - 1;
+            }
+
+            if (_autofilterIsOn && _filteredDict is { Count: > 0 } filters)
+            {
+                foreach (FilterData filter in filters)
                 {
-                    sw.Write([(byte)(0x10 + (filteredDictIntemsCnt - 1) * 0x0c), (byte)((filteredDictIntemsCnt - 1) / 10), (byte)filteredDictIntemsCnt]);
-                    sw.Write([0x00, 0x00, 0x00]);
+                    int sheetIndex = filter.SheetIndex;
+                    int xti = GetXti(sheetIndex);
+                    byte[] tokens = PrintSettingsWriter.BuildArea3dTokens(
+                        xti, filter.StartRow, filter.EndRow, filter.StartColumn, filter.EndColumn);
+                    names.Add((0x21, sheetIndex, "_FilterDatabase", tokens));
                 }
-                else // ???
+            }
+
+            foreach (int sheetIndex in _sheetPrintSettings.Keys.OrderBy(index => index))
+            {
+                if (sheetIndex < 0 || sheetIndex >= _sheetList.Count)
                 {
-                    sw.Write([(byte)(0x80 + (filteredDictIntemsCnt - 21) * 0x0c), (byte)((filteredDictIntemsCnt - 1) / 10), (byte)filteredDictIntemsCnt]);
-                    sw.Write([0x00, 0x00, 0x00]);
+                    continue;
                 }
-
-                for (int nm = 0; nm < filteredDictIntemsCnt; nm++)
+                PrintSettings settings = _sheetPrintSettings[sheetIndex];
+                if (settings.PrintArea is not null)
                 {
-                    sw.Write([0x00, 0x00, 0x00, 0x00]);
-                    sw.Write([(byte)(_filteredDict[nm].SheetIndex), 0x00, 0x00, 0x00]);
-                    sw.Write([(byte)(_filteredDict[nm].SheetIndex), 0x00, 0x00, 0x00]);
+                    int xti = GetXti(sheetIndex);
+                    names.Add((0x20, sheetIndex, "Print_Area", PrintSettingsWriter.BuildPrintAreaTokens(settings.PrintArea, xti)));
                 }
-
-                sw.Write([0xE2, 0x02, 0x00]);
-
-                for (int sheetNum = 0; sheetNum < _filteredDict.Count; sheetNum++)
+                if (settings.RepeatRows is not null || settings.RepeatColumns is not null)
                 {
-                    int startColumn = _filteredDict[sheetNum].StartColumn;
-                    int endColumn = _filteredDict[sheetNum].EndColumn;
-                    int startRow = _filteredDict[sheetNum].StartRow;
-                    int endRow = _filteredDict[sheetNum].EndRow;
-                    byte sheetIndex = _filteredDict[sheetNum].SheetIndex;
-                    _magicFilterExcel2016Fix1[7] = (byte)sheetIndex;
-                    _magicFilterExcel2016Fix1[^2] = (byte)sheetNum;
-
-
-                    sw.Write(_magicFilterExcel2016Fix1);
-                    sw.Write(BitConverter.GetBytes(startRow));
-                    sw.Write(BitConverter.GetBytes(endRow));
-                    sw.Write(BitConverter.GetBytes((Int16)startColumn));
-                    sw.Write(BitConverter.GetBytes((Int16)endColumn));
-                    sw.Write(_magicFilterExcel2016Fix2);
+                    int xti = GetXti(sheetIndex);
+                    names.Add((0x20, sheetIndex, "Print_Titles", PrintSettingsWriter.BuildPrintTitlesTokens(settings, xti)));
                 }
+            }
+
+            if (names.Count == 0)
+            {
+                return;
+            }
+
+            byte[] externals = PrintSettingsWriter.BuildXlsbExternalsBlock(xtiSheets);
+            sw.Write(externals);
+            foreach (var entry in names)
+            {
+                sw.Write(PrintSettingsWriter.BuildXlsbNameRecord(entry.Flags, entry.ScopeSheet, entry.Name, entry.Tokens));
             }
         }
 

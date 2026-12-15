@@ -61,6 +61,17 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Columns/rows outside the written data get their own `<col>`/`BrtColInfo`
   records. Verified in Excel COM (hidden rows/columns, row height, outline
   state) for `.xlsx` (in-memory and streamed sheet mode) and `.xlsb`.
+- Print settings in both writers: `PrintSettings` (orientation, paper size
+  by name or code, `PageMargins`, print area, repeating rows/columns,
+  fit-to-page width/height or scale, centering, header/footer, manual
+  row/column breaks) passed in `SheetOptions.PrintSettings`. XLSX writes
+  `pageSetUpPr`, `printOptions`, `pageMargins`, `pageSetup`, `headerFooter`,
+  `rowBreaks`, `colBreaks` and `_xlnm.Print_Area`/`_xlnm.Print_Titles`
+  defined names; XLSB writes the matching `BrtPrintOptions`/`BrtMargins`/
+  `BrtPageSetup`/header-footer/break records, the fit-to-page flag in
+  `BrtWsProp`, and the built-in print names with XTI formulas. AutoFilter
+  defined names now quote sheet names. Excel COM confirms identical page
+  setup in `.xlsx` and `.xlsb`.
 - Data validation rules (`DataValidation` on `SheetOptions.DataValidations`):
   list dropdowns (literal or range/formula), whole/decimal/date/time ranges,
   text length and custom formulas, with operators, prompts, error messages

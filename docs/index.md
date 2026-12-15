@@ -13,6 +13,7 @@
    - [Sheet options](#sheet-options)
    - [Excel tables](#excel-tables)
    - [Data validation](#data-validation)
+   - [Print settings](#print-settings)
    - [Formulas](#formulas)
    - [Rich text](#rich-text)
    - [Multi-sheet write](#multi-sheet-write)
@@ -399,6 +400,46 @@ and `less_than_or_equal`. Use `showDropDown: false` to hide the list arrow,
 `allowBlank` to accept empty cells, and `promptTitle`/`prompt` with
 `showInputMessage: true` (or `errorTitle`/`error` with
 `showErrorMessage: true`).
+
+### Print settings
+
+`PrintSettings` (passed in `SheetOptions.PrintSettings`) controls page setup
+for one worksheet in both `XlsxWriter` and `XlsbWriter`: orientation, paper
+size (a name such as `"A4"`/`"letter"` or an OOXML code), margins, print
+area, repeating title rows/columns, fit-to-page width/height or a percentage
+scale, centering, raw Excel header/footer codes and manual page breaks.
+
+```csharp
+using SpreadSheetTasks;
+
+var settings = new PrintSettings(
+    orientation: "landscape",
+    paperSize: "A4",
+    margins: new PageMargins(left: 0.5, right: 0.5, top: 0.75, bottom: 0.75),
+    printArea: "A1:D50",
+    repeatRows: "1:2",
+    repeatColumns: "A:A",
+    fitToWidth: 1,
+    fitToHeight: 0,
+    centerHorizontally: true,
+    header: "&LReport&RPage &P of &N",
+    footer: "&CDraft",
+    rowBreaks: [20],
+    colBreaks: [3]);
+
+// Works the same with XlsbWriter.
+using var writer = new XlsxWriter("print.xlsx");
+writer.AddSheet("Report");
+writer.WriteSheet(rows, new SheetOptions { PrintSettings = settings }, headers: false);
+```
+
+Print areas accept comma-separated ranges (`"A1:B2,D4:E5"`); repeating rows
+look like `"1:2"` and columns like `"A:B"`. Fit-to-page (`fitToWidth` /
+`fitToHeight`) cannot be combined with `scale` (10-400). Headers and footers
+may hold up to 255 characters and use Excel's `&L`/`&C`/`&R` codes. Leaving
+`PrintSettings` unset keeps the default margins and emits no page setup.
+Print area and titles become built-in `Print_Area`/`Print_Titles` workbook
+names, so Excel applies them when printing.
 
 ### Formulas
 

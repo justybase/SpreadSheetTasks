@@ -358,9 +358,11 @@ namespace SpreadSheetTasks
 
         private string BuildSheetPrXml()
         {
-            return _activeSheetOptions?.TabColorRgb is { } rgb
-                ? $"<sheetPr><tabColor rgb=\"{rgb}\"/></sheetPr>"
+            string content = _activeSheetOptions?.TabColorRgb is { } rgb
+                ? $"<tabColor rgb=\"{rgb}\"/>"
                 : string.Empty;
+            content += PrintSettingsWriter.BuildXlsxSheetPrExtra(_activeSheetOptions?.PrintSettings);
+            return content.Length > 0 ? $"<sheetPr>{content}</sheetPr>" : string.Empty;
         }
 
         private string BuildSheetViewsXml(bool doAutofilter)
@@ -737,6 +739,10 @@ namespace SpreadSheetTasks
         }
         private int WriteSheet(StreamWriter sheetWritter, int startingRow, int startingColumn, bool doAutofilter = false)
         {
+            if (_activeSheetOptions?.PrintSettings is { } printSettings && sheetCnt >= 0 && sheetCnt < _sheetList.Count)
+            {
+                _sheetPrintSettings[sheetCnt] = printSettings;
+            }
             _currentStartingColumn = startingColumn;
             if (doAutofilter)
             {
@@ -922,7 +928,7 @@ namespace SpreadSheetTasks
                 if (!TableRules.IsTableRange(_activeTables, startingColumn, filterFirstRow - 1, filterLastColumn, filterLastRow - 1))
                 {
                     (string name, string pathInArchive, string pathOnDisc, bool isHidden, string nameInArchive, int sheetId, string _) = this._sheetList[^1];
-                    this._sheetList[^1] = (name, pathInArchive, pathOnDisc, isHidden, nameInArchive, sheetId, $"{name}!${_letters[startingColumn]}${filterFirstRow}:${_letters[filterLastColumn]}${filterLastRow}");
+                    this._sheetList[^1] = (name, pathInArchive, pathOnDisc, isHidden, nameInArchive, sheetId, $"{PrintSettingsWriter.QuoteSheetName(name)}!${_letters[startingColumn]}${filterFirstRow}:${_letters[filterLastColumn]}${filterLastRow}");
 
                     sheetWritter.Write($"<autoFilter ref=\"{_letters[startingColumn]}{filterFirstRow}:{_letters[filterLastColumn]}{filterLastRow}\"/>");
                 }
@@ -942,7 +948,7 @@ namespace SpreadSheetTasks
                 MarkAborted();
                 throw;
             }
-            sheetWritter.Write("<pageMargins left=\"0.7\" right=\"0.7\" top=\"0.75\" bottom=\"0.75\" header=\"0.3\" footer=\"0.3\"/>");
+            sheetWritter.Write(PrintSettingsWriter.BuildXlsxSheetTailXml(_activeSheetOptions?.PrintSettings));
             sheetWritter.Write(BuildTablePartsXml());
             sheetWritter.Write("</worksheet>");
             _activeTables = null;
@@ -1768,17 +1774,44 @@ namespace SpreadSheetTasks
                 }
                 writer.Write("</sheets>");
 
+                var definedNames = new List<string>();
                 if (_autofilterIsOn)
                 {
-                    writer.Write("<definedNames>");
                     foreach (var item in this._sheetList)
                     {
                         if (!string.IsNullOrWhiteSpace(item.filterHeaderRange))
                         {
                             int localSheetId = item.sheetId - 1;
-                            string filterHeaderRange = item.filterHeaderRange;
-                            writer.Write($"<definedName name=\"{_filterDefinedName}\" localSheetId=\"{localSheetId}\" hidden=\"1\">{filterHeaderRange}</definedName>");
+                            definedNames.Add(
+                                $"<definedName name=\"{_filterDefinedName}\" localSheetId=\"{localSheetId}\" hidden=\"1\">" +
+                                $"{EscapeXmlText(item.filterHeaderRange)}</definedName>");
                         }
+                    }
+                }
+                foreach (int sheetIndex in _sheetPrintSettings.Keys.OrderBy(index => index))
+                {
+                    PrintSettings printSettings = _sheetPrintSettings[sheetIndex];
+                    string sheetName = _sheetList[sheetIndex].name;
+                    if (printSettings.PrintArea is not null)
+                    {
+                        definedNames.Add(
+                            $"<definedName name=\"_xlnm.Print_Area\" localSheetId=\"{sheetIndex}\">" +
+                            $"{EscapeXmlText(PrintSettingsWriter.PrintAreaName(sheetName, printSettings.PrintArea))}</definedName>");
+                    }
+                    string? titles = PrintSettingsWriter.PrintTitlesName(sheetName, printSettings);
+                    if (titles is not null)
+                    {
+                        definedNames.Add(
+                            $"<definedName name=\"_xlnm.Print_Titles\" localSheetId=\"{sheetIndex}\">" +
+                            $"{EscapeXmlText(titles)}</definedName>");
+                    }
+                }
+                if (definedNames.Count > 0)
+                {
+                    writer.Write("<definedNames>");
+                    foreach (string name in definedNames)
+                    {
+                        writer.Write(name);
                     }
                     writer.Write("</definedNames>");
                 }

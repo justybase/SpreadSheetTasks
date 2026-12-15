@@ -104,6 +104,14 @@ public sealed class SheetOptions
 
     /// <summary>Data validation rules (dropdown lists, input checks) written with the sheet.</summary>
     public IReadOnlyList<DataValidation>? DataValidations { get; init; }
+
+    /// <summary>
+    /// Print layout (page margins, paper/orientation, fit-to-page or scale,
+    /// header/footer, print area, repeating titles and manual page breaks).
+    /// Supported by both writers; print area and titles become built-in
+    /// workbook names.
+    /// </summary>
+    public PrintSettings? PrintSettings { get; init; }
 }
 
 /// <summary>Validated, format-independent form of <see cref="SheetOptions"/>.</summary>
@@ -119,6 +127,7 @@ internal sealed class ResolvedSheetOptions
     public OutlineIndex? ColumnOutline { get; init; }
     public required ExcelTable[] Tables { get; init; }
     public required DataValidation[] DataValidations { get; init; }
+    public PrintSettings? PrintSettings { get; init; }
     public (int XSplit, int YSplit, string TopLeftCell, string ActivePane)? Freeze { get; init; }
     public string? TabColorRgb { get; init; }
 
@@ -279,6 +288,7 @@ internal sealed class ResolvedSheetOptions
             ColumnOutline = columnOutline,
             Tables = tables,
             DataValidations = dataValidations,
+            PrintSettings = options.PrintSettings,
             Freeze = freeze,
             TabColorRgb = tabColor is null ? null : "FF" + tabColor,
         };
