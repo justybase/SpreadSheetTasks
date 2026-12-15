@@ -37,6 +37,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   writers refuse text over 32 767 UTF-16 code units (Excel's limit) with
   `ArgumentException` instead of writing it. Off by default for
   compatibility with the historical oversized-cell behaviour.
+- Full document properties via `ExcelWriter.DocumentProperties`
+  (`DocumentProperties`): title, subject, author, manager, company, category,
+  keywords, comments, status, timestamps, application name and typed custom
+  properties (`string`, `bool`, integers, floating point, dates) written to
+  `docProps/core.xml`, `app.xml` and `custom.xml` in both XLSX and XLSB.
+  Custom property names and value types are validated at assignment; the
+  legacy `DocPropertyProgramName`-only output is byte-for-byte unchanged.
 - `docs/parity.md`: a living feature-parity matrix against xlspy that tracks
   what is implemented, per format, and what is planned.
 

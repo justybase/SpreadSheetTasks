@@ -1480,10 +1480,14 @@ namespace SpreadSheetTasks
                     sw.Write(@"<Override PartName=""/xl/sharedStrings.bin"" ContentType=""application/vnd.ms-excel.sharedStrings""/>");
                 }
 
-                if (!String.IsNullOrWhiteSpace(DocPropertyProgramName))
+                if (HasDocumentProperties)
                 {
                     sw.Write("<Override PartName=\"/docProps/app.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.extended-properties+xml\"/>");
                     sw.Write("<Override PartName=\"/docProps/core.xml\" ContentType=\"application/vnd.openxmlformats-package.core-properties+xml\"/>");
+                }
+                if (HasCustomProperties)
+                {
+                    sw.Write("<Override PartName=\"/docProps/custom.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.custom-properties+xml\"/>");
                 }
                 sw.Write(@"</Types>");
             }
@@ -1516,7 +1520,7 @@ namespace SpreadSheetTasks
                 using var sw = new StreamWriter(str, Encoding.UTF8);
                 sw.WriteLine(@"<?xml version=""1.0"" encoding=""UTF-8"" standalone=""yes""?>");
                 sw.Write(@"<Relationships xmlns=""http://schemas.openxmlformats.org/package/2006/relationships"">");
-                if (!String.IsNullOrWhiteSpace(DocPropertyProgramName))
+                if (HasDocumentProperties)
                 {
                     sw.Write("<Relationship Id=\"rId2\" ");
                     sw.Write("Type=\"http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties\" ");
@@ -1525,11 +1529,17 @@ namespace SpreadSheetTasks
                     sw.Write("Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties\" ");
                     sw.Write("Target=\"docProps/app.xml\"/>");
                 }
+                if (HasCustomProperties)
+                {
+                    sw.Write("<Relationship Id=\"rId4\" ");
+                    sw.Write("Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/custom-properties\" ");
+                    sw.Write("Target=\"docProps/custom.xml\"/>");
+                }
                 sw.Write(@"<Relationship Id=""rId1"" Type=""http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"" Target=""xl/workbook.bin""/>");
                 sw.Write(@"</Relationships>");
             }
 
-            if (!String.IsNullOrWhiteSpace(DocPropertyProgramName))
+            if (HasDocumentProperties)
             {
                 var e2 = _excelArchiveFile.CreateEntry("docProps/app.xml");
                 using (var str = e2.Open())
@@ -1538,7 +1548,7 @@ namespace SpreadSheetTasks
                     sw.Write("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Properties ");
                     sw.Write("xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/extended-properties\" ");
                     sw.Write("xmlns:vt=\"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes\">");
-                    sw.Write($"<Application>{DocPropertyProgramName}</Application>");
+                    sw.Write($"<Application>{EscapeXmlText(EffectiveApplicationName ?? string.Empty)}</Application>");
                     sw.Write(@"<DocSecurity>0</DocSecurity>");
                     sw.Write(@"<ScaleCrop>false</ScaleCrop>");
                     sw.Write(@"<HeadingPairs><vt:vector size=""2"" baseType=""variant""><vt:variant><vt:lpstr>Worksheets</vt:lpstr></vt:variant>");
@@ -1551,7 +1561,9 @@ namespace SpreadSheetTasks
                     }
                     sw.Write($@"</vt:vector>");
                     sw.Write($@"</TitlesOfParts>");
-                    sw.Write(@"<Company></Company>");
+                    if (DocumentProperties?.Manager is { } manager)
+                        sw.Write($"<Manager>{EscapeXmlText(manager)}</Manager>");
+                    sw.Write($"<Company>{EscapeXmlText(DocumentProperties?.Company ?? string.Empty)}</Company>");
                     sw.Write(@"<LinksUpToDate>false</LinksUpToDate>");
                     sw.Write(@"<SharedDoc>false</SharedDoc>");
                     sw.Write(@"<HyperlinksChanged>false</HyperlinksChanged>");
@@ -1564,12 +1576,28 @@ namespace SpreadSheetTasks
                 {
                     using var coreSw = new StreamWriter(str, Encoding.UTF8);
                     coreSw.WriteLine($@"<?xml version=""1.0"" encoding=""UTF-8"" standalone=""yes""?>");
-                    coreSw.Write($@"<cp:coreProperties xmlns:cp=""http://schemas.openxmlformats.org/package/2006/metadata/core-properties"" xmlns:dc=""http://purl.org/dc/elements/1.1/"" xmlns:dcterms=""http://purl.org/dc/terms/"" xmlns:dcmitype=""http://purl.org/dc/dcmitype/"" xmlns:xsi=""http://www.w3.org/2001/XMLSchema-instance"">");
-                    coreSw.Write($@"<dc:creator>{DocPropertyProgramName} - used by {Environment.UserName}</dc:creator>");
-                    coreSw.Write($@"<cp:lastModifiedBy>{DocPropertyProgramName} - used by {Environment.UserName}</cp:lastModifiedBy>");
-                    coreSw.Write($@"<dcterms:created xsi:type=""dcterms:W3CDTF"">2015-06-05T18:19:34Z</dcterms:created>");
-                    coreSw.Write($@"<dcterms:modified xsi:type=""dcterms:W3CDTF"">2021-09-05T11:11:46Z</dcterms:modified>");
-                    coreSw.Write($@"</cp:coreProperties>");
+                    if (DocumentProperties is not null)
+                    {
+                        WriteCorePropertiesElement(coreSw);
+                    }
+                    else
+                    {
+                        // Legacy path: only the program name was set; keep the historical shape.
+                        coreSw.Write($@"<cp:coreProperties xmlns:cp=""http://schemas.openxmlformats.org/package/2006/metadata/core-properties"" xmlns:dc=""http://purl.org/dc/elements/1.1/"" xmlns:dcterms=""http://purl.org/dc/terms/"" xmlns:dcmitype=""http://purl.org/dc/dcmitype/"" xmlns:xsi=""http://www.w3.org/2001/XMLSchema-instance"">");
+                        coreSw.Write($@"<dc:creator>{DocPropertyProgramName} - used by {Environment.UserName}</dc:creator>");
+                        coreSw.Write($@"<cp:lastModifiedBy>{DocPropertyProgramName} - used by {Environment.UserName}</cp:lastModifiedBy>");
+                        coreSw.Write($@"<dcterms:created xsi:type=""dcterms:W3CDTF"">2015-06-05T18:19:34Z</dcterms:created>");
+                        coreSw.Write($@"<dcterms:modified xsi:type=""dcterms:W3CDTF"">2021-09-05T11:11:46Z</dcterms:modified>");
+                        coreSw.Write($@"</cp:coreProperties>");
+                    }
+                }
+
+                if (HasCustomProperties)
+                {
+                    newEntry = _excelArchiveFile.CreateEntry($"docProps/custom.xml");
+                    using var str = newEntry.Open();
+                    using var customSw = new StreamWriter(str, Encoding.UTF8);
+                    WriteCustomPropertiesPart(customSw);
                 }
             }
 

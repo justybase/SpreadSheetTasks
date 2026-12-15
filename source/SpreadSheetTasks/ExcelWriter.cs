@@ -273,6 +273,121 @@ namespace SpreadSheetTasks
         /// </summary>
         public string? DocPropertyProgramName { get; set; }
 
+        private DocumentProperties? _documentProperties;
+
+        /// <summary>
+        /// Full document properties (title, author, company, custom properties, …).
+        /// When set, the docProps parts are written even without
+        /// <see cref="DocPropertyProgramName"/>; values here win over the legacy
+        /// program name where both describe the same field.
+        /// </summary>
+        public DocumentProperties? DocumentProperties
+        {
+            get => _documentProperties;
+            set
+            {
+                value?.Validate();
+                _documentProperties = value;
+            }
+        }
+
+        internal bool HasDocumentProperties =>
+            _documentProperties is not null || !string.IsNullOrWhiteSpace(DocPropertyProgramName);
+
+        internal bool HasCustomProperties => _documentProperties?.Custom is { Count: > 0 };
+
+        internal string? EffectiveApplicationName =>
+            _documentProperties is null
+                ? DocPropertyProgramName
+                : _documentProperties.Application
+                    ?? (string.IsNullOrWhiteSpace(DocPropertyProgramName) ? "Microsoft Excel" : DocPropertyProgramName);
+
+        internal static string EscapeXmlText(string value) => value
+            .Replace("&", "&amp;")
+            .Replace("<", "&lt;")
+            .Replace(">", "&gt;");
+
+        internal static string EscapeXmlAttributeValue(string value) => EscapeXmlText(value).Replace("\"", "&quot;");
+
+        internal static string FormatW3CDtf(DateTime value)
+        {
+            DateTime utc = value.Kind == DateTimeKind.Local ? value.ToUniversalTime() : value;
+            return utc.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
+        }
+
+        /// <summary>Writes the core-properties root element for <see cref="DocumentProperties"/>.</summary>
+        internal void WriteCorePropertiesElement(TextWriter writer)
+        {
+            var props = _documentProperties!;
+            DateTime created = props.Created ?? DateTime.UtcNow;
+            DateTime modified = props.Modified ?? created;
+            string? creator = props.Author ?? EffectiveApplicationName;
+
+            writer.Write("<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" "
+                + "xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:dcterms=\"http://purl.org/dc/terms/\" "
+                + "xmlns:dcmitype=\"http://purl.org/dc/dcmitype/\" "
+                + "xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">");
+            if (props.Category is not null) writer.Write($"<cp:category>{EscapeXmlText(props.Category)}</cp:category>");
+            if (props.Status is not null) writer.Write($"<cp:contentStatus>{EscapeXmlText(props.Status)}</cp:contentStatus>");
+            writer.Write($"<dcterms:created xsi:type=\"dcterms:W3CDTF\">{FormatW3CDtf(created)}</dcterms:created>");
+            if (creator is not null) writer.Write($"<dc:creator>{EscapeXmlText(creator)}</dc:creator>");
+            if (props.Comments is not null) writer.Write($"<dc:description>{EscapeXmlText(props.Comments)}</dc:description>");
+            if (props.Keywords is not null) writer.Write($"<cp:keywords>{EscapeXmlText(props.Keywords)}</cp:keywords>");
+            if (creator is not null) writer.Write($"<cp:lastModifiedBy>{EscapeXmlText(creator)}</cp:lastModifiedBy>");
+            writer.Write($"<dcterms:modified xsi:type=\"dcterms:W3CDTF\">{FormatW3CDtf(modified)}</dcterms:modified>");
+            if (props.Subject is not null) writer.Write($"<dc:subject>{EscapeXmlText(props.Subject)}</dc:subject>");
+            if (props.Title is not null) writer.Write($"<dc:title>{EscapeXmlText(props.Title)}</dc:title>");
+            writer.Write("</cp:coreProperties>");
+        }
+
+        /// <summary>Writes the complete <c>docProps/custom.xml</c> part (declaration included).</summary>
+        internal void WriteCustomPropertiesPart(TextWriter writer)
+        {
+            writer.Write("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+                + "<Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/custom-properties\" "
+                + "xmlns:vt=\"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes\">");
+            int pid = 2;
+            foreach (var (name, value) in _documentProperties!.Custom!)
+            {
+                // D5CDD505 is Office's UserDefinedProperties format id.
+                writer.Write($"<property fmtid=\"{{D5CDD505-2E9C-101B-9397-08002B2CF9AE}}\" pid=\"{pid.ToString(CultureInfo.InvariantCulture)}\" name=\"{EscapeXmlAttributeValue(name)}\">");
+                pid++;
+                switch (value)
+                {
+                    case string text:
+                        writer.Write($"<vt:lpwstr>{EscapeXmlText(text)}</vt:lpwstr>");
+                        break;
+                    case bool flag:
+                        writer.Write(flag ? "<vt:bool>true</vt:bool>" : "<vt:bool>false</vt:bool>");
+                        break;
+                    case sbyte or byte or short or ushort or int or uint:
+                        writer.Write($"<vt:i4>{Convert.ToInt64(value, CultureInfo.InvariantCulture).ToString(CultureInfo.InvariantCulture)}</vt:i4>");
+                        break;
+                    case long or ulong:
+                        long wide = Convert.ToInt64(value, CultureInfo.InvariantCulture);
+                        writer.Write(wide is >= int.MinValue and <= int.MaxValue
+                            ? $"<vt:i4>{wide.ToString(CultureInfo.InvariantCulture)}</vt:i4>"
+                            : $"<vt:i8>{wide.ToString(CultureInfo.InvariantCulture)}</vt:i8>");
+                        break;
+                    case float or double or decimal:
+                        writer.Write($"<vt:r8>{Convert.ToDouble(value, CultureInfo.InvariantCulture).ToString("R", CultureInfo.InvariantCulture)}</vt:r8>");
+                        break;
+                    case DateTime dateTime:
+                        writer.Write($"<vt:filetime>{FormatW3CDtf(dateTime)}</vt:filetime>");
+                        break;
+                    case DateTimeOffset dateOffset:
+                        writer.Write($"<vt:filetime>{FormatW3CDtf(dateOffset.UtcDateTime)}</vt:filetime>");
+                        break;
+                    default:
+                        throw new ArgumentException($"Custom document property '{name}' has unsupported type '{value?.GetType().Name}'.", nameof(value));
+                }
+
+                writer.Write("</property>");
+            }
+
+            writer.Write("</Properties>");
+        }
+
         /// <summary>
         /// Obsolete. Use <see cref="DocPropertyProgramName"/> instead.
         /// </summary>

@@ -77,7 +77,7 @@ Status levels:
 | Threaded comments | L0 | L0 | Planned (Faza 2). |
 | Defined names (writer CRUD) | L0 | L0 | Only the internal AutoFilter name is emitted today. Planned (Faza 2). |
 | Sheet / workbook protection | L0 | L0 | Planned (Faza 2/3). |
-| Document properties beyond program name | L1 | L1 | `DocPropertyProgramName` only; full set + custom planned (Faza 1). |
+| Document properties beyond program name | L1 | L1 | Implemented (Faza 1): `DocumentProperties` writes title, subject, author, manager, company, category, keywords, comments, status, timestamps, application override and typed custom properties (`docProps/core.xml`, `app.xml`, `custom.xml`) in XLSX and XLSB. Legacy `DocPropertyProgramName` path unchanged. |
 | VBA project embed (new `.xlsm`) | L0 | n/a | Planned (Faza 3). |
 
 ## Updating existing workbooks

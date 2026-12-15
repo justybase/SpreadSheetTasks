@@ -529,6 +529,12 @@ using (var writer = new XlsxWriter("events_demo.xlsx"))
 
 ### Document properties
 
+For full metadata (File → Info and Advanced Properties → Custom in Excel),
+assign `DocumentProperties` in XLSX or XLSB. Text fields, `Created`/`Modified`
+timestamps and custom properties (string, bool, integer, floating point,
+`DateTime`/`DateTimeOffset`) are written to `docProps/core.xml`, `app.xml` and
+`custom.xml`. Names and value types are validated at assignment.
+
 ```csharp
 using SpreadSheetTasks;
 using System.Data;
@@ -537,6 +543,34 @@ var dt = new DataTable();
 dt.Columns.Add("Col1", typeof(string));
 dt.Rows.Add("Data");
 
+using (var writer = ExcelWriter.CreateWriter("docprop.xlsx"))
+{
+    writer.DocPropertyProgramName = "MyApplication";
+    writer.DocumentProperties = new DocumentProperties
+    {
+        Title = "Quarterly report",
+        Author = "Finance team",
+        Manager = "CFO",
+        Company = "ACME",
+        Created = new DateTime(2024, 10, 1, 12, 0, 0, DateTimeKind.Utc),
+        Custom = new Dictionary<string, object?>
+        {
+            ["Project"] = "Alpha",
+            ["Revision"] = 3,
+            ["Approved"] = true,
+        },
+    };
+    writer.AddSheet("Sheet1");
+    writer.WriteSheet(dt.CreateDataReader());
+}
+```
+
+`DocumentProperties.Application` overrides `DocPropertyProgramName` as the
+`app.xml` application name (and defaults to `"Microsoft Excel"` when only
+`DocumentProperties` is set). For the minimal legacy metadata, keep setting
+just `DocPropertyProgramName`:
+
+```csharp
 using (var writer = ExcelWriter.CreateWriter("docprop.xlsx"))
 {
     writer.DocPropertyProgramName = "MyApplication";

@@ -1370,10 +1370,14 @@ namespace SpreadSheetTasks
                 writer.Write("xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">");
                 writer.Write("<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>");
                 writer.Write("<Default Extension=\"xml\" ContentType=\"application/xml\"/>");
-                if (!String.IsNullOrWhiteSpace(DocPropertyProgramName))
+                if (HasDocumentProperties)
                 {
                     writer.Write("<Override PartName=\"/docProps/app.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.extended-properties+xml\"/>");
                     writer.Write("<Override PartName=\"/docProps/core.xml\" ContentType=\"application/vnd.openxmlformats-package.core-properties+xml\"/>");
+                }
+                if (HasCustomProperties)
+                {
+                    writer.Write("<Override PartName=\"/docProps/custom.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.custom-properties+xml\"/>");
                 }
                 writer.Write("<Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>");
                 //if (UseDocPropsAndTheme)
@@ -1393,14 +1397,14 @@ namespace SpreadSheetTasks
                 writer.Write("</Types>");
             }
 
-            if (!String.IsNullOrWhiteSpace(DocPropertyProgramName))
+            if (HasDocumentProperties)
             {
                 var e2 = _excelArchiveFile.CreateEntry("docProps/app.xml");
                 using var writer = new FormattingStreamWriter(e2.Open(), CultureInfo.InvariantCulture.NumberFormat);
                 writer.Write("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Properties ");
                 writer.Write("xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/extended-properties\" ");
                 writer.Write("xmlns:vt=\"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes\"><Application");
-                writer.Write($">{DocPropertyProgramName}</Application><DocSecurity>0</DocSecurity><ScaleCrop>false</ScaleCrop><HeadingPairs");
+                writer.Write($">{EscapeXmlText(EffectiveApplicationName ?? string.Empty)}</Application><DocSecurity>0</DocSecurity><ScaleCrop>false</ScaleCrop><HeadingPairs");
                 writer.Write("><vt:vector size=\"2\" baseType=\"variant\"><vt:variant><vt:lpstr>Worksheets</vt:lpstr></vt:variant><vt");
                 writer.Write($":variant><vt:i4>{_sheetList.Count}</vt:i4></vt:variant></vt:vector></HeadingPairs>");
                 writer.Write("<TitlesOfParts>");
@@ -1412,7 +1416,9 @@ namespace SpreadSheetTasks
                 }
                 writer.Write("</vt:vector>");
                 writer.Write("</TitlesOfParts>");
-                writer.Write("<Company></Company><LinksUpToDate>false</LinksUpToDate");
+                if (DocumentProperties?.Manager is { } manager)
+                    writer.Write($"<Manager>{EscapeXmlText(manager)}</Manager>");
+                writer.Write($"<Company>{EscapeXmlText(DocumentProperties?.Company ?? string.Empty)}</Company><LinksUpToDate>false</LinksUpToDate");
                 writer.Write("><SharedDoc>false</SharedDoc><HyperlinksChanged>false</HyperlinksChanged><AppVersion>12.0000");
                 writer.Write("</AppVersion></Properties>");
             }
@@ -1479,7 +1485,7 @@ namespace SpreadSheetTasks
                 writer.Write("Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" ");
                 writer.Write("Target=\"xl/workbook.xml\"/>");
 
-                if (!String.IsNullOrWhiteSpace(DocPropertyProgramName))
+                if (HasDocumentProperties)
                 {
                     writer.Write("<Relationship Id=\"rId2\" ");
                     writer.Write("Type=\"http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties\" ");
@@ -1488,23 +1494,44 @@ namespace SpreadSheetTasks
                     writer.Write("Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties\" ");
                     writer.Write("Target=\"docProps/app.xml\"/>");
                 }
+                if (HasCustomProperties)
+                {
+                    writer.Write("<Relationship Id=\"rId4\" ");
+                    writer.Write("Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/custom-properties\" ");
+                    writer.Write("Target=\"docProps/custom.xml\"/>");
+                }
                 writer.Write("</Relationships>");
             }
 
-            if (!String.IsNullOrWhiteSpace(DocPropertyProgramName))
+            if (HasDocumentProperties)
             {
                 var e6 = _excelArchiveFile.CreateEntry("docProps/core.xml");
-                string stringNow = DateTime.Now.ToString("yyyy-MM-ddTHH:mm:ssZ");
-
                 using var writer = new FormattingStreamWriter(e6.Open(), CultureInfo.InvariantCulture.NumberFormat);
-                writer.Write("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><cp:coreProperties ");
-                writer.Write("xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" ");
-                writer.Write("xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:dcterms=\"http://purl.org/dc/terms/\" ");
-                writer.Write("xmlns:dcmitype=\"http://purl.org/dc/dcmitype/\" ");
-                writer.Write($"xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><dc:creator>{DocPropertyProgramName}</dc:creator>");
-                writer.Write($"<cp:lastModifiedBy>{DocPropertyProgramName}</cp:lastModifiedBy>");
-                writer.Write($"<dcterms:created xsi:type=\"dcterms:W3CDTF\">{stringNow}</dcterms:created><dcterms:modified ");
-                writer.Write($"xsi:type=\"dcterms:W3CDTF\">{stringNow}</dcterms:modified></cp:coreProperties>");
+                writer.Write("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>");
+                if (DocumentProperties is not null)
+                {
+                    WriteCorePropertiesElement(writer);
+                }
+                else
+                {
+                    // Legacy path: only the program name was set; keep the byte-for-byte shape.
+                    string stringNow = DateTime.Now.ToString("yyyy-MM-ddTHH:mm:ssZ");
+                    writer.Write("<cp:coreProperties ");
+                    writer.Write("xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" ");
+                    writer.Write("xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:dcterms=\"http://purl.org/dc/terms/\" ");
+                    writer.Write("xmlns:dcmitype=\"http://purl.org/dc/dcmitype/\" ");
+                    writer.Write($"xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><dc:creator>{DocPropertyProgramName}</dc:creator>");
+                    writer.Write($"<cp:lastModifiedBy>{DocPropertyProgramName}</cp:lastModifiedBy>");
+                    writer.Write($"<dcterms:created xsi:type=\"dcterms:W3CDTF\">{stringNow}</dcterms:created><dcterms:modified ");
+                    writer.Write($"xsi:type=\"dcterms:W3CDTF\">{stringNow}</dcterms:modified></cp:coreProperties>");
+                }
+            }
+
+            if (HasCustomProperties)
+            {
+                var e8 = _excelArchiveFile.CreateEntry("docProps/custom.xml");
+                using var writer = new FormattingStreamWriter(e8.Open(), CultureInfo.InvariantCulture.NumberFormat);
+                WriteCustomPropertiesPart(writer);
             }
 
             var e7 = _excelArchiveFile.CreateEntry("xl/styles.xml");
