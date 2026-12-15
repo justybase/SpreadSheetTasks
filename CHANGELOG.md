@@ -8,6 +8,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- XLSM read/update in the XML pipeline: the reader opens `.xlsm` workbooks,
+  and `XlsxUpdater` accepts `.xlsx`/`.xlsm`, preserving `xl/vbaProject.bin`
+  byte-for-byte together with its content type, workbook relationship and the
+  macro-enabled workbook content type. Saving a VBA-bearing package as `.xlsx`
+  is refused instead of silently stripping its macros (empty macro-enabled
+  workbooks without a VBA part save to either extension).
 - Formulas and defined-name CRUD in the XLSB updater (`XlsbUpdater`): replacement
   rows may contain scalar and legacy array `Formula` values, compiled against a
   BIFF12 formula context seeded from the existing workbook (defined names,

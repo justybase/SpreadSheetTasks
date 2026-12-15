@@ -132,6 +132,17 @@ internal sealed class UpdaterPackage : IDisposable
         }
     }
 
+    internal static void EnsureExtensionAny(string path, string apiName, params string[] expectedExtensions)
+    {
+        string actualExtension = Path.GetExtension(path);
+        if (!expectedExtensions.Any(expected =>
+            string.Equals(actualExtension, expected, StringComparison.OrdinalIgnoreCase)))
+        {
+            throw new NotSupportedException(
+                $"{apiName} supports only '{string.Join("' or '", expectedExtensions)}' files; received '{actualExtension}'.");
+        }
+    }
+
     internal IReadOnlyList<string> PartNames
     {
         get

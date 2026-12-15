@@ -54,14 +54,14 @@ public sealed class XlsxUpdater : IDisposable
     private bool _uses1904DateSystem;
     private bool _disposed;
 
-    /// <summary>Opens an existing XLSX file for in-memory updates.</summary>
+    /// <summary>Opens an existing XLSX or macro-enabled XLSM file for in-memory updates (a contained VBA project is preserved byte-for-byte).</summary>
     public XlsxUpdater(string inputPath)
     {
         ArgumentNullException.ThrowIfNull(inputPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(inputPath);
 
         _sourcePath = Path.GetFullPath(inputPath);
-        UpdaterPackage.EnsureExtension(_sourcePath, ".xlsx", nameof(XlsxUpdater));
+        UpdaterPackage.EnsureExtensionAny(_sourcePath, nameof(XlsxUpdater), ".xlsx", ".xlsm");
         _package = UpdaterPackage.Load(_sourcePath);
 
         if (_package.Contains("xl/workbook.bin"))
@@ -141,8 +141,26 @@ public sealed class XlsxUpdater : IDisposable
     {
         ThrowIfDisposed();
         if (outputPath is not null)
-            UpdaterPackage.EnsureExtension(Path.GetFullPath(outputPath), ".xlsx", nameof(XlsxUpdater));
+        {
+            string fullOutputPath = Path.GetFullPath(outputPath);
+            UpdaterPackage.EnsureExtensionAny(fullOutputPath, nameof(XlsxUpdater), ".xlsx", ".xlsm");
+            EnsureMacroExtensionMatches(fullOutputPath);
+        }
         _package.Save(outputPath);
+    }
+
+    private void EnsureMacroExtensionMatches(string outputPath)
+    {
+        // Saving a VBA-bearing package as .xlsx would silently strip its
+        // macros in Excel; an empty macro-enabled workbook (Excel-native
+        // .xlsm without a vbaProject part) may save to either extension.
+        bool hasVbaProject = _package.Contains("xl/vbaProject.bin");
+        string extension = Path.GetExtension(outputPath);
+        if (hasVbaProject && !string.Equals(extension, ".xlsm", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new NotSupportedException(
+                $"XlsxUpdater: a workbook with a VBA project must be saved as '.xlsm'; received '{extension}'.");
+        }
     }
 
     /// <summary>Returns the updated workbook as a complete ZIP package.</summary>

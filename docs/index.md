@@ -1370,8 +1370,10 @@ using (var writer = ExcelWriter.CreateWriter("data.xlsx"))
 
 `XlsxUpdater` and `XlsbUpdater` replace the contents of one existing worksheet
 without rebuilding the workbook. Other worksheets and package parts remain
-untouched. The API is intentionally limited to `.xlsx` and `.xlsb`, which are
-the two formats supported by this library.
+untouched. The API is intentionally limited to `.xlsx`, `.xlsm` and `.xlsb`.
+`XlsxUpdater` also opens macro-enabled `.xlsm` workbooks: `xl/vbaProject.bin`
+and its content type/relationship are preserved byte-for-byte, and saving a
+VBA-bearing package as `.xlsx` is refused (it would strip the macros in Excel).
 
 ```csharp
 using SpreadSheetTasks;

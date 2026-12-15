@@ -28,7 +28,7 @@ Status levels:
 | Number formats (`F.*`, custom strings) | L4 | L4 | Constant sets already match xlspy's. |
 | 1904 date system | L4 | L4 | Honoured on read and write paths that carry dates. |
 | Strict Open XML read | L0 | n/a | Planned (Faza 4): read support, edits refused. |
-| XLSM read / update (preserve VBA) | L0 | n/a | Planned (Faza 3): same XML updater, `vbaProject.bin` copied byte-for-byte. |
+| XLSM read / update (preserve VBA) | L1 | n/a | Reader opens `.xlsm` through the XLSX path; `XlsxUpdater` accepts `.xlsx`/`.xlsm` and preserves `xl/vbaProject.bin` byte-for-byte with its content type, workbook relationship and the macro-enabled workbook content type untouched, refusing to save a VBA-bearing package as `.xlsx`. Creating macro-enabled workbooks by embedding a VBA project (`AddVbaProject`) remains planned. |
 | Remote (`scheme://`) locations | L0 | L0 | Planned (Faza 4): handler abstraction, core stays dependency-free; `Stream` already supported. |
 
 ## Styles and sheet layout

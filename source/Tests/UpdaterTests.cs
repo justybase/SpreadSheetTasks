@@ -615,6 +615,150 @@ public class UpdaterTests
         }
     }
 
+    private static string CreateXlsmBase(byte[]? vbaProjectBytes)
+    {
+        string xlsxPath = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsx");
+        string xlsmPath = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsm");
+        try
+        {
+            using (var writer = new XlsxWriter(xlsxPath))
+            {
+                writer.AddSheet("Data");
+                writer.WriteSheet(new object?[][] { [10, 20], [3, 4] }, headers: false);
+            }
+
+            using (var archive = ZipFile.Open(xlsxPath, ZipArchiveMode.Update))
+            {
+                // [Content_Types].xml: macro-enabled main type (+ vbaProject default).
+                var typesEntry = archive.GetEntry("[Content_Types].xml")!;
+                string typesXml;
+                using (var reader = new StreamReader(typesEntry.Open()))
+                    typesXml = reader.ReadToEnd();
+                typesXml = typesXml.Replace(
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
+                    "application/vnd.ms-excel.sheet.macroEnabled.main+xml", StringComparison.Ordinal);
+                if (vbaProjectBytes is not null)
+                {
+                    typesXml = typesXml.Replace(
+                        "</Types>",
+                        "<Default Extension=\"bin\" ContentType=\"application/vnd.ms-excel.vbaProject\"/></Types>",
+                        StringComparison.Ordinal);
+                }
+                typesEntry.Delete();
+                using (var stream = archive.CreateEntry("[Content_Types].xml").Open())
+                using (var writer = new StreamWriter(stream))
+                    writer.Write(typesXml);
+
+                if (vbaProjectBytes is not null)
+                {
+                    // Workbook relationships: append the vbaProject relationship.
+                    var relsEntry = archive.GetEntry("xl/_rels/workbook.xml.rels")!;
+                    string relsXml;
+                    using (var reader = new StreamReader(relsEntry.Open()))
+                        relsXml = reader.ReadToEnd();
+                    int nextRid = 1;
+                    var ridMatches = System.Text.RegularExpressions.Regex.Matches(relsXml, "Id=\"rId(\\d+)\"");
+                    foreach (System.Text.RegularExpressions.Match match in ridMatches)
+                        nextRid = Math.Max(nextRid, int.Parse(match.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture) + 1);
+                    relsXml = relsXml.Replace(
+                        "</Relationships>",
+                        $"<Relationship Id=\"rId{nextRid}\" Type=\"http://schemas.microsoft.com/office/2006/relationships/vbaProject\" Target=\"vbaProject.bin\"/></Relationships>",
+                        StringComparison.Ordinal);
+                    relsEntry.Delete();
+                    using (var stream = archive.CreateEntry("xl/_rels/workbook.xml.rels").Open())
+                    using (var writer = new StreamWriter(stream))
+                        writer.Write(relsXml);
+
+                    using var vbaStream = archive.CreateEntry("xl/vbaProject.bin").Open();
+                    vbaStream.Write(vbaProjectBytes, 0, vbaProjectBytes.Length);
+                }
+            }
+
+            File.Move(xlsxPath, xlsmPath, overwrite: true);
+            return xlsmPath;
+        }
+        catch
+        {
+            DeleteIfExists(xlsxPath);
+            DeleteIfExists(xlsmPath);
+            throw;
+        }
+    }
+
+    [Fact]
+    public void XlsxUpdater_Xlsm_PreservesVbaProjectByteForByte()
+    {
+        byte[] vbaBytes = System.Text.Encoding.UTF8.GetBytes("FAKE-VBA-PROJECT-BYTES").Concat(new byte[] { 0, 1, 2, 3 }).ToArray();
+        string source = CreateXlsmBase(vbaBytes);
+        string xlsxOutput = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsx");
+        string xlsmOutput = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsm");
+        try
+        {
+            // The reader opens .xlsm workbooks like .xlsx ones.
+            using (var reader = new XlsxOrXlsbReadOrEdit())
+            {
+                reader.Open(source);
+                var before = reader.GetRowsOfSheet("Data").ToList();
+                Assert.Equal(10L, before[0][0]);
+                Assert.Equal(4L, before[1][1]);
+            }
+
+            using (var updater = new XlsxUpdater(source))
+            {
+                updater.ReplaceSheetData("Data", new object?[][] { [10, 20], [30, 40] });
+                // A VBA-bearing package must not be saved as .xlsx.
+                Assert.Throws<NotSupportedException>(() => updater.Save(xlsxOutput));
+                updater.Save(xlsmOutput);
+            }
+
+            Assert.Equal(vbaBytes, ReadPart(xlsmOutput, "xl/vbaProject.bin"));
+            string types = System.Text.Encoding.UTF8.GetString(ReadPart(xlsmOutput, "[Content_Types].xml"));
+            Assert.Contains("application/vnd.ms-excel.sheet.macroEnabled.main+xml", types);
+            Assert.Contains("application/vnd.ms-excel.vbaProject", types);
+            string rels = System.Text.Encoding.UTF8.GetString(ReadPart(xlsmOutput, "xl/_rels/workbook.xml.rels"));
+            Assert.Contains("relationships/vbaProject", rels);
+            Assert.Contains("Target=\"vbaProject.bin\"", rels);
+
+            using var updatedReader = new XlsxOrXlsbReadOrEdit();
+            updatedReader.Open(xlsmOutput);
+            var rows = updatedReader.GetRowsOfSheet("Data").ToList();
+            Assert.Equal(30L, rows[1][0]);
+            Assert.Equal(40L, rows[1][1]);
+        }
+        finally
+        {
+            DeleteIfExists(source);
+            DeleteIfExists(xlsxOutput);
+            DeleteIfExists(xlsmOutput);
+        }
+    }
+
+    [Fact]
+    public void XlsxUpdater_XlsmWithoutVbaPart_SavesAsXlsmAndXlsx()
+    {
+        string source = CreateXlsmBase(null);
+        string xlsmOutput = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsm");
+        string xlsxOutput = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsx");
+        try
+        {
+            using (var updater = new XlsxUpdater(source))
+            {
+                Assert.Equal(["Data"], updater.GetSheetNames());
+                updater.ReplaceSheetData("Data", new object?[][] { [1, 2] });
+                updater.Save(xlsmOutput);
+                updater.Save(xlsxOutput);
+            }
+            Assert.Contains("macroEnabled",
+                System.Text.Encoding.UTF8.GetString(ReadPart(xlsmOutput, "[Content_Types].xml")));
+        }
+        finally
+        {
+            DeleteIfExists(source);
+            DeleteIfExists(xlsmOutput);
+            DeleteIfExists(xlsxOutput);
+        }
+    }
+
     private static byte[] ReadPart(string path, string partName)
     {
         using var archive = ZipFile.OpenRead(path);
