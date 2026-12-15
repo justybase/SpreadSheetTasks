@@ -1352,18 +1352,18 @@ namespace SpreadSheetTasks
                 if (arr[l - 1] != null)
                 {
                     var itm = arr[l - 1];
-                    int lenn = 0;
+                    double width;
                     if (itm is Memory<byte> mem)
                     {
-                        lenn = mem.Length;
+                        width = 1.25 * mem.Length + 2;
                     }
                     else
                     {
-                        lenn = arr[l - 1].ToString().Length;
+                        width = TextWidths.MeasureValue(itm, bold: false);
                     }
-                    if (_colWidthsArray[l - 1] < 1.25 * lenn + 2)
+                    if (_colWidthsArray[l - 1] < width)
                     {
-                        _colWidthsArray[l - 1] = 1.25 * lenn + 2;
+                        _colWidthsArray[l - 1] = width;
                     }
                 }
             }

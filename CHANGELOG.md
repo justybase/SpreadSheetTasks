@@ -8,6 +8,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Excel-accurate automatic column widths: measured with embedded Calibri 11
+  pixel advances (regular/bold) instead of the `1.25·len + 2` heuristic,
+  including AutoFit margin/spare pixel, cell padding, the autofilter button
+  allowance, General-format number room and longest-locale date/boolean
+  renderings. Stored widths match xlspy.
 - Editable Workbook model (`Workbook.Load`, `Worksheet`): sheets loaded by
   absolute coordinate, A1 get/set (`sheet["B2"]`, null clears, `Formula`
   supported), `GetValues()`/`MaxRow`/`MaxColumn`, and `Save()`/`Save(path)`

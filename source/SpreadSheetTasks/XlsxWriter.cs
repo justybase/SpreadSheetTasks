@@ -128,7 +128,7 @@ namespace SpreadSheetTasks
         private readonly Dictionary<DifferentialStyle, int> _dxfIndex = new();
 
         private const double _dateTimeWidth = 16.0;
-        private const double _dateWidth = 10.140625;
+        private const double _dateWidth = 10.86;
 
         /// <summary>cellXfs index for date style (yyyy-mm-dd style numFmtId 14).</summary>
         internal const int XfStyleDate = 1;
@@ -1530,8 +1530,8 @@ namespace SpreadSheetTasks
                     var rdr = _dataColReader._dataReader;
                     for (int l = 1; l <= ColumnCount; l++)
                     {
-                        int lenn = rdr.GetName(l - 1).Length + (doAutofilter ?2:0);
-                        double tempWidth = 1.25 * lenn + 2;
+                        double tempWidth = TextWidths.MeasureColumnWidth(
+                            rdr.GetName(l - 1), bold: true, extraPixels: doAutofilter ? 16 : 0);
                         if (tempWidth > _MAX_WIDTH)
                         {
                             tempWidth = _MAX_WIDTH;
@@ -2092,9 +2092,11 @@ namespace SpreadSheetTasks
 
                     if (!_inMemoryMode)
                     {
-                        if (_colWidthsArray[column] < stringValue.Length * 1.25 + 2.0)
+                        bool bold = boldedStyle || (cellStyle is not null && StyleResolver.ResolveFont(cellStyle)?.Bold == true);
+                        double width = TextWidths.MeasureColumnWidth(stringValue, bold);
+                        if (_colWidthsArray[column] < width)
                         {
-                            _colWidthsArray[column] = stringValue.Length * 1.25 + 2.0;
+                            _colWidthsArray[column] = width;
                         }
                     }
 
@@ -2356,7 +2358,7 @@ namespace SpreadSheetTasks
             ValidateCellText(plainText);
             if (!_inMemoryMode && _colWidthsArray is not null)
             {
-                double width = plainText.Length * 1.25 + 2.0;
+                double width = TextWidths.MeasureColumnWidth(plainText, bold: false);
                 if (_colWidthsArray[column] < width)
                 {
                     _colWidthsArray[column] = width;

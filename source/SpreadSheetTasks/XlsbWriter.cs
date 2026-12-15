@@ -521,8 +521,8 @@ namespace SpreadSheetTasks
             var rdr = _dataColReader._dataReader ?? throw new InvalidOperationException("No IDataReader available. This overload requires an IDataReader source.");
             for (int l = 1; l <= _columnCount; l++)
             {
-                int lenn = rdr.GetName(l - 1).Length + (doAutofilter?2:0);
-                double tempWidth = 1.25 * lenn + 2;
+                double tempWidth = TextWidths.MeasureColumnWidth(
+                    rdr.GetName(l - 1), bold: true, extraPixels: doAutofilter ? 16 : 0);
                 if (tempWidth > _MAX_WIDTH)
                 {
                     tempWidth = _MAX_WIDTH;
@@ -2686,7 +2686,8 @@ namespace SpreadSheetTasks
                 if (column < 0 || column >= 16_384)
                     continue;
                 double width;
-                if (TryGetFixedColumnWidth(column, out double fixedWidth))
+                bool hasFixedWidth = TryGetFixedColumnWidth(column, out double fixedWidth);
+                if (hasFixedWidth)
                 {
                     width = fixedWidth;
                 }

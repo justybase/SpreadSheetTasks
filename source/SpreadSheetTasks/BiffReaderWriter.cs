@@ -1280,11 +1280,8 @@ namespace SpreadSheetTasks
 
             for (int j = 0; j < m; j++)
             {
-                double valTemp = 1.25 * _dataTable.Columns[j].ToString().Length + 2;
-                if (doAutofilter)
-                {
-                    valTemp += 2;
-                }
+                double valTemp = TextWidths.MeasureColumnWidth(
+                    _dataTable.Columns[j].ToString(), bold: true, extraPixels: doAutofilter ? 16 : 0);
 
                 if (valTemp > maxWidth)
                 {
@@ -1301,7 +1298,7 @@ namespace SpreadSheetTasks
             {
                 for (int j = 0; j < m; j++)
                 {
-                    double valTemp = 1.25 * _dataTable.Rows[i][j].ToString().Length + 2;
+                    double valTemp = TextWidths.MeasureValue(_dataTable.Rows[i][j], bold: false);
                     if (valTemp > maxWidth)
                     {
                         valTemp = maxWidth;
