@@ -3850,6 +3850,181 @@ public sealed class XlsbUpdater : IDisposable
         }
     }
 
+    private int RegisterXlsbNumberFormat(byte[] data, string format, out byte[] updatedData)
+    {
+        updatedData = data;
+        var records = ReadStylesRecords(data);
+        int maxId = 163;
+        foreach (var record in records)
+        {
+            if (record.Id != 0x2C || record.DataEnd - record.DataStart < 6)
+                continue;
+            int ifmt = BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan(record.DataStart));
+            maxId = Math.Max(maxId, ifmt);
+            uint count = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(record.DataStart + 2));
+            int available = (record.DataEnd - record.DataStart - 6) / 2;
+            string code = System.Text.Encoding.Unicode.GetString(data, record.DataStart + 6, (int)Math.Min(count, (uint)available) * 2);
+            if (string.Equals(code, format, StringComparison.Ordinal))
+                return ifmt;
+        }
+        int newId = maxId + 1;
+        byte[] codeBytes = System.Text.Encoding.Unicode.GetBytes(format);
+        byte[] payload = new byte[6 + codeBytes.Length];
+        BinaryPrimitives.WriteUInt16LittleEndian(payload.AsSpan(0), (ushort)newId);
+        BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(2), (uint)format.Length);
+        codeBytes.CopyTo(payload.AsSpan(6));
+        var insertions = new Dictionary<int, List<byte[]>> { [0x268] = [Biff12UpdaterUtils.BuildRecord(0x2C, payload)] };
+        var deltas = new Dictionary<int, int> { [0x267] = 1 };
+        updatedData = SpliceStylesData(data, records, insertions, deltas);
+        return newId;
+    }
+
+    /// <summary>
+    /// Replaces a pivot table's cache and table parts with a newly rendered
+    /// definition (from the Workbook model's pivot editing): registers value
+    /// number formats, preserves the slicer-binding cache uid, clears the old
+    /// rendered range and writes the new one.
+    /// </summary>
+    internal void RerenderPivot(PivotRender render)
+    {
+        ThrowIfDisposed();
+        string pivotName = render.Plan.Name;
+        string? pivotPart = null;
+        int cacheId = -1;
+        (int FirstRow, int LastRow, int FirstColumn, int LastColumn)? oldBounds = null;
+        foreach (string part in _package.PartNames)
+        {
+            if (!Regex.IsMatch(part, @"^xl/pivotTables/[^/]+\.bin$", RegexOptions.CultureInvariant))
+                continue;
+            byte[] bytes = _package.GetPart(part);
+            foreach (var record in XlsbFormulaContext.ReadRecords(bytes))
+            {
+                if (record.Id == 0x118 && record.DataEnd - record.DataStart >= 36)
+                {
+                    uint count = BitConverter.ToUInt32(bytes, record.DataStart + 32);
+                    int available = (record.DataEnd - record.DataStart - 36) / 2;
+                    string name = System.Text.Encoding.Unicode.GetString(bytes, record.DataStart + 36, (int)Math.Min(count, (uint)available) * 2);
+                    if (string.Equals(name, pivotName, StringComparison.Ordinal))
+                    {
+                        pivotPart = part;
+                        cacheId = (int)BitConverter.ToUInt32(bytes, record.DataStart + 28);
+                    }
+                }
+                else if (record.Id == 0x13A && record.DataEnd - record.DataStart >= 16 && pivotPart == part)
+                {
+                    oldBounds = (
+                        (int)BitConverter.ToUInt32(bytes, record.DataStart),
+                        (int)BitConverter.ToUInt32(bytes, record.DataStart + 4),
+                        (int)BitConverter.ToUInt32(bytes, record.DataStart + 8),
+                        (int)BitConverter.ToUInt32(bytes, record.DataStart + 12));
+                }
+            }
+            if (pivotPart is not null)
+                break;
+        }
+        if (pivotPart is null)
+            throw new KeyNotFoundException($"XlsbUpdater: pivot table '{pivotName}' was not found.");
+        var idMatch = Regex.Match(pivotPart, @"pivotTable(\d+)\.bin$", RegexOptions.CultureInvariant);
+        if (idMatch.Success)
+            render.PivotId = int.Parse(idMatch.Groups[1].Value, CultureInfo.InvariantCulture);
+        render.CacheId = cacheId;
+
+        string? hostSheet = null;
+        foreach (var (sheetName, sheetPath) in _sheetNameToPath)
+        {
+            string relsPath = CommentPartEditing.RelationshipsPathFor(sheetPath);
+            byte[]? relsBytes = _package.TryGetPart(relsPath);
+            if (relsBytes is null)
+                continue;
+            XDocument rels = CommentPartEditing.LoadRelationships(relsBytes);
+            XElement relsRoot = rels.Root!;
+            XNamespace relsNs = relsRoot.Name.Namespace;
+            string directory = sheetPath[..sheetPath.LastIndexOf('/')];
+            foreach (XElement rel in relsRoot.Elements(relsNs + "Relationship"))
+            {
+                string target = rel.Attribute("Target")?.Value ?? string.Empty;
+                if (string.Equals(XlsxUpdater.NormalizePartTarget(directory, target), pivotPart, StringComparison.Ordinal))
+                {
+                    hostSheet = sheetName;
+                    break;
+                }
+            }
+            if (hostSheet is not null)
+                break;
+        }
+        if (hostSheet is null)
+            throw new InvalidDataException($"XlsbUpdater: pivot table '{pivotName}' has no host worksheet.");
+
+        string? cachePart = null;
+        byte[] workbook = _package.GetPart("xl/workbook.bin");
+        string? cacheRelId = null;
+        foreach (var record in XlsbFormulaContext.ReadRecords(workbook))
+        {
+            if (record.Id != 0x182 || record.DataEnd - record.DataStart < 8
+                || (int)BitConverter.ToUInt32(workbook, record.DataStart) != cacheId)
+            {
+                continue;
+            }
+            uint count = BitConverter.ToUInt32(workbook, record.DataStart + 4);
+            int available = (record.DataEnd - record.DataStart - 8) / 2;
+            cacheRelId = System.Text.Encoding.Unicode.GetString(workbook, record.DataStart + 8, (int)Math.Min(count, (uint)available) * 2);
+            break;
+        }
+        if (cacheRelId is not null)
+        {
+            XDocument wbRels = CommentPartEditing.LoadRelationships(_package.GetPart("xl/_rels/workbook.bin.rels"));
+            XElement wbRelsRoot = wbRels.Root!;
+            XNamespace wbRelsNs = wbRelsRoot.Name.Namespace;
+            foreach (XElement rel in wbRelsRoot.Elements(wbRelsNs + "Relationship"))
+            {
+                if (string.Equals(rel.Attribute("Id")?.Value, cacheRelId, StringComparison.Ordinal))
+                {
+                    cachePart = XlsxUpdater.NormalizePartTarget("xl", rel.Attribute("Target")?.Value ?? string.Empty);
+                    break;
+                }
+            }
+        }
+        if (cachePart is null || !_package.Contains(cachePart))
+            throw new InvalidDataException($"XlsbUpdater: pivot cache for '{pivotName}' was not found.");
+
+        byte[] stylesData = _package.GetPart(_stylesPath!);
+        int?[] formatIds = new int?[render.Pivot.Values.Count];
+        for (int i = 0; i < render.Pivot.Values.Count; i++)
+        {
+            if (render.Pivot.Values[i].NumberFormat is { } format)
+                formatIds[i] = RegisterXlsbNumberFormat(stylesData, format, out stylesData);
+        }
+        _package.SetPart(_stylesPath!, stylesData);
+
+        int slicerUid = 0;
+        byte[] oldCache = _package.GetPart(cachePart);
+        foreach (var record in XlsbFormulaContext.ReadRecords(oldCache))
+        {
+            if (record.Id == 0x42A && record.DataEnd - record.DataStart >= 9)
+                slicerUid = (int)BitConverter.ToUInt32(oldCache, record.DataStart + 5);
+        }
+        byte[] cacheBin = PivotBinaryXml.BuildCacheBin(render, slicerUid);
+        byte[] tableBin = PivotBinaryXml.BuildTableBin(render, formatIds);
+        _package.SetPart(cachePart, cacheBin);
+        _package.SetPart(pivotPart, tableBin);
+
+        var cells = new Dictionary<string, object?>(StringComparer.Ordinal);
+        if (oldBounds is { } range)
+        {
+            long count = (long)(range.LastRow - range.FirstRow + 1) * (range.LastColumn - range.FirstColumn + 1);
+            if (count > 1_000_000)
+                throw new InvalidDataException("XlsbUpdater: pivot location is too large to clear.");
+            for (int r = range.FirstRow; r <= range.LastRow; r++)
+            {
+                for (int c = range.FirstColumn; c <= range.LastColumn; c++)
+                    cells[$"{UpdaterXmlUtils.ColumnToLetters(c)}{r + 1}"] = null;
+            }
+        }
+        foreach ((int row, int column, object? value) in render.Cells)
+            cells[$"{UpdaterXmlUtils.ColumnToLetters(column)}{row + 1}"] = value;
+        UpdateCells(hostSheet, cells);
+    }
+
     /// <summary>
     /// Removes a pivot table: its part (and its cache part and workbook cache
     /// entry when no other pivot uses the cache), the sheet/workbook

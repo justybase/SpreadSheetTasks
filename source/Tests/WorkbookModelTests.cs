@@ -345,6 +345,72 @@ public class WorkbookModelTests
         }
     }
 
+    [Theory]
+    [InlineData(".xlsx")]
+    [InlineData(".xlsb")]
+    public void Workbook_EditPivotDefinition_Rerenders(string extension)
+    {
+        string path = SylvanInteropTestHelpers.CreateTempExcelPath(extension);
+        string output = SylvanInteropTestHelpers.CreateTempExcelPath(extension);
+        try
+        {
+            var table = new ExcelTable("SalesTable", "A1:C4");
+            using (var writer = ExcelWriter.CreateWriter(path))
+            {
+                writer.AddSheet("Data");
+                writer.WriteSheet(new object?[][]
+                {
+                    ["Region", "When", "Sales"],
+                    ["North", new DateTime(2024, 1, 15), 1300],
+                    ["South", new DateTime(2024, 6, 20), 1600],
+                    ["North", new DateTime(2024, 11, 5), 1400],
+                }, new SheetOptions
+                {
+                    Tables = [table],
+                    Pivots =
+                    [
+                        new PivotTable(table, rows: "Region",
+                            values: [new PivotValue("Sales")], location: "A6", name: "ByRegion"),
+                    ],
+                }, headers: false);
+            }
+
+            using (var workbook = Workbook.Load(path))
+            {
+                PivotInfo pivot = workbook["Data"].Pivots[0];
+                pivot.Values = [new PivotValueInfo(2, "average", null)];
+                workbook.Save(output);
+            }
+
+            using (var reloaded = Workbook.Load(output))
+            {
+                PivotInfo pivot = Assert.Single(reloaded["Data"].Pivots);
+                Assert.Equal("average", pivot.Values[0].Function);
+                Assert.Equal(1350.0, Convert.ToDouble(reloaded["Data"]["B7"]));
+                Assert.Equal("North", reloaded["Data"]["A7"]);
+            }
+
+            using (var workbook = Workbook.Load(output))
+            {
+                PivotInfo pivot = workbook["Data"].Pivots[0];
+                pivot.RowFieldIndexes = [1];
+                workbook.Save(output);
+            }
+
+            using var reloaded2 = Workbook.Load(output);
+            PivotInfo pivot2 = Assert.Single(reloaded2["Data"].Pivots);
+            Assert.Equal([1], pivot2.RowFieldIndexes);
+            // First rendered row label is the earliest date (Excel serial; the
+            // updater writes render dates without a date number format).
+            Assert.Equal(45306.0, Convert.ToDouble(reloaded2["Data"]["A7"]));
+        }
+        finally
+        {
+            File.Delete(path);
+            File.Delete(output);
+        }
+    }
+
     [Fact]
     public void Workbook_SaveInPlace_OverwritesSource()
     {

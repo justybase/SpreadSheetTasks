@@ -8,6 +8,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Pivot definition editing on loaded workbooks: mutating `PivotInfo`
+  field/value layout is re-rendered on save from the current source-table
+  values through the creation feeder/parts builders (cache and table parts
+  replaced via the updaters, old range cleared, slicer-binding cache
+  extension preserved).
 - Pivot rename on loaded workbooks: `Worksheet.RenamePivot` staged to
   `XlsxUpdater.RenamePivotTable`/`XlsbUpdater.RenamePivotTable` (definition
   and slicer/timeline cache references rewritten).
