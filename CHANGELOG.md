@@ -8,6 +8,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Sparklines in both writers (`SheetOptions.Sparklines` with the
+  `SparklineGroup` model mirroring xlspy: data/location expansion, kinds,
+  colors, point markers, empty-cell modes and axis bounds; XLSX
+  `x14:sparklineGroups` extLst, XLSB future-record block with `PtgArea3d`
+  data references). ExtLst and XLSB record payloads are byte-identical to
+  xlspy; Excel opens both formats without repair.
 - Sheet management in `XlsbUpdater`: the same add/remove/rename/reorder/
   states/active API over `BrtBundleSh` records — xlspy's empty-sheet
   template byte-for-byte on add, externals XTI and local-name scope remapping

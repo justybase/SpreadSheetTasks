@@ -930,6 +930,15 @@ namespace SpreadSheetTasks
             return $"<drawing r:id=\"rId{relationId.ToString(CultureInfo.InvariantCulture)}\"/>";
         }
 
+        private string BuildSparklinesExtXml()
+        {
+            if (_activeSheetOptions is not { Sparklines.Length: > 0 } options)
+                return string.Empty;
+            string sheetName = _sheetList[sheetCnt].name;
+            string ext = SparklineParts.BuildXlsxExt(options.Sparklines, sheetName);
+            return ext.Length == 0 ? string.Empty : $"<extLst>{ext}</extLst>";
+        }
+
         private string BuildLegacyDrawingElementXml()
         {
             bool hasComments = _sheetComments.TryGetValue(sheetCnt, out List<SheetComment>? comments) && comments.Count > 0;
@@ -1170,6 +1179,7 @@ namespace SpreadSheetTasks
             sheetWritter.Write(BuildDrawingElementXml());
             sheetWritter.Write(BuildLegacyDrawingElementXml());
             sheetWritter.Write(BuildTablePartsXml());
+            sheetWritter.Write(BuildSparklinesExtXml());
             sheetWritter.Write("</worksheet>");
             _activeTables = null;
 

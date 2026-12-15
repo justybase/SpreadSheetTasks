@@ -715,6 +715,33 @@ combine charts with tables, comments, threaded comments, hyperlinks and
 images. Reader/updater chart support and chartsheets are planned for later
 phases.
 
+### Sparklines
+
+Small line, column or win/loss charts inside cells are written by both
+writers through `SheetOptions.Sparklines`. A `SparklineGroup` pairs a data
+range with the cells that show it: one location cell draws one sparkline from
+all of the data, a column of location cells takes one data row each, and a
+row of location cells takes one data column each. `Data` may name another
+sheet (`"'Sales data'!B2:M2"`).
+
+```csharp
+writer.WriteSheet(rows, new SheetOptions
+{
+    Sparklines =
+    [
+        new SparklineGroup("B2:B4", "C2:C4", kind: "line", markers: true, lastPoint: true),
+        new SparklineGroup("B5:E5", "B6:E6", kind: "win_loss", emptyCells: "zero"),
+    ],
+});
+```
+
+Colors (series, negative, axis, markers, first/last/high/low points),
+`LineWidth`, point markers, empty-cell handling (`gap`/`zero`/`connect`),
+hidden-data and right-to-left flags, and axis bounds (a number, `"group"` or
+`"individual"`) mirror xlspy's `SparklineGroup`. XLSX writes the
+`x14:sparklineGroups` extension list; XLSB writes the equivalent
+future-record block after the table parts.
+
 ### Formulas
 
 Wrap formula text in `Formula`; a plain string is always text, so a leading

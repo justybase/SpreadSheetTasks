@@ -159,6 +159,13 @@ public sealed class SheetOptions
     /// sheet protection off.
     /// </summary>
     public SheetProtection? SheetProtection { get; init; }
+
+    /// <summary>
+    /// Sparkline groups (small line, column or win/loss charts drawn inside
+    /// cells) written with the sheet. Supported by both writers (XLSX
+    /// <c>extLst</c>, XLSB future-record block).
+    /// </summary>
+    public IReadOnlyList<SparklineGroup>? Sparklines { get; init; }
 }
 
 /// <summary>Validated, format-independent form of <see cref="SheetOptions"/>.</summary>
@@ -179,6 +186,7 @@ internal sealed class ResolvedSheetOptions
     public required Chart[] Charts { get; init; }
     public required SheetComment[] Comments { get; init; }
     public required SheetThreadedComment[] ThreadedComments { get; init; }
+    public required SparklineGroup[] Sparklines { get; init; }
     public PrintSettings? PrintSettings { get; init; }
     public SheetProtection? SheetProtection { get; init; }
     public (int XSplit, int YSplit, string TopLeftCell, string ActivePane)? Freeze { get; init; }
@@ -205,6 +213,7 @@ internal sealed class ResolvedSheetOptions
         if (Source.RightToLeft) yield return nameof(SheetOptions.RightToLeft);
         if (DataValidations.Length > 0) yield return nameof(SheetOptions.DataValidations);
         if (ConditionalFormats.Length > 0) yield return nameof(SheetOptions.ConditionalFormats);
+        if (Sparklines.Length > 0) yield return nameof(SheetOptions.Sparklines);
     }
 
     public static ResolvedSheetOptions Resolve(SheetOptions options)
@@ -479,6 +488,8 @@ internal sealed class ResolvedSheetOptions
             threadedComments = threadedList.ToArray();
         }
 
+        SparklineGroup[] sparklines = SparklineParts.Normalize(options.Sparklines);
+
         return new ResolvedSheetOptions
         {
             Source = options,
@@ -496,6 +507,7 @@ internal sealed class ResolvedSheetOptions
             Charts = charts,
             Comments = comments,
             ThreadedComments = threadedComments,
+            Sparklines = sparklines,
             PrintSettings = options.PrintSettings,
             SheetProtection = options.SheetProtection,
             Freeze = freeze,

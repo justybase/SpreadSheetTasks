@@ -313,7 +313,8 @@ namespace SpreadSheetTasks
             // before any row is written, instead of silently dropping them.
             var unsupported = options.NonDefaultOptionNames()
                 .Where(name => name != nameof(SheetOptions.DataValidations)
-                    && name != nameof(SheetOptions.ConditionalFormats))
+                    && name != nameof(SheetOptions.ConditionalFormats)
+                    && name != nameof(SheetOptions.Sparklines))
                 .ToList();
             if (unsupported.Count > 0)
             {
@@ -691,6 +692,12 @@ namespace SpreadSheetTasks
                 if (_sheetTables.TryGetValue(sheetId, out var sheetTables) && sheetTables.Count > 0)
                 {
                     WriteListParts(_stream, sheetTables.Select(entry => entry.RelId).ToList());
+                }
+                if (_activeSheetOptions is { Sparklines.Length: > 0 } sparklineOptions)
+                {
+                    byte[] sparklineRecords = SparklineParts.BuildXlsbBin(
+                        sparklineOptions.Sparklines, _currentSheetTitle, GetFormulaContext());
+                    _stream.Write(sparklineRecords, 0, sparklineRecords.Length);
                 }
                 _stream.Write(_sheet1Bytes[346..].AsSpan());
                 _activeTables = null;
