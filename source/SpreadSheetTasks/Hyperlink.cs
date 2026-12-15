@@ -1,17 +1,15 @@
 namespace SpreadSheetTasks;
 
 /// <summary>
-/// A hyperlink cell value for the XLSX writer. The cell displays
-/// <see cref="Text"/> (defaulting to the target) and links to
-/// <see cref="Target"/>.
+/// A hyperlink cell value. The cell displays <see cref="Text"/> (defaulting
+/// to the target) and links to <see cref="Target"/>. Supported by both the
+/// XLSX and XLSB writers.
 /// </summary>
 /// <remarks>
 /// Allowed external targets are <c>http</c>, <c>https</c>, <c>mailto</c> and
 /// <c>ftp</c> URLs; a target starting with <c>#</c> is an internal link to a
 /// place in the workbook such as <c>#Sheet!B2</c>. Other schemes are refused
-/// at construction. XLSB hyperlink records are not emitted yet — the XLSB
-/// writer refuses <see cref="Hyperlink"/> values with
-/// <see cref="UnsupportedFeatureException"/>.
+/// at construction.
 /// </remarks>
 public sealed class Hyperlink
 {

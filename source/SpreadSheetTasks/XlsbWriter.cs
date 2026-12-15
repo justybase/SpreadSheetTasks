@@ -351,6 +351,10 @@ namespace SpreadSheetTasks
         private readonly Dictionary<int, List<SheetComment>> _sheetComments = [];
         private readonly Dictionary<int, List<SheetThreadedComment>> _sheetThreadedComments = [];
         private readonly Dictionary<int, string> _threadedXmlBySheet = [];
+        private readonly Dictionary<int, List<(int Row, int Column, Hyperlink Link, string? Rid)>> _sheetHyperlinks = [];
+        private Dictionary<string, string> _currentLinkRids = new(StringComparer.Ordinal);
+        private int _linkRidStart = 2;
+        private int? _hyperlinkStyleXf;
         private string? _personsXml;
         private bool _threadedPrepared;
         private bool HasDrawings => _sheetImages.Count > 0 || _sheetCharts.Count > 0;
@@ -494,6 +498,7 @@ namespace SpreadSheetTasks
             BeginSheetCharts(sheetId);
             BeginSheetComments(sheetId);
             BeginSheetThreadedComments(sheetId);
+            BeginSheetLinks(sheetId);
             ChartCellStore? chartCells = null;
             _sheetChartCells.TryGetValue(sheetId, out chartCells);
             var newEntry = _excelArchiveFile.CreateEntry(_sheetList[sheetCnt - 1].pathInArchive);
@@ -611,6 +616,14 @@ namespace SpreadSheetTasks
                             StartRow = filterStartRow,
                             EndRow = filterEndRow,
                         });
+                    }
+                }
+
+                if (_sheetHyperlinks.TryGetValue(sheetId, out var sheetLinks))
+                {
+                    foreach (var (linkRow, linkColumn, link, rid) in sheetLinks)
+                    {
+                        TableRules.WriteBrtRecord(_stream, 0x1EE, BuildHLinkPayload(linkRow, linkColumn, link, rid));
                     }
                 }
 
@@ -740,10 +753,10 @@ namespace SpreadSheetTasks
                     continue;
                 }
 
-                if (rawVal is Hyperlink)
+                if (rawVal is Hyperlink hyperlink)
                 {
-                    throw new UnsupportedFeatureException(
-                        "Writing hyperlinks to XLSB is not supported yet; write XLSX, or pass the link text only.");
+                    WriteHyperlinkCell(hyperlink, column, HyperlinkStyleXf(cellStyle));
+                    continue;
                 }
 
                 if (rawVal is FormattedCell fc)
@@ -766,7 +779,7 @@ namespace SpreadSheetTasks
                 if (_newTypes[column] == TypeCode.String) // string
                 {
                     string stringValue = _dataColReader.GetString(column);
-                    if (!TryWriteCoercedString(stringValue, column, styleXf >= 0 ? styleXf : 0))
+                    if (!TryWriteCoercedString(stringValue, column, styleXf >= 0 ? styleXf : 0, cellStyle))
                         WriteString(stringValue, column, boldedStyle, styleXf);
                 }
                 else if (typesArray[column] == 5) // Memory<byte>
@@ -780,7 +793,7 @@ namespace SpreadSheetTasks
                     if (!TryWriteObjectValue(rawVal, column, cellStyle))
                     {
                         string stringValue = rawVal.ToString()!;
-                        if (!(rawVal is string rawString && TryWriteCoercedString(rawString, column, styleXf >= 0 ? styleXf : 0)))
+                        if (!(rawVal is string rawString && TryWriteCoercedString(rawString, column, styleXf >= 0 ? styleXf : 0, cellStyle)))
                             WriteString(stringValue, column, bolded: false, styleOverride: styleXf);
                     }
                 }
@@ -982,8 +995,8 @@ namespace SpreadSheetTasks
 
             if (val is Hyperlink)
             {
-                throw new UnsupportedFeatureException(
-                    "Writing hyperlinks to XLSB is not supported yet; write XLSX, or pass the link text only.");
+                throw new ArgumentException(
+                    "a hyperlink cell cannot carry a number format; style the cell instead");
             }
 
             if ((val is double || val is float) && !double.IsFinite(Convert.ToDouble(val)))
@@ -1544,6 +1557,135 @@ namespace SpreadSheetTasks
             _sheetThreadedComments[sheetId] = new List<SheetThreadedComment>(threaded);
         }
 
+        private void BeginSheetLinks(int sheetId)
+        {
+            _currentLinkRids = new Dictionary<string, string>(StringComparer.Ordinal);
+            int tableCount = _sheetTables.TryGetValue(sheetId, out var entries) ? entries.Count : 0;
+            bool hasDrawing = HasSheetDrawing(sheetId);
+            bool hasComments = (_sheetComments.TryGetValue(sheetId, out List<SheetComment>? comments) && comments.Count > 0)
+                || (_sheetThreadedComments.TryGetValue(sheetId, out List<SheetThreadedComment>? threaded) && threaded.Count > 0);
+            bool hasThreaded = _sheetThreadedComments.TryGetValue(sheetId, out List<SheetThreadedComment>? threadedAll) && threadedAll.Count > 0;
+            _linkRidStart = 2 + tableCount + (hasDrawing ? 1 : 0) + (hasComments ? 2 : 0) + (hasThreaded ? 1 : 0);
+        }
+
+        private int HyperlinkStyleXf(CellStyle? cellStyle)
+            => cellStyle is null
+                ? (_hyperlinkStyleXf ??= RegisterStyle(new CellStyle { FontColor = "0563C1", Underline = true }))
+                : RegisterStyle(CellStyle.Merge(new CellStyle { FontColor = "0563C1", Underline = true }, cellStyle));
+
+        private string? LinkRid(Hyperlink link)
+        {
+            if (link.IsInternal)
+            {
+                return null;
+            }
+            if (!_currentLinkRids.TryGetValue(link.Target, out string? rid))
+            {
+                rid = $"rId{_linkRidStart + _currentLinkRids.Count}";
+                _currentLinkRids[link.Target] = rid;
+            }
+            return rid;
+        }
+
+        private void WriteHyperlinkCell(Hyperlink link, int column, int styleXf)
+        {
+            int sheetId = _sheetList[sheetCnt - 1].sheetId;
+            string? rid = LinkRid(link);
+            if (!_sheetHyperlinks.TryGetValue(sheetId, out var links))
+            {
+                links = [];
+                _sheetHyperlinks[sheetId] = links;
+            }
+            links.Add((_currentAbsoluteRow, column + _currentStartingColumn, link, rid));
+            WriteString(link.Text, column, bolded: false, styleOverride: styleXf);
+        }
+
+        private static byte[] BuildHLinkPayload(int row, int column, Hyperlink link, string? rid)
+        {
+            string relationship;
+            string location;
+            string display;
+            if (link.IsInternal)
+            {
+                relationship = string.Empty;
+                location = link.Location!;
+                display = link.Location!;
+            }
+            else
+            {
+                relationship = rid ?? string.Empty;
+                location = string.Empty;
+                display = link.Target;
+            }
+            using var payload = new MemoryStream();
+            Span<byte> header = stackalloc byte[16];
+            BinaryPrimitives.WriteInt32LittleEndian(header.Slice(0, 4), row);
+            BinaryPrimitives.WriteInt32LittleEndian(header.Slice(4, 4), row);
+            BinaryPrimitives.WriteInt32LittleEndian(header.Slice(8, 4), column);
+            BinaryPrimitives.WriteInt32LittleEndian(header.Slice(12, 4), column);
+            payload.Write(header);
+            foreach (string value in new[] { relationship, location, link.Tooltip ?? string.Empty, display })
+            {
+                byte[] wide = XlsbFormulaContext.WideString(value);
+                payload.Write(wide, 0, wide.Length);
+            }
+            return payload.ToArray();
+        }
+
+        private void ValidateHyperlinkTargets()
+        {
+            if (_sheetHyperlinks.Count == 0)
+            {
+                return;
+            }
+            var sheetNames = new HashSet<string>(_sheetList.Select(sheet => sheet.name), StringComparer.OrdinalIgnoreCase);
+            foreach (var links in _sheetHyperlinks.Values)
+            {
+                foreach (var (_, _, link, _) in links)
+                {
+                    if (!link.IsInternal)
+                    {
+                        continue;
+                    }
+                    string? sheetName = ParseInternalSheetName(link.Location!);
+                    if (sheetName is not null && !sheetNames.Contains(sheetName))
+                    {
+                        throw new InvalidOperationException(
+                            $"Hyperlink target '{link.Target}' refers to sheet '{sheetName}', which is not in the workbook.");
+                    }
+                }
+            }
+        }
+
+        private static string? ParseInternalSheetName(string location)
+        {
+            if (location.StartsWith('\''))
+            {
+                var builder = new StringBuilder();
+                for (int i = 1; i < location.Length; i++)
+                {
+                    if (location[i] == '\'')
+                    {
+                        if (i + 1 < location.Length && location[i + 1] == '\'')
+                        {
+                            builder.Append('\'');
+                            i++;
+                            continue;
+                        }
+
+                        return i + 1 < location.Length && location[i + 1] == '!' ? builder.ToString() : null;
+                    }
+
+                    builder.Append(location[i]);
+                }
+
+                return null;
+            }
+
+            int bang = location.IndexOf('!');
+            return bang > 0 ? location[..bang] : null;
+        }
+
         private void BeginSheetTables(int sheetId)
         {
             _activeTables = null;
@@ -1995,7 +2137,7 @@ namespace SpreadSheetTasks
             WriteToRowBuffer(buff);
         }
 
-        private bool TryWriteCoercedString(string text, int column, int styleNum)
+        private bool TryWriteCoercedString(string text, int column, int styleNum, CellStyle? cellStyle = null)
         {
             if (StringsToFormulas && text.Length > 1 && text[0] == '=')
             {
@@ -2014,7 +2156,11 @@ namespace SpreadSheetTasks
 
             if (StringsToUrls && IsCoercibleUrl(text))
             {
-                throw new UnsupportedFeatureException("Writing hyperlinks to XLSB is not supported yet; write XLSX.");
+                int linkStyle = cellStyle is not null
+                    ? HyperlinkStyleXf(cellStyle)
+                    : styleNum != 0 ? styleNum : HyperlinkStyleXf(null);
+                WriteHyperlinkCell(new Hyperlink(text), column, linkStyle);
+                return true;
             }
 
             return false;
@@ -2780,6 +2926,7 @@ namespace SpreadSheetTasks
 
         internal override void FinalizeFile()
         {
+            ValidateHyperlinkTargets();
             PrepareThreadedParts();
             SaveSst();
             foreach (var (tableId, tableBin) in _tablesBin.OrderBy(entry => entry.Key))
@@ -3083,6 +3230,17 @@ namespace SpreadSheetTasks
                     if (_sheetThreadedComments.TryGetValue(sheetId, out List<SheetThreadedComment>? threadedForRel) && threadedForRel.Count > 0)
                     {
                         sw.Write($@"<Relationship Id=""rId{index + 2}"" Type=""{ThreadedCommentParts.ThreadedRelationshipType}"" Target=""../threadedComments/threadedComment{sheetId}.xml""/>");
+                    }
+                }
+                if (_sheetHyperlinks.TryGetValue(sheetId, out var sheetLinkRels) && sheetLinkRels.Count > 0)
+                {
+                    var seenRids = new HashSet<string>(StringComparer.Ordinal);
+                    foreach (var (_, _, link, rid) in sheetLinkRels)
+                    {
+                        if (rid is not null && seenRids.Add(rid))
+                        {
+                            sw.Write($@"<Relationship Id=""{rid}"" Type=""http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink"" Target=""{XlsxWriter.EscapeXmlAttribute(link.Target)}"" TargetMode=""External""/>");
+                        }
                     }
                 }
                 sw.Write(@"</Relationships>");

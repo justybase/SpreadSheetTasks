@@ -793,7 +793,9 @@ writer.WriteSheet(new object?[][]
 }, headers: false);
 ```
 
-XLSX only for now; the XLSB writer refuses `Hyperlink` values.
+Both writers emit hyperlinks: XLSX writes `<hyperlinks>` elements, and XLSB
+writes `BrtHLink` records with per-target external relationships (internal
+targets carry their location instead of a relationship).
 
 ### Writer input coercion
 

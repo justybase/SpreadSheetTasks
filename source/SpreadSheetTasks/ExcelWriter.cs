@@ -1228,7 +1228,7 @@ namespace SpreadSheetTasks
 
         /// <summary>
         /// Input coercion, off by default: an <c>http://</c> or <c>https://</c>
-        /// string is written as a hyperlink cell. (XLSX only; XLSB refuses.)
+        /// string is written as a hyperlink cell.
         /// </summary>
         public bool StringsToUrls { get; set; }
 

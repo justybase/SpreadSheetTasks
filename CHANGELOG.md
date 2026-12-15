@@ -131,11 +131,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   per cell; `ExcelDataType.Formula`). XLSB formula writing is covered by the
   Faza 3 entry above; XLSB formula reading still refuses with
   `UnsupportedFeatureException`.
-- XLSX hyperlinks: `Hyperlink` cell values with external targets
+- Hyperlinks in both writers: `Hyperlink` cell values with external targets
   (http/https/mailto/ftp, optional tooltip) and internal `#Sheet!A1`
   locations, written with per-sheet relationships; internal targets are
-  validated against the workbook's sheets at save. XLSB refuses hyperlink
-  values for now.
+  validated against the workbook's sheets at save. XLSB writes `BrtHLink`
+  records (byte-identical to xlspy) with deduplicated external relationships
+  and the hyperlink font merged under cell styles; `StringsToUrls` converts
+  in XLSB too.
 - Writer input coercion (all opt-in, off by default): `StringsToNumbers`
   (plain decimal literals only), `StringsToFormulas`, `StringsToUrls` and
   `NaNInfToErrors` (NaN → `#NUM!`, infinities → `#DIV/0!`; without the flag
