@@ -149,17 +149,16 @@ public class ParityFoundationTests
     }
 
     [Fact]
-    public void XlsbWriter_UnsupportedSheetOption_ThrowsAndWriterStaysUsable()
+    public void XlsbWriter_FreezePanes_Writes()
     {
+        // Freeze panes are emitted by the XLSB writer (BrtPane/BrtSel);
+        // see XlsbSheetViewTests for the record-level checks.
         using var stream = new MemoryStream();
         using var writer = new XlsbWriter(stream);
         writer.AddSheet("Data");
         var options = new SheetOptions { FreezePanes = "B2" };
-        Assert.Throws<UnsupportedFeatureException>(() =>
-            writer.WriteSheet((object?[][])[["a", 1]], options));
-
-        // The refused call wrote nothing, so the sheet can still be filled.
-        writer.WriteSheet((object?[][])[["a", 1]]);
+        writer.WriteSheet((object?[][])[["a", 1]], options);
+        Assert.True(stream.Length > 0);
     }
 
     [Fact]

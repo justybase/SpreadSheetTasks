@@ -315,7 +315,15 @@ namespace SpreadSheetTasks
                 .Where(name => name != nameof(SheetOptions.DataValidations)
                     && name != nameof(SheetOptions.ConditionalFormats)
                     && name != nameof(SheetOptions.Sparklines)
-                    && name != nameof(SheetOptions.Shapes))
+                    && name != nameof(SheetOptions.Shapes)
+                    && name != nameof(SheetOptions.Merges)
+                    && name != nameof(SheetOptions.FreezePanes)
+                    && name != nameof(SheetOptions.TabColor)
+                    && name != nameof(SheetOptions.Zoom)
+                    && name != nameof(SheetOptions.ShowGridLines)
+                    && name != nameof(SheetOptions.ShowRowColHeaders)
+                    && name != nameof(SheetOptions.ShowZeroValues)
+                    && name != nameof(SheetOptions.RightToLeft))
                 .ToList();
             if (unsupported.Count > 0)
             {
@@ -645,6 +653,24 @@ namespace SpreadSheetTasks
                             EndRow = filterEndRow,
                         });
                     }
+                }
+
+                if (_activeSheetOptions is { Merges.Length: > 0 } mergeOptions)
+                {
+                    byte[] countPayload = new byte[4];
+                    BinaryPrimitives.WriteUInt32LittleEndian(countPayload, (uint)mergeOptions.Merges.Length);
+                    TableRules.WriteBrtRecord(_stream, 0xB1, countPayload);
+                    foreach (string mergeRef in mergeOptions.Merges)
+                    {
+                        var bounds = A1Reference.ParseRangeBounds(mergeRef);
+                        byte[] payload = new byte[16];
+                        BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(0, 4), (uint)bounds.FirstRow);
+                        BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(4, 4), (uint)bounds.LastRow);
+                        BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(8, 4), (uint)bounds.FirstColumn);
+                        BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(12, 4), (uint)bounds.LastColumn);
+                        TableRules.WriteBrtRecord(_stream, 0xB0, payload);
+                    }
+                    TableRules.WriteBrtRecord(_stream, 0xB2, Array.Empty<byte>());
                 }
 
                 if (_activeSheetOptions is { ConditionalFormats.Length: > 0 } resolvedFormats)
@@ -2044,6 +2070,40 @@ namespace SpreadSheetTasks
             WriteBrtRecord(_stream, 0x0187, Array.Empty<byte>());
         }
 
+        private void WriteFreezeRecords(int splitColumn, int splitRow)
+        {
+            // BrtPane (0x97): the split as doubles, the first visible cell of
+            // the bottom-right pane, the active pane (bottomLeft, as in the
+            // template) and the frozen flags (0x03), mirroring xlspy.
+            byte[] panePayload = new byte[29];
+            BinaryPrimitives.WriteDoubleLittleEndian(panePayload.AsSpan(0, 8), splitColumn);
+            BinaryPrimitives.WriteDoubleLittleEndian(panePayload.AsSpan(8, 8), splitRow);
+            BinaryPrimitives.WriteUInt32LittleEndian(panePayload.AsSpan(16, 4), (uint)splitRow);
+            BinaryPrimitives.WriteUInt32LittleEndian(panePayload.AsSpan(20, 4), (uint)splitColumn);
+            BinaryPrimitives.WriteUInt32LittleEndian(panePayload.AsSpan(24, 4), 2);
+            panePayload[28] = 0x03;
+            TableRules.WriteBrtRecord(_stream, 0x97, panePayload);
+
+            // BrtSel (0x98): the active pane follows the split shape; the
+            // selection is the first unfrozen cell.
+            uint activePane = (splitColumn > 0, splitRow > 0) switch
+            {
+                (true, true) => 0u,
+                (true, false) => 1u,
+                _ => 2u,
+            };
+            byte[] selPayload = new byte[36];
+            BinaryPrimitives.WriteUInt32LittleEndian(selPayload.AsSpan(0, 4), activePane);
+            BinaryPrimitives.WriteUInt32LittleEndian(selPayload.AsSpan(4, 4), (uint)splitRow);
+            BinaryPrimitives.WriteUInt32LittleEndian(selPayload.AsSpan(8, 4), (uint)splitColumn);
+            BinaryPrimitives.WriteUInt32LittleEndian(selPayload.AsSpan(16, 4), 1);
+            BinaryPrimitives.WriteUInt32LittleEndian(selPayload.AsSpan(20, 4), (uint)splitRow);
+            BinaryPrimitives.WriteUInt32LittleEndian(selPayload.AsSpan(24, 4), (uint)splitRow);
+            BinaryPrimitives.WriteUInt32LittleEndian(selPayload.AsSpan(28, 4), (uint)splitColumn);
+            BinaryPrimitives.WriteUInt32LittleEndian(selPayload.AsSpan(32, 4), (uint)splitColumn);
+            TableRules.WriteBrtRecord(_stream, 0x98, selPayload);
+        }
+
         private void InitSheet(bool doAutofiler)
         {
             _colA = BitConverter.GetBytes(_startCol); // start col
@@ -2052,25 +2112,64 @@ namespace SpreadSheetTasks
             _colA.CopyTo(_sheet1Bytes, 40);
             _colZ.CopyTo(_sheet1Bytes, 44);
 
+            // Patch the template head (BrtWsProp + BrtBeginWsView) for tab
+            // colour, fit-to-page, view flags and zoom, mirroring xlspy.
+            Span<byte> head = stackalloc byte[84];
+            _sheet1Bytes.AsSpan(0, 84).CopyTo(head);
             if (_activeSheetOptions?.PrintSettings?.FitToPage == true)
-            {
-                Span<byte> head = stackalloc byte[84];
-                _sheet1Bytes.AsSpan(0, 84).CopyTo(head);
                 head[7] |= 0x01; // fFitToPage in BrtWsProp
-                _stream.Write(head);
+            if (_activeSheetOptions?.TabColorRgb is { } tabColorRgb)
+            {
+                // BrtColor at template bytes 9..17: RGB type, opaque.
+                byte[] argb = Convert.FromHexString(tabColorRgb);
+                head[9] = 0x05;
+                head[10] = 0;
+                head[11] = 0;
+                head[12] = 0;
+                head[13] = argb[1];
+                head[14] = argb[2];
+                head[15] = argb[3];
+                head[16] = argb[0];
+            }
+            if (_activeSheetOptions is { } viewOptions)
+            {
+                // BrtBeginWsView flag byte at template offset 54: fDspGrid
+                // (0x04), fDspRwCol (0x08), fDspZeros (0x10), fRightToLeft (0x20).
+                byte viewFlags = head[54];
+                if (!viewOptions.Source.ShowGridLines)
+                    viewFlags &= unchecked((byte)~0x04);
+                if (!viewOptions.Source.ShowRowColHeaders)
+                    viewFlags &= unchecked((byte)~0x08);
+                if (!viewOptions.Source.ShowZeroValues)
+                    viewFlags &= unchecked((byte)~0x10);
+                if (viewOptions.Source.RightToLeft)
+                    viewFlags |= 0x20;
+                head[54] = viewFlags;
+                if (viewOptions.Source.Zoom is { } zoom)
+                {
+                    // wScale and wScaleNormal at payload offsets 18 and 20 (template 72 and 74).
+                    BinaryPrimitives.WriteUInt16LittleEndian(head.Slice(72, 2), (ushort)zoom);
+                    BinaryPrimitives.WriteUInt16LittleEndian(head.Slice(74, 2), (ushort)zoom);
+                }
+            }
+            _stream.Write(head);
+
+            if (_activeSheetOptions?.Freeze is { } freeze)
+            {
+                WriteFreezeRecords(freeze.XSplit, freeze.YSplit);
+                _stream.Write(_sheet1Bytes.AsSpan(123, 157 - 123));
             }
             else
             {
-                _stream.Write(_sheet1Bytes.AsSpan()[0..84]); // start of file
-            }
-            if (doAutofiler)
-            {
-                _stream.Write(_stickHeaderA1bytes);
-            }
+                if (doAutofiler)
+                {
+                    _stream.Write(_stickHeaderA1bytes);
+                }
 
-            // BrtWsFmtInfo ends at template offset 159; its last two payload bytes
-            // hold the maximum row and column outline levels.
-            _stream.Write(_sheet1Bytes.AsSpan()[84..157]);
+                // BrtWsFmtInfo ends at template offset 159; its last two payload bytes
+                // hold the maximum row and column outline levels.
+                _stream.Write(_sheet1Bytes.AsSpan()[84..157]);
+            }
             _stream.WriteByte((byte)(_activeSheetOptions?.RowOutline?.MaxLevel ?? 0));
             _stream.WriteByte((byte)(_activeSheetOptions?.ColumnOutline?.MaxLevel ?? 0));
 

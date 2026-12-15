@@ -8,6 +8,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- XLSB sheet-view options in `XlsbWriter`: merged cells (neighbouring
+  records in the sheet tail), freeze panes (`BrtPane` + matching `BrtSel`),
+  tab colour, zoom, and the show-gridlines / headings / zero-values /
+  right-to-left view flags — all previously refused. Head bytes and
+  pane/selection/merge payloads are byte-identical to xlspy; Excel COM
+  confirms zoom, tab colour, view flags, freeze split and merges.
 - Shapes in both writers (`SheetOptions.Shapes` with the `Shape` model
   mirroring xlspy: rect/round/ellipse/textbox presets, pixel size, fill and
   line colors, formatted multi-line text, optional custom name, and a
