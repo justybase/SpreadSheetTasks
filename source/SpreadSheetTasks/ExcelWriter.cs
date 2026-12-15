@@ -1182,6 +1182,68 @@ namespace SpreadSheetTasks
             _publishTargetPath = null;
         }
 
+        private Stream? _spoolTarget;
+        private FileStream? _spoolFile;
+        private string? _spoolPath;
+        private bool _spoolLeaveTargetOpen = true;
+
+        /// <summary>
+        /// Points a stream-based writer at a temporary spool file instead of the
+        /// caller's stream, so a failed write leaves the target stream untouched.
+        /// The workbook is copied to the target stream only when saving succeeds.
+        /// Returns the spool stream to write the ZIP archive to.
+        /// </summary>
+        internal Stream BeginStreamSpool(Stream target, bool leaveTargetOpen)
+        {
+            _spoolTarget = target;
+            _spoolLeaveTargetOpen = leaveTargetOpen;
+            _spoolPath = Path.Combine(Path.GetTempPath(), $"sst-{Guid.NewGuid():N}.tmp");
+            _spoolFile = new FileStream(_spoolPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536);
+            return _spoolFile;
+        }
+
+        private void PublishStreamSpool()
+        {
+            if (_spoolTarget is null || _spoolPath is null)
+                return;
+            Stream target = _spoolTarget;
+            string path = _spoolPath;
+            _spoolTarget = null;
+            _spoolPath = null;
+            _spoolFile?.Dispose();
+            _spoolFile = null;
+            try
+            {
+                using var source = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 65536);
+                source.CopyTo(target);
+                target.Flush();
+            }
+            finally
+            {
+                if (!_spoolLeaveTargetOpen)
+                    target.Dispose();
+                _spoolLeaveTargetOpen = true;
+                try { File.Delete(path); } catch { }
+            }
+        }
+
+        private void DiscardStreamSpool()
+        {
+            _spoolFile?.Dispose();
+            _spoolFile = null;
+            if (_spoolPath is not null)
+            {
+                try { File.Delete(_spoolPath); } catch { }
+                _spoolPath = null;
+            }
+            if (_spoolTarget is not null && !_spoolLeaveTargetOpen)
+            {
+                try { _spoolTarget.Dispose(); } catch { }
+            }
+            _spoolTarget = null;
+            _spoolLeaveTargetOpen = true;
+        }
+
         /// <summary>Releases archive/stream resources of a failed writer without publishing anything.</summary>
         internal void CleanupAbortedWriter()
         {
@@ -1191,6 +1253,7 @@ namespace SpreadSheetTasks
                 try { _newExcelFileStream?.Dispose(); } catch { }
             }
             DiscardStagedFile();
+            DiscardStreamSpool();
             _disposed = true;
         }
 
@@ -1224,9 +1287,11 @@ namespace SpreadSheetTasks
                     try { _newExcelFileStream?.Dispose(); } catch { }
                 }
                 DiscardStagedFile();
+                DiscardStreamSpool();
                 throw;
             }
             _disposed = true;
+            PublishStreamSpool();
             PublishStagedFile();
         }
 

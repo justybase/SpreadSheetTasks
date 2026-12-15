@@ -296,8 +296,8 @@ namespace SpreadSheetTasks
             sheetCnt = 0;
             _nextNumFmtId = 167;
             _useSharedStrings = useSharedStrings;
-            _newExcelFileStream = stream;
-            _excelArchiveFile = new ExcelZipWriter(_newExcelFileStream, compressionLevel, leaveExcelArchiveOpen);
+            _newExcelFileStream = BeginStreamSpool(stream, leaveExcelArchiveOpen);
+            _excelArchiveFile = new ExcelZipWriter(_newExcelFileStream, compressionLevel, true);
         }
 
         public override void AddSheet(string sheetName, bool hidden = false)

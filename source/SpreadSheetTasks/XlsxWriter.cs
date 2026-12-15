@@ -198,12 +198,12 @@ namespace SpreadSheetTasks
         {
             ArgumentNullException.ThrowIfNull(stream);
             _excelStreamWasProvided = true;
-            _newExcelFileStream = stream;
+            _newExcelFileStream = BeginStreamSpool(stream, leaveExcelArchiveOpen);
             _bufferSize = bufferSize;
             _inMemoryMode = InMemoryMode;
             TryToSpecifyWidthForMemoryMode = InMemoryMode;
             _useScharedStrings = useScharedStrings;
-            _excelArchiveFile = new ExcelZipWriter(_newExcelFileStream, _clvl, leaveExcelArchiveOpen);
+            _excelArchiveFile = new ExcelZipWriter(_newExcelFileStream, _clvl, true);
         }
 
 

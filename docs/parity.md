@@ -99,7 +99,7 @@ Status levels:
 
 | Feature | Path-based | Stream-based | Notes |
 |---|---|---|---|
-| Failed write leaves existing target unchanged | L3 | L2 | Path writers stage to a temp file in the target directory and publish on successful `Save()` (Faza 0). Stream writers still write directly today; spooling planned. |
+| Failed write leaves existing target unchanged | L3 | L3 | Path writers stage to a temp file in the target directory and publish on successful `Save()` (Faza 0). Stream writers spool to a temporary file and copy to the caller's stream only on successful save (Faza 6), so a failed write leaves the target stream untouched; `leaveExcelArchiveOpen: false` still closes the target after publishing. |
 | Typed errors (`InvalidFileException`, `UnsupportedFeatureException`) | L1 | L1 | Hierarchy added (Faza 0); new APIs throw them, legacy throw sites migrate gradually. |
 
 ## Workbook model (`load_workbook` analogue)

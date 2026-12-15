@@ -8,6 +8,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Stream-based writers spool to a temporary file and publish to the
+  caller's stream only on successful save, so failed writes leave the
+  target stream untouched (matching the path writers' staged publish).
 - Streaming sheet replacement from one-pass enumerables:
   `ReplaceSheetData(sheet, IEnumerable<object?[]>)` on both updaters,
   delegating to the staged IDataReader paths.
