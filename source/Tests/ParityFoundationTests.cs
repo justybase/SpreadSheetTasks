@@ -153,11 +153,14 @@ public class ParityFoundationTests
     {
         // Freeze panes are emitted by the XLSB writer (BrtPane/BrtSel);
         // see XlsbSheetViewTests for the record-level checks.
+        // Stream writers spool to a temp file and publish on save/dispose.
         using var stream = new MemoryStream();
-        using var writer = new XlsbWriter(stream);
-        writer.AddSheet("Data");
-        var options = new SheetOptions { FreezePanes = "B2" };
-        writer.WriteSheet((object?[][])[["a", 1]], options);
+        using (var writer = new XlsbWriter(stream))
+        {
+            writer.AddSheet("Data");
+            var options = new SheetOptions { FreezePanes = "B2" };
+            writer.WriteSheet((object?[][])[["a", 1]], options);
+        }
         Assert.True(stream.Length > 0);
     }
 
