@@ -43,6 +43,7 @@
    - [UseMemoryStreamInXlsb](#usememorystreaminxlsb)
    - [Read in update mode (legacy XLSX API)](#read-in-update-mode-legacy-xlsx-api)
    - [GetExcelDataType / GetNativeValue](#getexceldatatype--getnativevalue)
+   - [Editable Workbook model](#editable-workbook-model)
 4. [Factory method](#factory-method-excelwritercreatewriter)
 5. [Update existing XLSX/XLSB workbooks](#update-existing-xlsxxlsb-workbooks)
 6. [Low-level existing XLSX writing](#low-level-existing-xlsx-writing)
@@ -1449,6 +1450,31 @@ union field.
 
 > **`GetNativeValue` / `GetNativeValues` are marked `[Obsolete]` and `[EditorBrowsable(Never)]`.** Use typed getters (`GetString`, `GetInt32`, etc.) for general code. Only use `GetNativeValue` in hot paths where every allocation counts. Always call `GetExcelDataType()` first to check the discriminator.
 
+### Editable Workbook model
+
+For random access by cell coordinate (the `load_workbook` analogue), load the
+workbook into the in-memory model, edit cells by A1 reference, and save.
+Saving applies only the changed cells through the format updater, so styles,
+objects and untouched sheets are preserved:
+
+```csharp
+using SpreadSheetTasks;
+
+using var workbook = Workbook.Load("data.xlsx"); // .xlsx, .xlsm or .xlsb
+Worksheet data = workbook["Data"];              // or workbook[0]
+data["B2"] = 999;
+data["D2"] = "new";
+data["A3"] = null;                              // clears the cell
+data["C4"] = new Formula("B2*2", value: 1998);
+workbook.Save();                    // overwrite the source file
+workbook.Save("copy.xlsx");         // …or save to a new path (rebinds the model)
+```
+
+`Worksheet` also offers `GetCell`/`SetCell`, `MaxRow`/`MaxColumn` (one-based)
+and `GetValues()` (the sheet as a null-padded jagged array from A1).
+Workbooks loaded from an `http://`/`https://` URI are read-only:
+`Save` throws `NotSupportedException`.
+
 ---
 
 ## Factory method (ExcelWriter.CreateWriter)
@@ -1633,7 +1659,8 @@ SpreadSheetTasks.Cli diff left.xlsx right.xlsx   # exit 1 when cells differ
 Commands: `inspect` (sheets, sizes, states, object counts and defined-name
 count, text or `--json`), `sheets`, `validate` (`--quick` skips reading
 rows), `convert --values-only` (streams cell values to the destination
-format; full-fidelity convert is refused until the Workbook model lands),
+format; full-fidelity cross-format convert is refused pending a
+part-preserving copy),
 `extract` (CSV/JSONL/JSON to stdout or an atomically written file, with
 `--header/--no-header`, `--formulas`, `--limit` and `--all-sheets` into a
 directory), `replace` (CSV/JSONL/JSON input with optional `--coerce` typing

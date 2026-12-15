@@ -2211,6 +2211,21 @@ public sealed partial class XlsxOrXlsbReadOrEdit : ExcelReaderAbstract, IDisposa
     public override int ResultsCount { get => _resultCount; }
     //private string Name { get => ActualSheetName; }
 
+    /// <summary>
+    /// Zero-based absolute row index of the row currently positioned on (for model loading).
+    /// <c>_prevRowNum</c> is the row last returned by <c>Read()</c>: for XLSB it is already
+    /// zero-based (the lookahead in <c>_rowNum</c> points at the next row), for XLSX it is
+    /// one-based in both the fast and XML paths.
+    /// </summary>
+    internal int AbsoluteRowIndex => _mode == Modes.xlsb
+        ? _prevRowNum
+        : _prevRowNum - 1;
+
+    /// <summary>Zero-based absolute column of sequential index 0 in the current row (for model loading).</summary>
+    internal int AbsoluteColumnBase => _numberOfFirstColumnWithData;
+
+    internal bool IsXlsbMode => _mode == Modes.xlsb;
+
     private int _rowCount = -2;
 
     /// <summary>
