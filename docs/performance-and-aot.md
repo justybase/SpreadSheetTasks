@@ -155,6 +155,29 @@ XLSB read and both writers are unchanged by the worksheet scanner. The scanner
 also removes the extra `BufferedStream` copy that used to sit in front of the
 deflate stream.
 
+### Quick comparison against Sylvan.Data.Excel
+
+Measured 2026-12-15 with the default (quick) BenchmarkDotNet job
+(`dotnet run --project source/Benchmark/Benchmark.csproj -c Release`,
+.NET 11.0.1, AMD Ryzen 7 7840HS; writes are the 50,000-row GENERAL fixture,
+reads are the 65K-row fixtures in `source/Benchmark/FilesToTest`):
+
+| Benchmark | Mean | Allocated |
+|---|---:|---:|
+| SpreadSheetTasks XLSB read 65K (`GetValues`) | 34.19 ms | 28.96 MB |
+| SpreadSheetTasks XLSB read 65K (no memory stream) | 51.67 ms | 13.86 MB |
+| SpreadSheetTasks XLSX read 65K (typed getters) | 82.13 ms | 0.59 MB |
+| SpreadSheetTasks XLSB write 50K rows | 34.4 ms | 12.41 MB |
+| Sylvan.Data.Excel XLSB write 50K rows | 38.4 ms | 6.69–7.84 MB |
+| SpreadSheetTasks XLSX write 50K rows | 51.3–52.3 ms | 11.83 MB |
+| Sylvan.Data.Excel XLSX write 50K rows | 51.6–51.8 ms | 9.37 MB |
+
+SpreadSheetTasks writes XLSB about 11% faster than Sylvan and XLSX at parity,
+trading roughly 1.3–1.9× the managed allocations; XLSB reading is fastest with
+the memory-stream-backed sheet stream and allocates least without it. Absolute
+numbers depend on CPU, storage and input files; rerun the command above to
+reproduce them on your machine.
+
 ### Numeric and date values
 
 Numbers and dates go through a small decimal fast path before the general
