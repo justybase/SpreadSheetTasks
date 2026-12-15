@@ -84,7 +84,10 @@ public sealed class Workbook : IDisposable
             : ParseNamedStyles(Path.GetFullPath(path), isXlsb);
         var workbook = new Workbook(remote ? null : Path.GetFullPath(path), isXlsb, sheets, namedStyles: namedStyles);
         if (!remote)
+        {
             workbook.ParseLoadedPivots(Path.GetFullPath(path), isXlsb);
+            workbook.ParseLoadedSlicers(Path.GetFullPath(path), isXlsb);
+        }
         return workbook;
     }
 
@@ -577,6 +580,445 @@ public sealed class Workbook : IDisposable
                 bySheet[sheetName] = pivots;
         }
         return bySheet;
+    }
+
+    private void ParseLoadedSlicers(string fullPath, bool isXlsb)
+    {
+        try
+        {
+            using var archive = ZipFile.OpenRead(fullPath);
+            var (slicersBySheet, timelinesBySheet) = isXlsb
+                ? ParseSlicersXlsb(archive)
+                : ParseSlicersXlsx(archive);
+            foreach (Worksheet sheet in _sheets)
+            {
+                if (slicersBySheet.TryGetValue(sheet.Name, out var slicers))
+                    sheet.SetSlicers(slicers);
+                if (timelinesBySheet.TryGetValue(sheet.Name, out var timelines))
+                    sheet.SetTimelines(timelines);
+            }
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException or System.Xml.XmlException or KeyNotFoundException)
+        {
+            // Slicer/timeline exposure is best-effort, like pivot exposure.
+        }
+    }
+
+    private static List<(string Id, string Target, string Type)> ReadTypedRelationships(ZipArchive archive, string relsPath)
+    {
+        var result = new List<(string, string, string)>();
+        byte[]? bytes = ReadEntryBytes(archive, relsPath);
+        if (bytes is null)
+            return result;
+        using var stream = new MemoryStream(bytes, writable: false);
+        XDocument document = XDocument.Load(stream);
+        XNamespace ns = document.Root!.Name.Namespace;
+        foreach (XElement rel in document.Root.Elements(ns + "Relationship"))
+        {
+            result.Add((
+                rel.Attribute("Id")?.Value ?? string.Empty,
+                rel.Attribute("Target")?.Value ?? string.Empty,
+                rel.Attribute("Type")?.Value ?? string.Empty));
+        }
+        return result;
+    }
+
+    private static Dictionary<string, (string? Anchor, int? Width, int? Height)> DrawingAnchors(
+        ZipArchive archive, string directory, string fileName)
+    {
+        var result = new Dictionary<string, (string?, int?, int?)>(StringComparer.Ordinal);
+        var rels = ReadTypedRelationships(archive, $"{directory}/_rels/{fileName}.rels");
+        foreach (var (_, target, type) in rels)
+        {
+            if (!type.EndsWith("/drawing", StringComparison.Ordinal))
+                continue;
+            string drawingPath = NormalizePivotTarget(directory, target);
+            if (ReadEntryBytes(archive, drawingPath) is not { } drawingBytes)
+                continue;
+            using var stream = new MemoryStream(drawingBytes, writable: false);
+            XDocument drawing = XDocument.Load(stream);
+            foreach (XElement anchorElement in drawing.Root!.Descendants().Where(e => e.Name.LocalName == "oneCellAnchor"))
+            {
+                string? name = anchorElement.Descendants().FirstOrDefault(e => e.Name.LocalName == "cNvPr")?.Attribute("name")?.Value;
+                if (name is null)
+                    continue;
+                string? colText = anchorElement.Descendants().FirstOrDefault(e => e.Name.LocalName == "col")?.Value;
+                string? rowText = anchorElement.Descendants().FirstOrDefault(e => e.Name.LocalName == "row")?.Value;
+                XElement? ext = anchorElement.Descendants().FirstOrDefault(e => e.Name.LocalName == "ext" && e.Attribute("cx") is not null);
+                int? width = long.TryParse(ext?.Attribute("cx")?.Value, out long cx) ? (int)(cx / 9525) : null;
+                int? height = long.TryParse(ext?.Attribute("cy")?.Value, out long cy) ? (int)(cy / 9525) : null;
+                string? anchor = int.TryParse(colText, out int col) && int.TryParse(rowText, out int row)
+                    ? $"{UpdaterXmlUtils.ColumnToLetters(col)}{row + 1}"
+                    : null;
+                result[name] = (anchor, width, height);
+            }
+        }
+        return result;
+    }
+
+    private static (Dictionary<string, List<SlicerInfo>> Slicers, Dictionary<string, List<TimelineInfo>> Timelines)
+        ParseSlicersXlsx(ZipArchive archive)
+    {
+        var slicersBySheet = new Dictionary<string, List<SlicerInfo>>(StringComparer.OrdinalIgnoreCase);
+        var timelinesBySheet = new Dictionary<string, List<TimelineInfo>>(StringComparer.OrdinalIgnoreCase);
+        byte[]? workbookBytes = ReadEntryBytes(archive, "xl/workbook.xml");
+        if (workbookBytes is null)
+            return (slicersBySheet, timelinesBySheet);
+        XNamespace relNs = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        using var wbStream = new MemoryStream(workbookBytes, writable: false);
+        XDocument workbook = XDocument.Load(wbStream);
+        XNamespace ns = workbook.Root!.Name.Namespace;
+        Dictionary<string, string> wbRels = ReadRelationships(archive, "xl/_rels/workbook.xml.rels");
+        var wbTypedRels = ReadTypedRelationships(archive, "xl/_rels/workbook.xml.rels");
+
+        var tableNameById = new Dictionary<int, string>();
+        foreach (ZipArchiveEntry entry in archive.Entries)
+        {
+            if (!entry.FullName.StartsWith("xl/tables/", StringComparison.Ordinal)
+                || !entry.FullName.EndsWith(".xml", StringComparison.Ordinal))
+            {
+                continue;
+            }
+            using var stream = entry.Open();
+            XDocument tableDoc = XDocument.Load(stream);
+            XElement root = tableDoc.Root!;
+            if (int.TryParse(root.Attribute("id")?.Value, out int tableId))
+                tableNameById[tableId] = root.Attribute("displayName")?.Value ?? root.Attribute("name")?.Value ?? string.Empty;
+        }
+
+        var slicerCaches = new Dictionary<string, (string? Field, string? Pivot, string? Table, List<int>? Selected)>(StringComparer.Ordinal);
+        foreach (var (_, target, type) in wbTypedRels)
+        {
+            if (!type.EndsWith("/slicerCache", StringComparison.Ordinal))
+                continue;
+            string cachePath = NormalizePivotTarget("xl", target);
+            if (ReadEntryBytes(archive, cachePath) is not { } cacheBytes)
+                continue;
+            using var cacheStream = new MemoryStream(cacheBytes, writable: false);
+            XDocument cacheDoc = XDocument.Load(cacheStream);
+            XElement root = cacheDoc.Root!;
+            string cacheName = root.Attribute("name")?.Value ?? string.Empty;
+            string? field = root.Attribute("sourceName")?.Value;
+            string? pivotName = root.Descendants().FirstOrDefault(e => e.Name.LocalName == "pivotTable")?.Attribute("name")?.Value;
+            XElement? tableCache = root.Descendants().FirstOrDefault(e => e.Name.LocalName == "tableSlicerCache");
+            string? tableName = null;
+            if (tableCache is not null && int.TryParse(tableCache.Attribute("tableId")?.Value, out int tableId))
+                tableNameById.TryGetValue(tableId, out tableName);
+            List<int>? selected = null;
+            XElement? tabular = root.Descendants().FirstOrDefault(e => e.Name.LocalName == "tabular");
+            if (tabular is not null)
+            {
+                selected = [];
+                foreach (XElement item in tabular.Descendants().Where(e => e.Name.LocalName == "i"))
+                {
+                    if (item.Attribute("s")?.Value == "1" && int.TryParse(item.Attribute("x")?.Value, out int x))
+                        selected.Add(x);
+                }
+            }
+            slicerCaches[cacheName] = (field, pivotName, tableName, selected);
+        }
+
+        var timelineCaches = new Dictionary<string, (string? Field, string? Pivot, DateTime? Start, DateTime? End)>(StringComparer.Ordinal);
+        foreach (var (_, target, type) in wbTypedRels)
+        {
+            if (!type.EndsWith("/timelineCache", StringComparison.Ordinal))
+                continue;
+            string cachePath = NormalizePivotTarget("xl", target);
+            if (ReadEntryBytes(archive, cachePath) is not { } cacheBytes)
+                continue;
+            using var cacheStream = new MemoryStream(cacheBytes, writable: false);
+            XDocument cacheDoc = XDocument.Load(cacheStream);
+            XElement root = cacheDoc.Root!;
+            string cacheName = root.Attribute("name")?.Value ?? string.Empty;
+            string? pivotName = root.Descendants().FirstOrDefault(e => e.Name.LocalName == "pivotTable")?.Attribute("name")?.Value;
+            XElement? bounds = root.Descendants().FirstOrDefault(e => e.Name.LocalName == "bounds");
+            DateTime? ParseDate(string? text) => DateTime.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out DateTime dt) ? dt : null;
+            timelineCaches[cacheName] = (
+                root.Attribute("sourceName")?.Value,
+                pivotName,
+                ParseDate(bounds?.Attribute("startDate")?.Value),
+                ParseDate(bounds?.Attribute("endDate")?.Value));
+        }
+
+        foreach (XElement sheetElement in workbook.Root.Element(ns + "sheets")?.Elements(ns + "sheet") ?? [])
+        {
+            string sheetName = sheetElement.Attribute("name")?.Value ?? string.Empty;
+            string? rid = sheetElement.Attribute(relNs + "id")?.Value;
+            if (rid is null || !wbRels.TryGetValue(rid, out string? sheetTarget))
+                continue;
+            string sheetPath = NormalizePivotTarget("xl", sheetTarget);
+            string directory = sheetPath[..sheetPath.LastIndexOf('/')];
+            string fileName = sheetPath[(sheetPath.LastIndexOf('/') + 1)..];
+            var anchors = DrawingAnchors(archive, directory, fileName);
+            var sheetTypedRels = ReadTypedRelationships(archive, $"{directory}/_rels/{fileName}.rels");
+            var slicers = new List<SlicerInfo>();
+            var timelines = new List<TimelineInfo>();
+            foreach (var (_, target, type) in sheetTypedRels)
+            {
+                if (type.EndsWith("/slicer", StringComparison.Ordinal))
+                {
+                    string partPath = NormalizePivotTarget(directory, target);
+                    if (ReadEntryBytes(archive, partPath) is not { } partBytes)
+                        continue;
+                    using var partStream = new MemoryStream(partBytes, writable: false);
+                    XDocument partDoc = XDocument.Load(partStream);
+                    foreach (XElement slicer in partDoc.Root!.Descendants().Where(e => e.Name.LocalName == "slicer"))
+                    {
+                        string name = slicer.Attribute("name")?.Value ?? string.Empty;
+                        string cacheName = slicer.Attribute("cache")?.Value ?? string.Empty;
+                        slicerCaches.TryGetValue(cacheName, out var cacheInfo);
+                        anchors.TryGetValue(name, out var anchor);
+                        slicers.Add(new SlicerInfo
+                        {
+                            Name = name,
+                            CacheName = cacheName,
+                            Caption = slicer.Attribute("caption")?.Value,
+                            Columns = int.TryParse(slicer.Attribute("columnCount")?.Value, out int cols) ? cols : 1,
+                            IsPivotSlicer = cacheInfo.Pivot is not null,
+                            FieldName = cacheInfo.Field,
+                            PivotName = cacheInfo.Pivot,
+                            TableName = cacheInfo.Table,
+                            Anchor = anchor.Anchor,
+                            Width = anchor.Width,
+                            Height = anchor.Height,
+                            SelectedIndexes = cacheInfo.Selected,
+                        });
+                    }
+                }
+                else if (type.EndsWith("/timeline", StringComparison.Ordinal))
+                {
+                    string partPath = NormalizePivotTarget(directory, target);
+                    if (ReadEntryBytes(archive, partPath) is not { } partBytes)
+                        continue;
+                    using var partStream = new MemoryStream(partBytes, writable: false);
+                    XDocument partDoc = XDocument.Load(partStream);
+                    foreach (XElement timeline in partDoc.Root!.Descendants().Where(e => e.Name.LocalName == "timeline"))
+                    {
+                        string name = timeline.Attribute("name")?.Value ?? string.Empty;
+                        string cacheName = timeline.Attribute("cache")?.Value ?? string.Empty;
+                        timelineCaches.TryGetValue(cacheName, out var cacheInfo);
+                        anchors.TryGetValue(name, out var anchor);
+                        timelines.Add(new TimelineInfo
+                        {
+                            Name = name,
+                            CacheName = cacheName,
+                            Caption = timeline.Attribute("caption")?.Value,
+                            FieldName = cacheInfo.Field,
+                            PivotName = cacheInfo.Pivot,
+                            Start = cacheInfo.Start,
+                            End = cacheInfo.End,
+                            Anchor = anchor.Anchor,
+                            Width = anchor.Width,
+                            Height = anchor.Height,
+                        });
+                    }
+                }
+            }
+            if (slicers.Count > 0)
+                slicersBySheet[sheetName] = slicers;
+            if (timelines.Count > 0)
+                timelinesBySheet[sheetName] = timelines;
+        }
+        return (slicersBySheet, timelinesBySheet);
+    }
+
+    private static (Dictionary<string, List<SlicerInfo>> Slicers, Dictionary<string, List<TimelineInfo>> Timelines)
+        ParseSlicersXlsb(ZipArchive archive)
+    {
+        var slicersBySheet = new Dictionary<string, List<SlicerInfo>>(StringComparer.OrdinalIgnoreCase);
+        var timelinesBySheet = new Dictionary<string, List<TimelineInfo>>(StringComparer.OrdinalIgnoreCase);
+        byte[]? workbookBytes = ReadEntryBytes(archive, "xl/workbook.bin");
+        if (workbookBytes is null)
+            return (slicersBySheet, timelinesBySheet);
+        var wbTypedRels = ReadTypedRelationships(archive, "xl/_rels/workbook.bin.rels");
+
+        var sheetNameByPart = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var record in XlsbFormulaContext.ReadRecords(workbookBytes))
+        {
+            if (record.Id != 0x9C || record.DataEnd - record.DataStart < 12)
+                continue;
+            int cursor = record.DataStart + 8;
+            (string relId, int afterRel) = ReadWideString(workbookBytes, cursor, record.DataEnd);
+            (string name, _) = ReadWideString(workbookBytes, afterRel, record.DataEnd);
+            Dictionary<string, string> wbRels = ReadRelationships(archive, "xl/_rels/workbook.bin.rels");
+            if (relId.Length > 0 && wbRels.TryGetValue(relId, out string? target))
+                sheetNameByPart[NormalizePivotTarget("xl", target)] = name;
+        }
+
+        var tableNameById = new Dictionary<int, string>();
+        foreach (ZipArchiveEntry entry in archive.Entries)
+        {
+            if (!entry.FullName.StartsWith("xl/tables/", StringComparison.Ordinal)
+                || !entry.FullName.EndsWith(".bin", StringComparison.Ordinal))
+            {
+                continue;
+            }
+            byte[]? bytes = ReadEntryBytes(archive, entry.FullName);
+            if (bytes is null)
+                continue;
+            foreach (var record in XlsbFormulaContext.ReadRecords(bytes))
+            {
+                if (record.Id != 0x157 || record.DataEnd - record.DataStart < 64)
+                    continue;
+                int tableId = (int)BitConverter.ToUInt32(bytes, record.DataStart + 20);
+                uint nameCount = BitConverter.ToUInt32(bytes, record.DataStart + 64);
+                string tableName = nameCount == 0xFFFFFFFFu
+                    ? string.Empty
+                    : ReadWideString(bytes, record.DataStart + 64, record.DataEnd).Value;
+                if (tableName.Length > 0)
+                    tableNameById[tableId] = tableName;
+                break;
+            }
+        }
+
+        var slicerCaches = new Dictionary<string, (string? Field, string? Pivot, string? Table, List<int>? Selected)>(StringComparer.Ordinal);
+        foreach (var (_, target, type) in wbTypedRels)
+        {
+            if (!type.EndsWith("/slicerCache", StringComparison.Ordinal))
+                continue;
+            string cachePath = NormalizePivotTarget("xl", target);
+            if (ReadEntryBytes(archive, cachePath) is not { } cacheBytes)
+                continue;
+            string cacheName = string.Empty;
+            string? field = null;
+            string? pivotName = null;
+            string? tableName = null;
+            List<int>? selected = null;
+            foreach (var record in XlsbFormulaContext.ReadRecords(cacheBytes))
+            {
+                if (record.Id == 0x435 && record.DataEnd - record.DataStart >= 4)
+                {
+                    (cacheName, int afterName) = ReadWideString(cacheBytes, record.DataStart, record.DataEnd);
+                    field = ReadWideString(cacheBytes, afterName, record.DataEnd).Value;
+                }
+                else if (record.Id == 0x81D && record.DataEnd - record.DataStart >= 12)
+                {
+                    int tableId = (int)BitConverter.ToUInt32(cacheBytes, record.DataStart + 8);
+                    tableNameById.TryGetValue(tableId, out tableName);
+                }
+                else if (record.Id == 0x43D && record.DataEnd - record.DataStart >= 12)
+                {
+                    pivotName = ReadWideString(cacheBytes, record.DataStart + 8, record.DataEnd).Value;
+                }
+                else if (record.Id == 0x44E && record.DataEnd - record.DataStart >= 4)
+                {
+                    uint itemCount = BitConverter.ToUInt32(cacheBytes, record.DataStart);
+                    selected = [];
+                    for (uint i = 0; i < itemCount; i++)
+                    {
+                        int offset = record.DataStart + 4 + (int)i * 5;
+                        if (offset + 5 > record.DataEnd)
+                            break;
+                        int itemIndex = (int)BitConverter.ToUInt32(cacheBytes, offset);
+                        if (cacheBytes[offset + 4] == 1)
+                            selected.Add(itemIndex);
+                    }
+                }
+            }
+            if (cacheName.Length > 0)
+                slicerCaches[cacheName] = (field, pivotName, tableName, selected);
+        }
+
+        var timelineCaches = new Dictionary<string, (string? Field, string? Pivot, DateTime? Start, DateTime? End)>(StringComparer.Ordinal);
+        foreach (var (_, target, type) in wbTypedRels)
+        {
+            if (!type.EndsWith("/timelineCache", StringComparison.Ordinal))
+                continue;
+            string cachePath = NormalizePivotTarget("xl", target);
+            if (ReadEntryBytes(archive, cachePath) is not { } cacheBytes)
+                continue;
+            using var cacheStream = new MemoryStream(cacheBytes, writable: false);
+            XDocument cacheDoc = XDocument.Load(cacheStream);
+            XElement root = cacheDoc.Root!;
+            string cacheName = root.Attribute("name")?.Value ?? string.Empty;
+            string? pivotName = root.Descendants().FirstOrDefault(e => e.Name.LocalName == "pivotTable")?.Attribute("name")?.Value;
+            XElement? bounds = root.Descendants().FirstOrDefault(e => e.Name.LocalName == "bounds");
+            DateTime? ParseDate2(string? text) => DateTime.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out DateTime dt) ? dt : null;
+            timelineCaches[cacheName] = (
+                root.Attribute("sourceName")?.Value,
+                pivotName,
+                ParseDate2(bounds?.Attribute("startDate")?.Value),
+                ParseDate2(bounds?.Attribute("endDate")?.Value));
+        }
+
+        foreach (string sheetPart in sheetNameByPart.Keys.ToList())
+        {
+            string sheetName = sheetNameByPart[sheetPart];
+            string directory = sheetPart[..sheetPart.LastIndexOf('/')];
+            string fileName = sheetPart[(sheetPart.LastIndexOf('/') + 1)..];
+            var anchors = DrawingAnchors(archive, directory, fileName);
+            var sheetTypedRels = ReadTypedRelationships(archive, $"{directory}/_rels/{fileName}.rels");
+            var slicers = new List<SlicerInfo>();
+            var timelines = new List<TimelineInfo>();
+            foreach (var (_, target, type) in sheetTypedRels)
+            {
+                if (type.EndsWith("/slicer", StringComparison.Ordinal))
+                {
+                    string partPath = NormalizePivotTarget(directory, target);
+                    if (ReadEntryBytes(archive, partPath) is not { } partBytes)
+                        continue;
+                    foreach (var record in XlsbFormulaContext.ReadRecords(partBytes))
+                    {
+                        if (record.Id != 0x43B || record.DataEnd - record.DataStart < 21)
+                            continue;
+                        int columns = (int)BitConverter.ToUInt32(partBytes, record.DataStart + 5);
+                        (string name, int afterName) = ReadWideString(partBytes, record.DataStart + 17, record.DataEnd);
+                        (string cacheName, int afterCache) = ReadWideString(partBytes, afterName, record.DataEnd);
+                        string caption = ReadWideString(partBytes, afterCache, record.DataEnd).Value;
+                        slicerCaches.TryGetValue(cacheName, out var cacheInfo);
+                        anchors.TryGetValue(name, out var anchor);
+                        slicers.Add(new SlicerInfo
+                        {
+                            Name = name,
+                            CacheName = cacheName,
+                            Caption = caption.Length > 0 ? caption : null,
+                            Columns = columns,
+                            IsPivotSlicer = cacheInfo.Pivot is not null,
+                            FieldName = cacheInfo.Field,
+                            PivotName = cacheInfo.Pivot,
+                            TableName = cacheInfo.Table,
+                            Anchor = anchor.Anchor,
+                            Width = anchor.Width,
+                            Height = anchor.Height,
+                            SelectedIndexes = cacheInfo.Selected,
+                        });
+                    }
+                }
+                else if (type.EndsWith("/timeline", StringComparison.Ordinal))
+                {
+                    string partPath = NormalizePivotTarget(directory, target);
+                    if (ReadEntryBytes(archive, partPath) is not { } partBytes)
+                        continue;
+                    using var partStream = new MemoryStream(partBytes, writable: false);
+                    XDocument partDoc = XDocument.Load(partStream);
+                    foreach (XElement timeline in partDoc.Root!.Descendants().Where(e => e.Name.LocalName == "timeline"))
+                    {
+                        string name = timeline.Attribute("name")?.Value ?? string.Empty;
+                        string cacheName = timeline.Attribute("cache")?.Value ?? string.Empty;
+                        timelineCaches.TryGetValue(cacheName, out var cacheInfo);
+                        anchors.TryGetValue(name, out var anchor);
+                        timelines.Add(new TimelineInfo
+                        {
+                            Name = name,
+                            CacheName = cacheName,
+                            Caption = timeline.Attribute("caption")?.Value,
+                            FieldName = cacheInfo.Field,
+                            PivotName = cacheInfo.Pivot,
+                            Start = cacheInfo.Start,
+                            End = cacheInfo.End,
+                            Anchor = anchor.Anchor,
+                            Width = anchor.Width,
+                            Height = anchor.Height,
+                        });
+                    }
+                }
+            }
+            if (slicers.Count > 0)
+                slicersBySheet[sheetName] = slicers;
+            if (timelines.Count > 0)
+                timelinesBySheet[sheetName] = timelines;
+        }
+        return (slicersBySheet, timelinesBySheet);
     }
 
     private static int GetInt(XElement element, string attribute)
@@ -1307,6 +1749,40 @@ public sealed class PivotInfo
     }
 }
 
+/// <summary>A slicer definition loaded from the file (hosted on <see cref="Worksheet.Slicers"/>).</summary>
+public sealed class SlicerInfo
+{
+    public required string Name { get; init; }
+    public required string CacheName { get; init; }
+    public string? Caption { get; init; }
+    public int Columns { get; init; } = 1;
+    public bool IsPivotSlicer { get; init; }
+    public string? FieldName { get; init; }
+    public string? PivotName { get; init; }
+    public string? TableName { get; init; }
+    public string? Anchor { get; init; }
+    public int? Width { get; init; }
+    public int? Height { get; init; }
+
+    /// <summary>Selected item indexes for pivot slicers; null when not stored that way (table slicers).</summary>
+    public IReadOnlyList<int>? SelectedIndexes { get; init; }
+}
+
+/// <summary>A timeline definition loaded from the file (hosted on <see cref="Worksheet.Timelines"/>).</summary>
+public sealed class TimelineInfo
+{
+    public required string Name { get; init; }
+    public required string CacheName { get; init; }
+    public string? Caption { get; init; }
+    public string? FieldName { get; init; }
+    public string? PivotName { get; init; }
+    public DateTime? Start { get; init; }
+    public DateTime? End { get; init; }
+    public string? Anchor { get; init; }
+    public int? Width { get; init; }
+    public int? Height { get; init; }
+}
+
 /// <summary>
 /// One worksheet of a loaded <see cref="Workbook"/>: cell values keyed by
 /// absolute zero-based row/column, edited through A1 references such as
@@ -1343,6 +1819,19 @@ public sealed class Worksheet
     public IReadOnlyList<PivotInfo> Pivots => _pivots;
 
     internal void SetPivots(List<PivotInfo> pivots) => _pivots = pivots;
+
+    private List<SlicerInfo> _slicers = [];
+    private List<TimelineInfo> _timelines = [];
+
+    /// <summary>Slicers hosted on this worksheet (loaded workbooks only; empty otherwise).</summary>
+    public IReadOnlyList<SlicerInfo> Slicers => _slicers;
+
+    /// <summary>Timelines hosted on this worksheet (loaded workbooks only; empty otherwise).</summary>
+    public IReadOnlyList<TimelineInfo> Timelines => _timelines;
+
+    internal void SetSlicers(List<SlicerInfo> slicers) => _slicers = slicers;
+
+    internal void SetTimelines(List<TimelineInfo> timelines) => _timelines = timelines;
 
     private readonly List<string> _removedPivots = [];
     private readonly List<(string OldName, string NewName)> _renamedPivots = [];

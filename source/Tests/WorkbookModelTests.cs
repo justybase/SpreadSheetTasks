@@ -411,6 +411,57 @@ public class WorkbookModelTests
         }
     }
 
+    [Theory]
+    [InlineData(".xlsx")]
+    [InlineData(".xlsb")]
+    public void Workbook_Load_ParsesSlicersAndTimelines(string extension)
+    {
+        string path = SylvanInteropTestHelpers.CreateTempExcelPath(extension);
+        try
+        {
+            var table = new ExcelTable("SalesTable", "A1:C4");
+            using (var writer = ExcelWriter.CreateWriter(path))
+            {
+                writer.AddSheet("Data");
+                writer.WriteSheet(new object?[][]
+                {
+                    ["Region", "When", "Sales"],
+                    ["North", new DateTime(2024, 1, 15), 1300],
+                    ["South", new DateTime(2024, 6, 20), 1600],
+                    ["North", new DateTime(2024, 11, 5), 1400],
+                }, new SheetOptions
+                {
+                    Tables = [table],
+                    Slicers = [new Slicer("SalesTable", "Region", anchor: "D2", width: 160, height: 200)],
+                    Pivots =
+                    [
+                        new PivotTable(table, rows: "Region",
+                            values: [new PivotValue("Sales")], location: "A6", name: "ByRegion"),
+                    ],
+                    Timelines = [new Timeline("ByRegion", "When", anchor: "E5")],
+                }, headers: false);
+            }
+
+            using var workbook = Workbook.Load(path);
+            SlicerInfo slicer = Assert.Single(workbook["Data"].Slicers);
+            Assert.False(slicer.IsPivotSlicer);
+            Assert.Equal("Region", slicer.FieldName);
+            Assert.Equal("SalesTable", slicer.TableName);
+            Assert.Equal("D2", slicer.Anchor);
+
+            TimelineInfo timeline = Assert.Single(workbook["Data"].Timelines);
+            Assert.Equal("When", timeline.FieldName);
+            Assert.Equal("ByRegion", timeline.PivotName);
+            Assert.Equal(new DateTime(2024, 1, 1), timeline.Start);
+            Assert.Equal(new DateTime(2025, 1, 1), timeline.End);
+            Assert.Equal("E5", timeline.Anchor);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
     [Fact]
     public void Workbook_SaveInPlace_OverwritesSource()
     {
