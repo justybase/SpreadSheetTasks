@@ -23,6 +23,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   with the reader's new `ReturnFormulas` option (shared formulas expanded
   per cell; `ExcelDataType.Formula`). XLSB formula writing/reading refuses
   with `UnsupportedFeatureException` until the BIFF12 compiler lands.
+- XLSX hyperlinks: `Hyperlink` cell values with external targets
+  (http/https/mailto/ftp, optional tooltip) and internal `#Sheet!A1`
+  locations, written with per-sheet relationships; internal targets are
+  validated against the workbook's sheets at save. XLSB refuses hyperlink
+  values for now.
 - `docs/parity.md`: a living feature-parity matrix against xlspy that tracks
   what is implemented, per format, and what is planned.
 

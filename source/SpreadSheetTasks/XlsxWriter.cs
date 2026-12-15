@@ -18,6 +18,8 @@ namespace SpreadSheetTasks
         private readonly int _bufferSize;
         internal static readonly string[] _letters;
         private readonly bool _useScharedStrings;
+        private readonly Dictionary<int, List<(string Reference, Hyperlink Link)>> _sheetHyperlinks = [];
+        private int? _hyperlinkStyleXf;
 
         private const double _dateTimeWidth = 16.0;
         private const double _dateWidth = 10.140625;
@@ -388,6 +390,76 @@ namespace SpreadSheetTasks
             return $"<sheetViews><sheetView{tabSelected} workbookViewId=\"0\"{viewAttributes}>{pane}</sheetView></sheetViews><sheetFormatPr defaultRowHeight=\"15\"/>";
         }
 
+        private void WriteHyperlinkCell(Hyperlink hyperlink, bool hasGap, int column, int rowNumber, int styleXf)
+        {
+            string reference = _letters[column + _currentStartingColumn] + rowNumber;
+            if (!_sheetHyperlinks.TryGetValue(sheetCnt, out var links))
+            {
+                links = [];
+                _sheetHyperlinks[sheetCnt] = links;
+            }
+            links.Add((reference, hyperlink));
+
+            string label = hyperlink.Text;
+            WriteCellStart(hasGap, column, rowNumber, styleXf);
+            if (!_useScharedStrings)
+            {
+                if (ShouldPreserveWhitespace(label))
+                    WriteStringToBuffer(" t=\"inlineStr\"><is><t xml:space=\"preserve\">");
+                else
+                    WriteStringToBuffer(" t=\"inlineStr\"><is><t>");
+                WriteXmlEscapedToBuffer(label);
+                WriteStringToBuffer("</t></is></c>");
+            }
+            else
+            {
+                ref var dicRefValue = ref CollectionsMarshal.GetValueRefOrAddDefault(_sstDic, label, out bool exists);
+                if (!exists)
+                {
+                    dicRefValue = _sstCntUnique;
+                    _sstCntUnique++;
+                }
+                WriteStringToBuffer(" t=\"s\"><v>");
+                WriteInt32ToBuffer(dicRefValue);
+                WriteStringToBuffer("</v></c>");
+                _sstCntAll++;
+            }
+        }
+
+        private string BuildHyperlinksXml()
+        {
+            if (!_sheetHyperlinks.TryGetValue(sheetCnt, out var links) || links.Count == 0)
+                return string.Empty;
+            var builder = new StringBuilder();
+            builder.Append("<hyperlinks>");
+            int relId = 0;
+            foreach (var (reference, link) in links)
+            {
+                builder.Append("<hyperlink ref=\"").Append(reference).Append('"');
+                if (link.IsInternal)
+                {
+                    builder.Append(" location=\"").Append(EscapeXmlAttribute(link.Location!)).Append('"');
+                }
+                else
+                {
+                    relId++;
+                    builder.Append(" r:id=\"rId").Append(relId).Append('"');
+                }
+
+                if (link.Tooltip is not null)
+                    builder.Append(" tooltip=\"").Append(EscapeXmlAttribute(link.Tooltip)).Append('"');
+                builder.Append("/>");
+            }
+            builder.Append("</hyperlinks>");
+            return builder.ToString();
+        }
+
+        internal static string EscapeXmlAttribute(string value) => value
+            .Replace("&", "&amp;")
+            .Replace("<", "&lt;")
+            .Replace(">", "&gt;")
+            .Replace("\"", "&quot;");
+
         private string BuildMergeCellsXml()
         {
             if (_activeSheetOptions is null || _activeSheetOptions.Merges.Length == 0)
@@ -571,6 +643,7 @@ namespace SpreadSheetTasks
                 sheetWritter.Write($"<autoFilter ref=\"{_letters[startingColumn]}{filterFirstRow}:{_letters[ColumnCount - 1 + startingColumn]}{rowNum + startingRow}\"/>");
             }
             sheetWritter.Write(BuildMergeCellsXml());
+            sheetWritter.Write(BuildHyperlinksXml());
             sheetWritter.Write("<pageMargins left=\"0.7\" right=\"0.7\" top=\"0.75\" bottom=\"0.75\" header=\"0.3\" footer=\"0.3\"/></worksheet>");
 
             //System.NotSupportedException: 'This stream from ZipArchiveEntry does not support seeking.'
@@ -765,8 +838,20 @@ namespace SpreadSheetTasks
                         WriteFormulaCell(innerFormula, hasGap, column, rowNumber, fmtXfIndex);
                     else if (innerVal is DataTableFormula innerDataTable)
                         WriteDataTableFormulaCell(innerDataTable, hasGap, column, rowNumber, fmtXfIndex);
+                    else if (innerVal is Hyperlink innerHyperlink)
+                        WriteHyperlinkCell(innerHyperlink, hasGap, column, rowNumber, fmtXfIndex);
                     else
                         WriteFormattedCell(innerVal, fmtXfIndex, column, rowNumber, hasGap);
+                    lastWrittenColumn = column;
+                    continue;
+                }
+
+                if (rawVal is Hyperlink hyperlink)
+                {
+                    int hyperlinkStyleXf = cellStyle is not null
+                        ? RegisterStyle(cellStyle)
+                        : (_hyperlinkStyleXf ??= RegisterStyle(new CellStyle { FontColor = "0563C1", Underline = true }));
+                    WriteHyperlinkCell(hyperlink, hasGap, column, rowNumber, hyperlinkStyleXf);
                     lastWrittenColumn = column;
                     continue;
                 }
@@ -1085,9 +1170,83 @@ namespace SpreadSheetTasks
             }
         }
 
+        private void ValidateHyperlinkTargets()
+        {
+            if (_sheetHyperlinks.Count == 0)
+                return;
+            var sheetNames = new HashSet<string>(_sheetList.Select(sheet => sheet.name), StringComparer.OrdinalIgnoreCase);
+            foreach (var links in _sheetHyperlinks.Values)
+            {
+                foreach (var (_, link) in links)
+                {
+                    if (!link.IsInternal)
+                        continue;
+                    string? sheetName = ParseInternalSheetName(link.Location!);
+                    if (sheetName is not null && !sheetNames.Contains(sheetName))
+                    {
+                        throw new InvalidOperationException(
+                            $"Hyperlink target '{link.Target}' refers to sheet '{sheetName}', which is not in the workbook.");
+                    }
+                }
+            }
+        }
+
+        private static string? ParseInternalSheetName(string location)
+        {
+            if (location.StartsWith('\''))
+            {
+                var builder = new StringBuilder();
+                for (int i = 1; i < location.Length; i++)
+                {
+                    if (location[i] == '\'')
+                    {
+                        if (i + 1 < location.Length && location[i + 1] == '\'')
+                        {
+                            builder.Append('\'');
+                            i++;
+                            continue;
+                        }
+
+                        return i + 1 < location.Length && location[i + 1] == '!' ? builder.ToString() : null;
+                    }
+
+                    builder.Append(location[i]);
+                }
+
+                return null;
+            }
+
+            int bang = location.IndexOf('!');
+            return bang > 0 ? location[..bang] : null;
+        }
+
+        private void WriteHyperlinkRels()
+        {
+            foreach (var (sheetIndex, links) in _sheetHyperlinks)
+            {
+                var external = links.Where(entry => !entry.Link.IsInternal).ToList();
+                if (external.Count == 0)
+                    continue;
+                string archiveName = _sheetList[sheetIndex].nameInArchive;
+                var entry = _excelArchiveFile.CreateEntry($"xl/worksheets/_rels/{archiveName}.xml.rels");
+                using var writer = new FormattingStreamWriter(entry.Open(), CultureInfo.InvariantCulture.NumberFormat);
+                writer.Write("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">");
+                int relId = 0;
+                foreach (var (_, link) in external)
+                {
+                    relId++;
+                    writer.Write($"<Relationship Id=\"rId{relId}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"{EscapeXmlAttribute(link.Target)}\" TargetMode=\"External\"/>");
+                }
+                writer.Write("</Relationships>");
+            }
+        }
+
         private const string _filterDefinedName = "_xlnm._FilterDatabase";
         internal override void FinalizeFile()
         {
+            ValidateHyperlinkTargets();
+            WriteHyperlinkRels();
+
             var e1 = _excelArchiveFile.CreateEntry("[Content_Types].xml");
 
             using (var writer = new FormattingStreamWriter(e1.Open(), CultureInfo.InvariantCulture.NumberFormat))

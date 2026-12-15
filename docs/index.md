@@ -290,6 +290,23 @@ XLSB formula writing and reading are refused with
 `UnsupportedFeatureException` until the BIFF12 formula compiler lands; see
 [the parity matrix](parity.md).
 
+### Hyperlinks
+
+A `Hyperlink` value displays its text (or the target) and links the cell.
+External targets must be `http`, `https`, `mailto` or `ftp` URLs; a target
+starting with `#` links inside the workbook. Internal targets are checked
+against the workbook's sheet names when the file is saved.
+
+```csharp
+writer.WriteSheet(new object?[][]
+{
+    new object?[] { "Report", new Hyperlink("https://example.com/report", text: "Open report", tooltip: "Q3") },
+    new object?[] { "Sales", new Hyperlink("#'Sales Data'!B2", text: "Go to sales") },
+}, headers: false);
+```
+
+XLSX only for now; the XLSB writer refuses `Hyperlink` values.
+
 ### Multi-sheet write
 
 ```csharp

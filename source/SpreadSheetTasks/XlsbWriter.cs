@@ -509,6 +509,12 @@ namespace SpreadSheetTasks
                         "Writing formulas to XLSB is not supported yet (the BIFF12 formula compiler is planned); write XLSX, or pass the cached value only.");
                 }
 
+                if (rawVal is Hyperlink)
+                {
+                    throw new UnsupportedFeatureException(
+                        "Writing hyperlinks to XLSB is not supported yet; write XLSX, or pass the link text only.");
+                }
+
                 if (rawVal is FormattedCell fc)
                 {
                     int fmtXfIndex = cellStyle is not null
@@ -678,6 +684,12 @@ namespace SpreadSheetTasks
             {
                 throw new UnsupportedFeatureException(
                     "Writing formulas to XLSB is not supported yet (the BIFF12 formula compiler is planned); write XLSX, or pass the cached value only.");
+            }
+
+            if (val is Hyperlink)
+            {
+                throw new UnsupportedFeatureException(
+                    "Writing hyperlinks to XLSB is not supported yet; write XLSX, or pass the link text only.");
             }
 
             if (val is string s)

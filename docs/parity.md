@@ -56,7 +56,7 @@ Status levels:
 | Formulas: read text (`ReturnFormulas`) | L1 | L0 | XLSX implemented: plain, array and shared formulas (expanded per cell) in both the fast scanner and the `XmlReader` path. XLSB refused at open. |
 | Array / spill / data-table formulas | L1 | L0 | Legacy array (`ArrayFormula`/`Formula.ArrayRef`) and data-table (`DataTableFormula`) write in XLSX; read back at their anchor. Dynamic-array spill is refused in the `Formula` constructor until `xl/metadata.xml` support lands. |
 | Future functions (`_xlfn.`) / `LET`/`LAMBDA` (`_xlpm.`) | L1 | L0 | XLSX writer prefixes post-2007 functions and `LET`/`LAMBDA` parameters. |
-| Hyperlinks | L0 | L0 | Planned (Faza 1). |
+| Hyperlinks | L1 | L0 | XLSX write implemented (Faza 1): external (http/https/mailto/ftp, tooltip) and internal (`#Sheet!A1`) targets, per-sheet rels, internal targets validated at save. XLSB refused. Streaming reader does not report links (as in xlspy); model read planned (Faza 5). |
 | Rich text cells | L0 | L0 | Read back as plain text today. Planned (Faza 1). |
 | Input coercion (`strings_to_*`, NaN/Inf policy) | L0 | L0 | Planned (Faza 1). |
 
