@@ -180,6 +180,13 @@ public sealed class SheetOptions
     /// <see cref="Tables"/> of the same call). Supported by both writers.
     /// </summary>
     public IReadOnlyList<PivotTable>? Pivots { get; init; }
+
+    /// <summary>
+    /// Table slicers filtering a table written by the same
+    /// <c>WriteSheet</c> call. Supported by <c>XlsxWriter</c>; XLSB slicer
+    /// parts are planned.
+    /// </summary>
+    public IReadOnlyList<Slicer>? Slicers { get; init; }
 }
 
 /// <summary>Validated, format-independent form of <see cref="SheetOptions"/>.</summary>
@@ -203,6 +210,7 @@ internal sealed class ResolvedSheetOptions
     public required SparklineGroup[] Sparklines { get; init; }
     public required Shape[] Shapes { get; init; }
     public required PivotTable[] Pivots { get; init; }
+    public required Slicer[] Slicers { get; init; }
     public PrintSettings? PrintSettings { get; init; }
     public SheetProtection? SheetProtection { get; init; }
     public (int XSplit, int YSplit, string TopLeftCell, string ActivePane)? Freeze { get; init; }
@@ -232,6 +240,7 @@ internal sealed class ResolvedSheetOptions
         if (Sparklines.Length > 0) yield return nameof(SheetOptions.Sparklines);
         if (Shapes.Length > 0) yield return nameof(SheetOptions.Shapes);
         if (Pivots.Length > 0) yield return nameof(SheetOptions.Pivots);
+        if (Slicers.Length > 0) yield return nameof(SheetOptions.Slicers);
     }
 
     public static ResolvedSheetOptions Resolve(SheetOptions options)
@@ -513,6 +522,11 @@ internal sealed class ResolvedSheetOptions
             : options.Pivots.Any(pivot => pivot is null)
                 ? throw new ArgumentException("pivots must be PivotTable instances", nameof(options.Pivots))
                 : options.Pivots.ToArray();
+        Slicer[] slicers = options.Slicers is null
+            ? []
+            : options.Slicers.Any(slicer => slicer is null)
+                ? throw new ArgumentException("slicers must be Slicer instances", nameof(options.Slicers))
+                : options.Slicers.ToArray();
 
         return new ResolvedSheetOptions
         {
@@ -534,6 +548,7 @@ internal sealed class ResolvedSheetOptions
             Sparklines = sparklines,
             Shapes = shapes,
             Pivots = pivots,
+            Slicers = slicers,
             PrintSettings = options.PrintSettings,
             SheetProtection = options.SheetProtection,
             Freeze = freeze,

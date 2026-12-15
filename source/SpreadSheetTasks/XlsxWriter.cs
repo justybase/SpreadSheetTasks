@@ -26,6 +26,15 @@ namespace SpreadSheetTasks
         private readonly Dictionary<int, List<string>> _sheetImageMedia = [];
         private readonly Dictionary<int, List<Chart>> _sheetCharts = [];
         private readonly Dictionary<int, List<Shape>> _sheetShapes = [];
+        private readonly Dictionary<int, List<(Slicer Slicer, int PartNo)>> _sheetSlicers = [];
+        private readonly List<string> _slicerCacheNames = [];
+        private readonly List<int> _slicerCachePartNos = [];
+        private readonly HashSet<string> _slicerNames = new(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _slicerCacheNamesSet = new(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _slicerTargets = new(StringComparer.Ordinal);
+        private readonly List<(string Path, string Xml, string ContentType)> _slicerPartFiles = [];
+        private readonly Dictionary<string, (int Id, string[] Names)> _tableInfoByName = new(StringComparer.OrdinalIgnoreCase);
+        private int _nextSlicerPart = 1;
         private readonly Dictionary<int, List<PivotRender>> _sheetPivots = [];
         private readonly Dictionary<string, List<PivotRender>> _pendingPivots = new(StringComparer.OrdinalIgnoreCase);
         private readonly List<PivotRender> _pivotRenders = [];
@@ -43,7 +52,8 @@ namespace SpreadSheetTasks
         private byte[]? _vbaProject;
         private string? _vbaName;
         private bool _threadedPrepared;
-        private bool HasDrawings => _sheetImages.Count > 0 || _sheetCharts.Count > 0 || _sheetShapes.Count > 0;
+        private bool HasDrawings => _sheetImages.Count > 0 || _sheetCharts.Count > 0 || _sheetShapes.Count > 0
+            || _sheetSlicers.Count > 0;
 
         private SortedSet<int> DrawingSheetIndexes()
         {
@@ -60,6 +70,10 @@ namespace SpreadSheetTasks
             {
                 indexes.Add(sheetIndex);
             }
+            foreach (int sheetIndex in _sheetSlicers.Keys)
+            {
+                indexes.Add(sheetIndex);
+            }
             return indexes;
         }
 
@@ -68,7 +82,8 @@ namespace SpreadSheetTasks
             bool hasImages = _sheetImages.TryGetValue(sheetIndex, out List<Image>? images) && images.Count > 0;
             bool hasCharts = _sheetCharts.TryGetValue(sheetIndex, out List<Chart>? charts) && charts.Count > 0;
             bool hasShapes = _sheetShapes.TryGetValue(sheetIndex, out List<Shape>? shapes) && shapes.Count > 0;
-            return hasImages || hasCharts || hasShapes;
+            bool hasSlicers = _sheetSlicers.TryGetValue(sheetIndex, out var slicers) && slicers.Count > 0;
+            return hasImages || hasCharts || hasShapes || hasSlicers;
         }
 
         private void AssignChartIds()
@@ -1158,7 +1173,9 @@ namespace SpreadSheetTasks
                 string[] names = state.ResolveColumnNames();
                 var totals = state.ResolveTotalsChoices();
                 _tablesXml[state.Id] = TableRules.BuildTableXml(state.Table, state.Id, names, totals);
+                _tableInfoByName[state.Table.DisplayName] = (state.Id, names);
             }
+            ResolveSheetSlicers();
         }
 
         private string BuildTablePartsXml()
@@ -1213,6 +1230,47 @@ namespace SpreadSheetTasks
             _sheetShapes[sheetCnt] = new List<Shape>(shapes);
         }
 
+        private void BeginSheetSlicers()
+        {
+            Slicer[] slicers = _activeSheetOptions?.Slicers ?? [];
+            if (slicers.Length == 0)
+            {
+                return;
+            }
+            List<Slicer> resolved = SlicerParts.Normalize(
+                slicers, _activeSheetOptions!.Tables, _slicerNames, _slicerCacheNamesSet, _slicerTargets);
+            var list = new List<(Slicer, int)>(resolved.Count);
+            foreach (Slicer slicer in resolved)
+            {
+                int partNo = _nextSlicerPart++;
+                list.Add((slicer, partNo));
+                _slicerCacheNames.Add(slicer.CacheName);
+                _slicerCachePartNos.Add(partNo);
+            }
+            _sheetSlicers[sheetCnt] = list;
+        }
+
+        private void ResolveSheetSlicers()
+        {
+            if (!_sheetSlicers.TryGetValue(sheetCnt, out List<(Slicer Slicer, int PartNo)>? sheetSlicers))
+                return;
+            foreach ((Slicer slicer, int partNo) in sheetSlicers)
+            {
+                if (!_tableInfoByName.TryGetValue(slicer.Table, out var info))
+                    throw new ArgumentException($"slicer table '{slicer.Table}' is not a table written to this sheet");
+                int columnId = Array.FindIndex(info.Names,
+                    name => string.Equals(name, slicer.Column, StringComparison.OrdinalIgnoreCase)) + 1;
+                if (columnId == 0)
+                    throw new ArgumentException($"slicer column '{slicer.Column}' is not a column of table '{slicer.Table}'");
+                _slicerPartFiles.Add(
+                    ($"xl/slicers/slicer{partNo}.xml", SlicerParts.BuildPartXml(slicer),
+                        "application/vnd.ms-excel.slicer+xml"));
+                _slicerPartFiles.Add(
+                    ($"xl/slicerCaches/slicerCache{partNo}.xml", SlicerParts.BuildCacheXml(slicer, info.Id, columnId),
+                        "application/vnd.ms-excel.slicerCache+xml"));
+            }
+        }
+
         private void BeginSheetComments()
         {
             SheetComment[] comments = _activeSheetOptions?.Comments ?? [];
@@ -1251,13 +1309,36 @@ namespace SpreadSheetTasks
             return $"<drawing r:id=\"rId{relationId.ToString(CultureInfo.InvariantCulture)}\"/>";
         }
 
-        private string BuildSparklinesExtXml()
+        private int SlicerRelIdBase(int sheetIndex)
         {
-            if (_activeSheetOptions is not { Sparklines.Length: > 0 } options)
-                return string.Empty;
-            string sheetName = _sheetList[sheetCnt].name;
-            string ext = SparklineParts.BuildXlsxExt(options.Sparklines, sheetName);
-            return ext.Length == 0 ? string.Empty : $"<extLst>{ext}</extLst>";
+            int tableCount = _sheetTableIds.TryGetValue(sheetIndex, out var tableIds) ? tableIds.Count : 0;
+            int pivotCount = _sheetPivots.TryGetValue(sheetIndex, out var sheetPivots) ? sheetPivots.Count : 0;
+            return tableCount + ExternalHyperlinkCount(sheetIndex) + pivotCount
+                + (HasSheetDrawing(sheetIndex) ? 1 : 0);
+        }
+
+        private string BuildSheetExtLstXml()
+        {
+            var exts = new List<string>();
+            if (_activeSheetOptions is { Sparklines.Length: > 0 } options)
+            {
+                string sheetName = _sheetList[sheetCnt].name;
+                string ext = SparklineParts.BuildXlsxExt(options.Sparklines, sheetName);
+                if (ext.Length > 0)
+                    exts.Add(ext);
+            }
+            if (_sheetSlicers.TryGetValue(sheetCnt, out var sheetSlicers) && sheetSlicers.Count > 0)
+            {
+                int baseId = SlicerRelIdBase(sheetCnt);
+                var items = new StringBuilder();
+                for (int i = 0; i < sheetSlicers.Count; i++)
+                    items.Append($"<x14:slicer r:id=\"rId{baseId + i + 1}\"/>");
+                exts.Add("<ext uri=\"{3A4CF648-6AED-40f4-86FF-DC5316D8AED3}\""
+                    + " xmlns:x14=\"http://schemas.microsoft.com/office/spreadsheetml/2009/9/main\""
+                    + " xmlns:x15=\"http://schemas.microsoft.com/office/spreadsheetml/2010/11/main\">"
+                    + $"<x14:slicerList>{items}</x14:slicerList></ext>");
+            }
+            return exts.Count == 0 ? string.Empty : $"<extLst>{string.Concat(exts)}</extLst>";
         }
 
         private string BuildLegacyDrawingElementXml()
@@ -1270,7 +1351,10 @@ namespace SpreadSheetTasks
             }
             int tableCount = _sheetTableIds.TryGetValue(sheetCnt, out List<int>? tableIds) ? tableIds.Count : 0;
             bool hasDrawing = HasSheetDrawing(sheetCnt);
-            int relationId = tableCount + ExternalHyperlinkCount(sheetCnt) + (hasDrawing ? 1 : 0) + 2;
+            int pivotCount = _sheetPivots.TryGetValue(sheetCnt, out var legacyPivots) ? legacyPivots.Count : 0;
+            int slicerCount = _sheetSlicers.TryGetValue(sheetCnt, out var legacySlicers) ? legacySlicers.Count : 0;
+            int relationId = tableCount + ExternalHyperlinkCount(sheetCnt) + pivotCount
+                + (hasDrawing ? 1 : 0) + slicerCount + 2;
             return $"<legacyDrawing r:id=\"rId{relationId.ToString(CultureInfo.InvariantCulture)}\"/>";
         }
         private int WriteSheet(StreamWriter sheetWritter, int startingRow, int startingColumn, bool doAutofilter = false)
@@ -1297,6 +1381,7 @@ namespace SpreadSheetTasks
             BeginSheetImages();
             BeginSheetCharts();
             BeginSheetShapes();
+            BeginSheetSlicers();
             BeginSheetComments();
             BeginSheetThreadedComments();
 
@@ -1514,7 +1599,7 @@ namespace SpreadSheetTasks
             sheetWritter.Write(BuildDrawingElementXml());
             sheetWritter.Write(BuildLegacyDrawingElementXml());
             sheetWritter.Write(BuildTablePartsXml());
-            sheetWritter.Write(BuildSparklinesExtXml());
+            sheetWritter.Write(BuildSheetExtLstXml());
             sheetWritter.Write("</worksheet>");
             _activeTables = null;
 
@@ -2282,6 +2367,8 @@ namespace SpreadSheetTasks
                 sheetIndexes.Add(sheetIndex);
             foreach (int sheetIndex in _sheetPivots.Keys)
                 sheetIndexes.Add(sheetIndex);
+            foreach (int sheetIndex in _sheetSlicers.Keys)
+                sheetIndexes.Add(sheetIndex);
             foreach (int sheetIndex in _sheetComments.Keys)
                 sheetIndexes.Add(sheetIndex);
             foreach (int sheetIndex in _sheetThreadedComments.Keys)
@@ -2337,6 +2424,14 @@ namespace SpreadSheetTasks
                 {
                     relId++;
                     writer.Write($"<Relationship Id=\"rId{relId}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing\" Target=\"../drawings/drawing{sheetIndex + 1}.xml\"/>");
+                }
+                if (_sheetSlicers.TryGetValue(sheetIndex, out var sheetSlicersForRels))
+                {
+                    foreach ((Slicer _, int slicerPartNo) in sheetSlicersForRels)
+                    {
+                        relId++;
+                        writer.Write($"<Relationship Id=\"rId{relId}\" Type=\"http://schemas.microsoft.com/office/2007/relationships/slicer\" Target=\"../slicers/slicer{slicerPartNo}.xml\"/>");
+                    }
                 }
                 if (hasComments)
                 {
@@ -2562,6 +2657,10 @@ namespace SpreadSheetTasks
                     writer.Write($"<Override PartName=\"/xl/pivotTables/pivotTable{render.PivotId}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.pivotTable+xml\"/>");
                     writer.Write($"<Override PartName=\"/xl/pivotCache/pivotCacheDefinition{render.CacheId}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheDefinition+xml\"/>");
                 }
+                foreach ((string slicerPath, string _, string slicerContentType) in _slicerPartFiles)
+                {
+                    writer.Write($"<Override PartName=\"/{slicerPath}\" ContentType=\"{slicerContentType}\"/>");
+                }
                 foreach (int sheetIndex in _sheetComments.Keys.OrderBy(index => index))
                 {
                     writer.Write($"<Override PartName=\"/xl/comments/comment{sheetIndex + 1}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml\"/>");
@@ -2611,9 +2710,10 @@ namespace SpreadSheetTasks
                 writer.Write("</AppVersion></Properties>");
             }
 
-            int pivotRelBase = _sheetList.Count + 1
+            int slicerRelBase = _sheetList.Count + 1
                 + (_useScharedStrings ? 1 : 0)
-                + (HasDrawings ? 1 : 0)
+                + (HasDrawings ? 1 : 0);
+            int pivotRelBase = slicerRelBase + _slicerCacheNames.Count
                 + (_sheetThreadedComments.Count > 0 ? 1 : 0);
             var e3 = _excelArchiveFile.CreateEntry("xl/workbook.xml");
             using (var writer = new FormattingStreamWriter(e3.Open(), CultureInfo.InvariantCulture.NumberFormat))
@@ -2689,6 +2789,10 @@ namespace SpreadSheetTasks
                         definedNames.Add(definition.ToXml(sheetTitles));
                     }
                 }
+                foreach (string cacheName in _slicerCacheNames)
+                {
+                    definedNames.Add($"<definedName name=\"{EscapeXmlAttribute(cacheName)}\">#N/A</definedName>");
+                }
                 if (definedNames.Count > 0)
                 {
                     writer.Write("<definedNames>");
@@ -2708,6 +2812,16 @@ namespace SpreadSheetTasks
                         writer.Write($"<pivotCache cacheId=\"{_pivotRenders[i].CacheId}\" r:id=\"rId{pivotRelBase + i + 1}\"/>");
                     }
                     writer.Write("</pivotCaches>");
+                }
+                if (_slicerCacheNames.Count > 0)
+                {
+                    writer.Write("<extLst><ext uri=\"{46BE6895-7355-4a93-B00E-2C351335B9C9}\""
+                        + " xmlns:x15=\"http://schemas.microsoft.com/office/spreadsheetml/2010/11/main\""
+                        + " xmlns:x14=\"http://schemas.microsoft.com/office/spreadsheetml/2009/9/main\">"
+                        + "<x15:slicerCaches>");
+                    for (int i = 0; i < _slicerCacheNames.Count; i++)
+                        writer.Write($"<x14:slicerCache r:id=\"rId{slicerRelBase + i + 1}\"/>");
+                    writer.Write("</x15:slicerCaches></ext></extLst>");
                 }
                 writer.Write("</workbook>");
             }
@@ -2738,6 +2852,11 @@ namespace SpreadSheetTasks
                 {
                     relationCount++;
                     writer.Write($"<Relationship Id=\"rId{relationCount}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme\" Target=\"theme/theme1.xml\"/>");
+                }
+                foreach (int cachePartNo in _slicerCachePartNos)
+                {
+                    relationCount++;
+                    writer.Write($"<Relationship Id=\"rId{relationCount}\" Type=\"http://schemas.microsoft.com/office/2007/relationships/slicerCache\" Target=\"slicerCaches/slicerCache{cachePartNo}.xml\"/>");
                 }
                 if (_sheetThreadedComments.Count > 0)
                 {
@@ -2966,6 +3085,13 @@ namespace SpreadSheetTasks
                 tableRelsWriter.Write(PivotXml.BuildTableRelsXml(render.CacheId));
             }
 
+            foreach ((string slicerPath, string slicerXml, string _) in _slicerPartFiles)
+            {
+                var slicerEntry = _excelArchiveFile.CreateEntry(slicerPath);
+                using var slicerWriter = new StreamWriter(slicerEntry.Open(), new UTF8Encoding(false));
+                slicerWriter.Write(slicerXml);
+            }
+
             foreach (int sheetIndex in DrawingSheetIndexes())
             {
                 int drawingNumber = sheetIndex + 1;
@@ -2989,10 +3115,13 @@ namespace SpreadSheetTasks
                 List<Shape> shapes = _sheetShapes.TryGetValue(sheetIndex, out List<Shape>? sheetShapes)
                     ? sheetShapes
                     : [];
+                List<Slicer> slicers = _sheetSlicers.TryGetValue(sheetIndex, out var sheetSlicers)
+                    ? sheetSlicers.Select(entry => entry.Slicer).ToList()
+                    : [];
                 var drawingEntry = _excelArchiveFile.CreateEntry($"xl/drawings/drawing{drawingNumber}.xml");
                 using (var drawingWriter = new StreamWriter(drawingEntry.Open(), new UTF8Encoding(false)))
                 {
-                    drawingWriter.Write(DrawingParts.BuildDrawingXml(charts, chartIds, images, shapes));
+                    drawingWriter.Write(DrawingParts.BuildDrawingXml(charts, chartIds, images, shapes, slicers));
                 }
                 var drawingRelsEntry = _excelArchiveFile.CreateEntry($"xl/drawings/_rels/drawing{drawingNumber}.xml.rels");
                 using var drawingRelsWriter = new StreamWriter(drawingRelsEntry.Open(), new UTF8Encoding(false));

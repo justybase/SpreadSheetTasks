@@ -792,6 +792,23 @@ writer.WriteSheet(rows, new SheetOptions
 });
 ```
 
+### Slicers
+
+`XlsxWriter` writes table slicers through `SheetOptions.Slicers`. A
+`Slicer` names the table (written by the same call) and one of its columns;
+`Anchor`, pixel `Width`/`Height`, `Caption`, `Name` and the button
+`Columns` count mirror xlspy's model. Each slicer gets its cache part, a
+drawing frame with an old-Excel fallback shape, the sheet's slicer-list
+extension and the `Slicer_<column>` defined name Excel uses to link them.
+
+```csharp
+writer.WriteSheet(rows, new SheetOptions
+{
+    Tables = [new ExcelTable("SalesTable", "A1:B4")],
+    Slicers = [new Slicer("SalesTable", "Region", anchor: "D2", width: 160, height: 200)],
+});
+```
+
 ### Formulas
 
 Wrap formula text in `Formula`; a plain string is always text, so a leading

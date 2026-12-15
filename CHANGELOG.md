@@ -8,6 +8,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Table slicers in `XlsxWriter` (`SheetOptions.Slicers` with the `Slicer`
+  model mirroring xlspy): slicer and slicer-cache parts, drawing frames
+  with fallback shapes, sheet/workbook slicer extensions, cache defined
+  names and rels. Parts are byte-identical to xlspy; XLSB slicer parts and
+  pivot slicers/timelines are planned.
 - Deterministic corrupt-input fuzz tests for the reader (truncated archives
   and per-entry mutations for XLSX/XLSB), which fixed an infinite loop in
   the XLSB first-cell scan on truncated sheets, untyped

@@ -324,7 +324,7 @@ namespace SpreadSheetTasks
 
         internal static string BuildDrawingXml(
             IReadOnlyList<Chart> charts, IReadOnlyList<int> chartIds, IReadOnlyList<Image> images,
-            IReadOnlyList<Shape>? shapes = null)
+            IReadOnlyList<Shape>? shapes = null, IReadOnlyList<Slicer>? slicers = null)
         {
             var builder = new StringBuilder();
             builder.Append("<wsDr ")
@@ -348,6 +348,12 @@ namespace SpreadSheetTasks
             {
                 for (int i = 0; i < shapes.Count; i++)
                     builder.Append(ShapeParts.BuildFrameXml(shapes[i], offset + i + 1));
+                offset += shapes.Count;
+            }
+            if (slicers is not null)
+            {
+                for (int i = 0; i < slicers.Count; i++)
+                    builder.Append(SlicerParts.BuildFrameXml(slicers[i], offset + i + 1));
             }
             builder.Append("</wsDr>");
             return builder.ToString();
