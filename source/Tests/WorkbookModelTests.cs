@@ -975,6 +975,53 @@ public class WorkbookModelTests
         }
     }
 
+    private static string FixturePath(string fileName)
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null)
+        {
+            string candidate = Path.Combine(dir.FullName, "Fixtures", fileName);
+            if (File.Exists(candidate))
+                return candidate;
+            dir = dir.Parent;
+        }
+        throw new FileNotFoundException($"fixture {fileName} not found");
+    }
+
+    [Theory]
+    [InlineData(".xlsx")]
+    [InlineData(".xlsb")]
+    public void Workbook_EditMultiFieldPivotValues_SurgicalPatch(string extension)
+    {
+        string fixture = FixturePath("multifield-pivot" + extension);
+        string output = SylvanInteropTestHelpers.CreateTempExcelPath(extension);
+        try
+        {
+            using (var workbook = Workbook.Load(fixture))
+            {
+                PivotInfo pivot = Assert.Single(workbook["Data"].Pivots);
+                Assert.Equal([0, 1], pivot.RowFieldIndexes);
+                Assert.Null(pivot.SourceTableName); // Excel built it from a plain range
+                Assert.Equal("A1:C6", pivot.SourceRef);
+                pivot.Values = [new PivotValueInfo(2, "average", null)];
+                workbook.Save(output);
+            }
+
+            using var reloaded = Workbook.Load(output);
+            PivotInfo edited = Assert.Single(reloaded["Data"].Pivots);
+            Assert.Equal("average", edited.Values[0].Function);
+            Assert.Equal([0, 1], edited.RowFieldIndexes);
+            // North subtotal (33/3), first leaf (Apples 13/2), grand total (45/5).
+            Assert.Equal(11.0, Convert.ToDouble(reloaded["Data"]["F2"]));
+            Assert.Equal(6.5, Convert.ToDouble(reloaded["Data"]["F3"]));
+            Assert.Equal(9.0, Convert.ToDouble(reloaded["Data"]["F8"]));
+        }
+        finally
+        {
+            File.Delete(output);
+        }
+    }
+
     [Fact]
     public void Workbook_SaveInPlace_OverwritesSource()
     {

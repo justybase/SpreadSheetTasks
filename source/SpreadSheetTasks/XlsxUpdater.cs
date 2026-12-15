@@ -2158,6 +2158,89 @@ public sealed class XlsxUpdater : IDisposable
     }
 
     /// <summary>
+    /// Surgical pivot value patch: rewrites the data fields (function,
+    /// caption, number format) of an existing pivot table definition and
+    /// writes the recomputed data cells, leaving the layout untouched.
+    /// </summary>
+    internal void PatchPivotValues(string pivotName, IReadOnlyList<PivotValueInfo> values,
+        IReadOnlyDictionary<string, object?> cells)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(values);
+        ArgumentNullException.ThrowIfNull(cells);
+        string? pivotPart = null;
+        string? hostSheet = null;
+        foreach (string part in _package.PartNames)
+        {
+            if (!Regex.IsMatch(part, @"^xl/pivotTables/[^/]+\.xml$", RegexOptions.CultureInvariant))
+                continue;
+            var doc = UpdaterXmlUtils.LoadDocument(_package.GetPart(part));
+            XmlElement? root = UpdaterXmlUtils.FirstDescendant(doc, "pivotTableDefinition");
+            if (root is not null && string.Equals(UpdaterXmlUtils.GetAttribute(root, "name"), pivotName, StringComparison.Ordinal))
+            {
+                pivotPart = part;
+                var dataFields = UpdaterXmlUtils.Descendants(root, "dataField").ToList();
+                if (dataFields.Count != values.Count)
+                    throw new InvalidDataException($"XlsxUpdater: pivot '{pivotName}' data field count changed; surgical patching requires the same count.");
+                (XmlDocument stylesDoc, XmlElement stylesRoot) = LoadStylesDocument();
+                bool stylesChanged = false;
+                for (int i = 0; i < values.Count; i++)
+                {
+                    XmlElement dataField = dataFields[i];
+                    if (values[i].Function == "sum")
+                        dataField.RemoveAttribute("subtotal");
+                    else
+                        UpdaterXmlUtils.SetAttribute(dataField, "subtotal", values[i].Function);
+                    if (values[i].Caption is not null)
+                        UpdaterXmlUtils.SetAttribute(dataField, "name", values[i].Caption);
+                    if (values[i].NumberFormat is { } format)
+                    {
+                        int id = RegisterStylesNumberFormat(stylesDoc, stylesRoot, format);
+                        UpdaterXmlUtils.SetAttribute(dataField, "numFmtId", id.ToString(CultureInfo.InvariantCulture));
+                        stylesChanged = true;
+                    }
+                    else
+                    {
+                        dataField.RemoveAttribute("numFmtId");
+                    }
+                }
+                if (stylesChanged)
+                    _package.SetPart(_stylesPath!, UpdaterXmlUtils.SaveDocument(stylesDoc));
+                _package.SetPart(part, UpdaterXmlUtils.SaveDocument(doc));
+                break;
+            }
+        }
+        if (pivotPart is null)
+            throw new KeyNotFoundException($"XlsxUpdater: pivot table '{pivotName}' was not found.");
+
+        foreach (var (sheetName, sheetPath) in _sheetNameToPath)
+        {
+            string relsPath = CommentPartEditing.RelationshipsPathFor(sheetPath);
+            byte[]? relsBytes = _package.TryGetPart(relsPath);
+            if (relsBytes is null)
+                continue;
+            XDocument relsDoc = CommentPartEditing.LoadRelationships(relsBytes);
+            XElement relsRoot = relsDoc.Root!;
+            XNamespace relsNs = relsRoot.Name.Namespace;
+            string directory = sheetPath[..sheetPath.LastIndexOf('/')];
+            foreach (XElement rel in relsRoot.Elements(relsNs + "Relationship"))
+            {
+                string target = rel.Attribute("Target")?.Value ?? string.Empty;
+                if (string.Equals(NormalizePartTarget(directory, target), pivotPart, StringComparison.Ordinal))
+                {
+                    hostSheet = sheetName;
+                    break;
+                }
+            }
+            if (hostSheet is not null)
+                break;
+        }
+        if (hostSheet is null)
+            throw new InvalidDataException($"XlsxUpdater: pivot table '{pivotName}' has no host worksheet.");
+        UpdateCells(hostSheet, cells);
+    }
+
+    /// <summary>
     /// Renames a pivot table everywhere it is referenced by name: the table
     /// definition and the pivot slicer/timeline cache definitions.
     /// </summary>

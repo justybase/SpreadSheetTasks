@@ -365,7 +365,7 @@ public sealed class Workbook : IDisposable
         }
 
         // Cache definitions by cacheId.
-        var caches = new Dictionary<int, (string? Table, string? Sheet, string? Ref, List<string> Fields)>();
+        var caches = new Dictionary<int, (string? Table, string? Sheet, string? Ref, List<string> Fields, List<List<object?>> Shared)>();
         foreach (XElement cache in workbook.Root.Element(ns + "pivotCaches")?.Elements(ns + "pivotCache") ?? [])
         {
             int cacheId = int.TryParse(cache.Attribute("cacheId")?.Value, out int parsed) ? parsed : -1;
@@ -373,7 +373,7 @@ public sealed class Workbook : IDisposable
             if (rid is null || !wbRels.TryGetValue(rid, out string? target))
                 continue;
             string cachePath = NormalizePivotTarget("xl", target);
-            (string? Table, string? Sheet, string? Ref, List<string> Fields) info = (null, null, null, []);
+            (string? Table, string? Sheet, string? Ref, List<string> Fields, List<List<object?>> Shared) info = (null, null, null, [], []);
             if (ReadEntryBytes(archive, cachePath) is { } cacheBytes)
             {
                 using var cacheStream = new MemoryStream(cacheBytes, writable: false);
@@ -383,12 +383,36 @@ public sealed class Workbook : IDisposable
                 if (source is not null)
                 {
                     info = (source.Attribute("name")?.Value, source.Attribute("sheet")?.Value,
-                        source.Attribute("ref")?.Value, info.Fields);
+                        source.Attribute("ref")?.Value, info.Fields, info.Shared);
                 }
                 var fields = new List<string>();
+                var sharedByField = new List<List<object?>>();
                 foreach (XElement field in cacheDoc.Root.Element(cns + "cacheFields")?.Elements(cns + "cacheField") ?? [])
+                {
                     fields.Add(field.Attribute("name")?.Value ?? field.Attribute("caption")?.Value ?? string.Empty);
+                    var items = new List<object?>();
+                    XElement? sharedItems = field.Element(cns + "sharedItems");
+                    if (sharedItems is not null)
+                    {
+                        foreach (XElement item in sharedItems.Elements())
+                        {
+                            string? v = item.Attribute("v")?.Value;
+                            items.Add(item.Name.LocalName switch
+                            {
+                                "s" => v,
+                                "n" => double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out double dv) ? dv : v,
+                                "b" => v is "1" or "true",
+                                "d" => DateTime.TryParse(v, CultureInfo.InvariantCulture,
+                                    DateTimeStyles.RoundtripKind, out DateTime dt) ? dt : v,
+                                "e" => "\u0001error:" + v,
+                                _ => null,
+                            });
+                        }
+                    }
+                    sharedByField.Add(items);
+                }
                 info.Fields = fields;
+                info.Shared = sharedByField;
             }
             caches[cacheId] = info;
         }
@@ -419,7 +443,7 @@ public sealed class Workbook : IDisposable
         return bySheet;
     }
 
-    private static PivotInfo ParsePivotTableXml(byte[] bytes, Dictionary<int, (string? Table, string? Sheet, string? Ref, List<string> Fields)> caches, Dictionary<int, string> formats)
+    private static PivotInfo ParsePivotTableXml(byte[] bytes, Dictionary<int, (string? Table, string? Sheet, string? Ref, List<string> Fields, List<List<object?>> Shared)> caches, Dictionary<int, string> formats)
     {
         using var stream = new MemoryStream(bytes, writable: false);
         XDocument document = XDocument.Load(stream);
@@ -463,6 +487,44 @@ public sealed class Workbook : IDisposable
             ColumnFieldIndexes = Indexes("colFields", "field", "x"),
             PageFieldIndexes = Indexes("pageFields", "pageField", "field"),
             Values = values,
+            SurgicalLayout = BuildXlsxSurgicalLayout(root, ns, cache.Shared),
+        };
+    }
+
+    private static PivotSurgicalLayout? BuildXlsxSurgicalLayout(
+        XElement root, XNamespace ns, List<List<object?>> sharedByField)
+    {
+        XElement? location = root.Element(ns + "location");
+        string? locationRef = location?.Attribute("ref")?.Value;
+        if (locationRef is null)
+            return null;
+        var bounds = A1Reference.ParseRangeBounds(locationRef);
+        int firstDataRowRel = int.TryParse(location?.Attribute("firstDataRow")?.Value, out int fdr) ? fdr : 1;
+        int firstDataColRel = int.TryParse(location?.Attribute("firstDataCol")?.Value, out int fdc) ? fdc : 1;
+        List<(int Repeat, bool Grand, int[] Indexes)> Lines(string container)
+        {
+            var result = new List<(int, bool, int[])>();
+            foreach (XElement line in root.Element(ns + container)?.Elements(ns + "i") ?? [])
+            {
+                int repeat = int.TryParse(line.Attribute("r")?.Value, out int r) ? r : 0;
+                bool grand = line.Attribute("t")?.Value == "grand";
+                int[] indexes = line.Elements(ns + "x")
+                    .Select(x => int.TryParse(x.Attribute("v")?.Value, out int v) ? v : 0)
+                    .ToArray();
+                result.Add((repeat, grand, indexes));
+            }
+            return result;
+        }
+        var rowLines = Lines("rowItems");
+        if (rowLines.Count == 0)
+            return null;
+        return new PivotSurgicalLayout
+        {
+            RowLines = rowLines,
+            ColLines = Lines("colItems"),
+            FirstDataRow = bounds.FirstRow + firstDataRowRel,
+            FirstDataCol = bounds.FirstColumn + firstDataColRel,
+            SharedItemsByField = sharedByField,
         };
     }
 
@@ -511,16 +573,19 @@ public sealed class Workbook : IDisposable
         }
 
         // Cache definitions: source (0xBB: table form [01 00 00]+wide name, or
-        // range form [00 00 02]+wide sheet name+Rfx) + field names (0xB7 wide at offset 20).
-        var caches = new Dictionary<int, (string? Table, string? Sheet, string? Ref, List<string> Fields)>();
+        // range form [00 00 02]+wide sheet name+Rfx) + field names (0xB7 wide at offset 20)
+        // + shared items per field (records between 0xBD stats header and 0xBE).
+        var caches = new Dictionary<int, (string? Table, string? Sheet, string? Ref, List<string> Fields, List<List<object?>> Shared)>();
         foreach (var (cacheId, cachePath) in cachePartByCacheId)
         {
             string? table = null;
             string? sourceSheet = null;
             string? sourceRef = null;
             var fields = new List<string>();
+            var sharedByField = new List<List<object?>>();
             if (ReadEntryBytes(archive, cachePath) is { } cacheBytes)
             {
+                List<object?>? currentItems = null;
                 foreach (var record in XlsbFormulaContext.ReadRecords(cacheBytes))
                 {
                     if (record.Id == 0xBB && record.DataEnd - record.DataStart > 3)
@@ -542,10 +607,32 @@ public sealed class Workbook : IDisposable
                         }
                     }
                     else if (record.Id == 0xB7 && record.DataEnd - record.DataStart > 20)
+                    {
                         fields.Add(ReadWideString(cacheBytes, record.DataStart + 20, record.DataEnd).Value);
+                        currentItems = [];
+                        sharedByField.Add(currentItems);
+                    }
+                    else if (record.Id == 0xBE)
+                    {
+                        currentItems = null;
+                    }
+                    else if (currentItems is not null && record.Id is 0x14 or 0x15 or 0x16 or 0x17 or 0x18 or 0x19)
+                    {
+                        currentItems.Add(record.Id switch
+                        {
+                            0x14 => null,
+                            0x15 => record.DataEnd - record.DataStart >= 8
+                                ? BitConverter.ToDouble(cacheBytes, record.DataStart)
+                                : null,
+                            0x16 => record.DataEnd > record.DataStart && cacheBytes[record.DataStart] == 1,
+                            0x17 => "\u0001error",
+                            0x19 => ParseXlsbDatePayload(cacheBytes, record.DataStart, record.DataEnd),
+                            _ => ReadWideString(cacheBytes, record.DataStart, record.DataEnd).Value,
+                        });
+                    }
                 }
             }
-            caches[cacheId] = (table, sourceSheet, sourceRef, fields);
+            caches[cacheId] = (table, sourceSheet, sourceRef, fields, sharedByField);
         }
 
         var formats = new Dictionary<int, string>();
@@ -643,12 +730,109 @@ public sealed class Workbook : IDisposable
                     ColumnFieldIndexes = colFields,
                     PageFieldIndexes = pageFields,
                     Values = values,
+                    SurgicalLayout = ParseXlsbSurgicalLayout(pivotBytes, cacheInfo.Shared ?? []),
                 });
             }
             if (pivots.Count > 0)
                 bySheet[sheetName] = pivots;
         }
         return bySheet;
+    }
+
+    private static object? ParseXlsbDatePayload(byte[] data, int start, int end)
+    {
+        if (end - start < 8)
+            return null;
+        int year = BitConverter.ToUInt16(data, start);
+        int month = BitConverter.ToUInt16(data, start + 2);
+        try
+        {
+            return new DateTime(year, month, data[start + 4], data[start + 5], data[start + 6], data[start + 7]);
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            return null;
+        }
+    }
+
+    private static PivotSurgicalLayout? ParseXlsbSurgicalLayout(byte[] pivotBytes, List<List<object?>> sharedByField)
+    {
+        var records = XlsbFormulaContext.ReadRecords(pivotBytes);
+        int firstDataRow = -1;
+        int firstDataCol = -1;
+        var rowLines = new List<(int, bool, int[])>();
+        var colLines = new List<(int, bool, int[])>();
+        int i = 0;
+        while (i < records.Count)
+        {
+            var record = records[i];
+            if (record.Id == 0x13A && record.DataEnd - record.DataStart >= 28)
+            {
+                firstDataRow = (int)BitConverter.ToUInt32(pivotBytes, record.DataStart + 20);
+                firstDataCol = (int)BitConverter.ToUInt32(pivotBytes, record.DataStart + 24);
+                i++;
+                continue;
+            }
+            if (record.Id == 0x12B)
+            {
+                i++;
+                while (i < records.Count && records[i].Id != 0x12C)
+                {
+                    if (records[i].Id == 0x129 && records[i].DataEnd - records[i].DataStart >= 12)
+                    {
+                        int repeat = BitConverter.ToUInt16(pivotBytes, records[i].DataStart);
+                        ushort kind = BitConverter.ToUInt16(pivotBytes, records[i].DataStart + 2);
+                        uint count = BitConverter.ToUInt32(pivotBytes, records[i].DataStart + 4);
+                        var indexes = Array.Empty<int>();
+                        if (i + 1 < records.Count && records[i + 1].Id == 0x184)
+                        {
+                            var idxRecord = records[i + 1];
+                            indexes = new int[Math.Min(count, (uint)((idxRecord.DataEnd - idxRecord.DataStart) / 4))];
+                            for (int k = 0; k < indexes.Length; k++)
+                                indexes[k] = BitConverter.ToInt32(pivotBytes, idxRecord.DataStart + k * 4);
+                        }
+                        rowLines.Add((repeat, kind == 0x0D, indexes));
+                    }
+                    i++;
+                }
+                continue;
+            }
+            if (record.Id == 0x12D)
+            {
+                i++;
+                while (i < records.Count && records[i].Id != 0x12E)
+                {
+                    if (records[i].Id == 0x129 && records[i].DataEnd - records[i].DataStart >= 12)
+                    {
+                        int repeat = BitConverter.ToUInt16(pivotBytes, records[i].DataStart);
+                        ushort kind = BitConverter.ToUInt16(pivotBytes, records[i].DataStart + 2);
+                        uint count = BitConverter.ToUInt32(pivotBytes, records[i].DataStart + 4);
+                        var indexes = Array.Empty<int>();
+                        if (i + 1 < records.Count && records[i + 1].Id == 0x184)
+                        {
+                            var idxRecord = records[i + 1];
+                            indexes = new int[Math.Min(count, (uint)((idxRecord.DataEnd - idxRecord.DataStart) / 4))];
+                            for (int k = 0; k < indexes.Length; k++)
+                                indexes[k] = BitConverter.ToInt32(pivotBytes, idxRecord.DataStart + k * 4);
+                        }
+                        colLines.Add((repeat, kind == 0x0D, indexes));
+                    }
+                    i++;
+                }
+                continue;
+            }
+            i++;
+        }
+        if (rowLines.Count == 0 || firstDataRow < 0)
+            return null;
+        return new PivotSurgicalLayout
+        {
+            RowLines = rowLines,
+            ColLines = colLines,
+            FirstDataRow = firstDataRow,
+            FirstDataCol = firstDataCol,
+            SharedItemsByField = sharedByField,
+        };
     }
 
     private static HashSet<string> DetectChartsheetNames(string fullPath, bool isXlsb)
@@ -1829,7 +2013,18 @@ public sealed class Workbook : IDisposable
                 foreach (string pivotName in sheet.RemovedPivots)
                     xlsxUpdater.RemovePivotTable(pivotName);
                 foreach (PivotInfo pivot in sheet.Pivots.Where(p => p.DefinitionChanged))
-                    xlsxUpdater.RerenderPivot(BuildPivotRender(sheet, pivot));
+                {
+                    if (IsSurgicalCandidate(pivot))
+                    {
+                        var resolvedValues = pivot.Values
+                            .Select(v => v with { Caption = PivotValueCaption(pivot, v) }).ToList();
+                        xlsxUpdater.PatchPivotValues(pivot.Name, resolvedValues, ComputeSurgicalCells(pivot));
+                    }
+                    else
+                    {
+                        xlsxUpdater.RerenderPivot(BuildPivotRender(sheet, pivot));
+                    }
+                }
             }
             ApplySheetStructure(
                 name => xlsxUpdater.RemoveSheet(name),
@@ -1893,7 +2088,18 @@ public sealed class Workbook : IDisposable
                 foreach (string pivotName in sheet.RemovedPivots)
                     xlsbUpdater.RemovePivotTable(pivotName);
                 foreach (PivotInfo pivot in sheet.Pivots.Where(p => p.DefinitionChanged))
-                    xlsbUpdater.RerenderPivot(BuildPivotRender(sheet, pivot));
+                {
+                    if (IsSurgicalCandidate(pivot))
+                    {
+                        var resolvedValues = pivot.Values
+                            .Select(v => v with { Caption = PivotValueCaption(pivot, v) }).ToList();
+                        xlsbUpdater.PatchPivotValues(pivot.Name, resolvedValues, ComputeSurgicalCells(pivot));
+                    }
+                    else
+                    {
+                        xlsbUpdater.RerenderPivot(BuildPivotRender(sheet, pivot));
+                    }
+                }
             }
             ApplySheetStructure(
                 name => xlsbUpdater.RemoveSheet(name),
@@ -2078,28 +2284,8 @@ public sealed class Workbook : IDisposable
             if (index < 0 || index >= pivot.FieldNames.Count)
                 throw new ArgumentException($"pivot '{pivot.Name}' field index {index} is out of range");
         }
-        ExcelTable excelTable;
-        Worksheet sourceSheet;
-        string sourceNameForPivot;
-        bool rangeSourced = pivot.SourceTableName is null;
-        if (rangeSourced && pivot.SourceRef is not null && pivot.SourceSheetName is not null)
-        {
-            sourceSheet = this[pivot.SourceSheetName];
-            excelTable = new ExcelTable("PivotSource", pivot.SourceRef, totalsRow: false);
-            sourceNameForPivot = "PivotSource";
-        }
-        else if (pivot.SourceTableName is not null
-            && SourceTables().TryGetValue(pivot.SourceTableName, out var sourceInfo))
-        {
-            sourceSheet = this[sourceInfo.Sheet];
-            excelTable = new ExcelTable(pivot.SourceTableName, sourceInfo.Ref, totalsRow: sourceInfo.TotalsRow);
-            sourceNameForPivot = pivot.SourceTableName;
-        }
-        else
-        {
-            throw new UnsupportedFeatureException(
-                $"editing pivot '{pivot.Name}' is not supported: its source table or range was not found in the workbook");
-        }
+        (Worksheet sourceSheet, ExcelTable excelTable, string sourceNameForPivot, bool rangeSourced)
+            = ResolvePivotSource(pivot);
         var locationBounds = A1Reference.ParseRangeBounds(pivot.LocationRef
             ?? throw new UnsupportedFeatureException($"editing pivot '{pivot.Name}' is not supported: its location is unavailable"));
         string anchor = $"{UpdaterXmlUtils.ColumnToLetters(locationBounds.FirstColumn)}{locationBounds.FirstRow + 1}";
@@ -2138,6 +2324,157 @@ public sealed class Workbook : IDisposable
             render.SourceSheetNameOverride = pivot.SourceSheetName;
         }
         return render;
+    }
+
+    private (Worksheet SourceSheet, ExcelTable Table, string SourceName, bool RangeSourced) ResolvePivotSource(PivotInfo pivot)
+    {
+        if (pivot.SourceTableName is null && pivot.SourceRef is not null && pivot.SourceSheetName is not null)
+        {
+            Worksheet rangeSheet = this[pivot.SourceSheetName];
+            return (rangeSheet, new ExcelTable("PivotSource", pivot.SourceRef, totalsRow: false), "PivotSource", true);
+        }
+        if (pivot.SourceTableName is not null
+            && SourceTables().TryGetValue(pivot.SourceTableName, out var sourceInfo))
+        {
+            Worksheet tableSheet = this[sourceInfo.Sheet];
+            return (tableSheet,
+                new ExcelTable(pivot.SourceTableName, sourceInfo.Ref, totalsRow: sourceInfo.TotalsRow),
+                pivot.SourceTableName, false);
+        }
+        throw new UnsupportedFeatureException(
+            $"editing pivot '{pivot.Name}' is not supported: its source table or range was not found in the workbook");
+    }
+
+    private static string PivotValueCaption(PivotInfo pivot, PivotValueInfo value)
+        => value.Caption ?? value.Function switch
+        {
+            "count" => $"Count of {pivot.FieldNames[value.FieldIndex]}",
+            "average" => $"Average of {pivot.FieldNames[value.FieldIndex]}",
+            "min" => $"Min of {pivot.FieldNames[value.FieldIndex]}",
+            "max" => $"Max of {pivot.FieldNames[value.FieldIndex]}",
+            _ => $"Sum of {pivot.FieldNames[value.FieldIndex]}",
+        };
+
+    private static bool IsSurgicalCandidate(PivotInfo pivot)
+        => pivot.SurgicalLayout is not null
+            && (pivot.RowFieldIndexes.Count > 1 || pivot.ColumnFieldIndexes.Count > 1)
+            && pivot.RowFieldIndexes.SequenceEqual(pivot.OriginalRowFieldIndexes)
+            && pivot.ColumnFieldIndexes.SequenceEqual(pivot.OriginalColumnFieldIndexes)
+            && pivot.PageFieldIndexes.SequenceEqual(pivot.OriginalPageFieldIndexes)
+            && pivot.PageFieldIndexes.Count == 0
+            && pivot.Values.Count == pivot.OriginalValues.Count;
+
+    private Dictionary<string, object?> ComputeSurgicalCells(PivotInfo pivot)
+    {
+        PivotSurgicalLayout layout = pivot.SurgicalLayout!;
+        (Worksheet sourceSheet, ExcelTable table, _, _) = ResolvePivotSource(pivot);
+        TableBounds bounds = table.Bounds;
+        int lastRow = table.TotalsRow ? bounds.LastRow - 1 : bounds.LastRow;
+
+        var indexByField = new Dictionary<int, Dictionary<object, int>>();
+        foreach (int field in pivot.RowFieldIndexes.Concat(pivot.ColumnFieldIndexes).Distinct())
+        {
+            var map = new Dictionary<object, int>();
+            List<object?> shared = field < layout.SharedItemsByField.Count ? layout.SharedItemsByField[field] : [];
+            for (int i = 0; i < shared.Count; i++)
+            {
+                if (shared[i] is string text && text.StartsWith("\u0001error", StringComparison.Ordinal))
+                    throw new UnsupportedFeatureException($"editing pivot '{pivot.Name}' is not supported: field '{pivot.FieldNames[field]}' has error items in its cache");
+                object key = PivotParts.KeyOf(shared[i]);
+                map.TryAdd(key, i);
+            }
+            indexByField[field] = map;
+        }
+
+        List<int?[]> Resolve(List<(int Repeat, bool Grand, int[] Indexes)> lines, IReadOnlyList<int> fields)
+        {
+            var result = new List<int?[]>();
+            var prev = new int?[fields.Count];
+            foreach (var line in lines)
+            {
+                var current = new int?[fields.Count];
+                if (!line.Grand)
+                {
+                    for (int f = 0; f < fields.Count; f++)
+                    {
+                        current[f] = f < line.Repeat
+                            ? prev[f]
+                            : f - line.Repeat < line.Indexes.Length ? line.Indexes[f - line.Repeat] : null;
+                    }
+                }
+                result.Add(current);
+                prev = current;
+            }
+            return result;
+        }
+
+        List<int?[]> rowTuples = Resolve(layout.RowLines, pivot.RowFieldIndexes);
+        List<int?[]> colTuples = layout.ColLines.Count > 0
+            ? Resolve(layout.ColLines, pivot.ColumnFieldIndexes)
+            : [[]];
+        var metrics = new PivotMetric[rowTuples.Count, colTuples.Count, pivot.Values.Count];
+        for (int r = 0; r < rowTuples.Count; r++)
+        {
+            for (int c = 0; c < colTuples.Count; c++)
+            {
+                for (int v = 0; v < pivot.Values.Count; v++)
+                    metrics[r, c, v] = new PivotMetric();
+            }
+        }
+
+        int SourceIndex(int absoluteRow, int field)
+        {
+            object? raw = PivotParts.PivotCellValue(sourceSheet.ValueAt(absoluteRow, bounds.FirstColumn + field));
+            object key = PivotParts.KeyOf(raw);
+            return indexByField[field].TryGetValue(key, out int ix) ? ix : -1;
+        }
+
+        for (int r = bounds.FirstRow + 1; r <= lastRow; r++)
+        {
+            int[] rowIdx = pivot.RowFieldIndexes.Select(f => SourceIndex(r, f)).ToArray();
+            int[] colIdx = pivot.ColumnFieldIndexes.Select(f => SourceIndex(r, f)).ToArray();
+            for (int li = 0; li < rowTuples.Count; li++)
+            {
+                if (!Matches(rowTuples[li], rowIdx))
+                    continue;
+                for (int lj = 0; lj < colTuples.Count; lj++)
+                {
+                    if (!Matches(colTuples[lj], colIdx))
+                        continue;
+                    for (int v = 0; v < pivot.Values.Count; v++)
+                    {
+                        object? raw = PivotParts.PivotCellValue(
+                            sourceSheet.ValueAt(r, bounds.FirstColumn + pivot.Values[v].FieldIndex));
+                        metrics[li, lj, v].Add(raw);
+                    }
+                }
+            }
+        }
+
+        static bool Matches(int?[] tuple, int[] sourceIndexes)
+        {
+            for (int i = 0; i < tuple.Length; i++)
+            {
+                if (tuple[i] is { } expected && expected != sourceIndexes[i])
+                    return false;
+            }
+            return true;
+        }
+
+        var cells = new Dictionary<string, object?>(StringComparer.Ordinal);
+        for (int li = 0; li < rowTuples.Count; li++)
+        {
+            for (int lj = 0; lj < colTuples.Count; lj++)
+            {
+                for (int v = 0; v < pivot.Values.Count; v++)
+                {
+                    int col = layout.FirstDataCol + lj * pivot.Values.Count + v;
+                    int row = layout.FirstDataRow + li;
+                    cells[$"{UpdaterXmlUtils.ColumnToLetters(col)}{row + 1}"] = metrics[li, lj, v].Result(pivot.Values[v].Function);
+                }
+            }
+        }
+        return cells;
     }
 
     private string ResolveChartsheetSourceName(Chartsheet chartsheet)
@@ -2328,6 +2665,21 @@ public sealed class Workbook : IDisposable
 public sealed record PivotValueInfo(int FieldIndex, string Function, string? Caption, string? NumberFormat = null);
 
 /// <summary>
+/// Loaded pivot layout used for surgical value-only re-rendering: the
+/// row/column item lines (repeat count, grand flag, shared-cache indexes;
+/// missing trailing fields aggregate over all items) and per-field shared
+/// cache items, plus the absolute first data row/column.
+/// </summary>
+internal sealed class PivotSurgicalLayout
+{
+    internal List<(int Repeat, bool Grand, int[] Indexes)> RowLines { get; set; } = [];
+    internal List<(int Repeat, bool Grand, int[] Indexes)> ColLines { get; set; } = [];
+    internal int FirstDataRow { get; set; }
+    internal int FirstDataCol { get; set; }
+    internal List<List<object?>> SharedItemsByField { get; set; } = [];
+}
+
+/// <summary>
 /// A pivot table definition loaded from the file (hosted on
 /// <see cref="Worksheet.Pivots"/>): name, cache, location, source and the
 /// field layout. Field indexes refer to <see cref="FieldNames"/> (the pivot
@@ -2367,6 +2719,8 @@ public sealed class PivotInfo
         || !ColumnFieldIndexes.SequenceEqual(OriginalColumnFieldIndexes)
         || !PageFieldIndexes.SequenceEqual(OriginalPageFieldIndexes)
         || !Values.SequenceEqual(OriginalValues);
+
+    internal PivotSurgicalLayout? SurgicalLayout { get; set; }
 
     internal void AcceptDefinition()
     {

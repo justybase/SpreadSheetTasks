@@ -4821,6 +4821,118 @@ public sealed class XlsbUpdater : IDisposable
     }
 
     /// <summary>
+    /// Surgical pivot value patch: rewrites the data field records
+    /// (function, caption, number format) of an existing pivot table and
+    /// writes the recomputed data cells, leaving the layout untouched.
+    /// </summary>
+    internal void PatchPivotValues(string pivotName, IReadOnlyList<PivotValueInfo> values,
+        IReadOnlyDictionary<string, object?> cells)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(values);
+        ArgumentNullException.ThrowIfNull(cells);
+        string? pivotPart = null;
+        string? hostSheet = null;
+        foreach (string part in _package.PartNames)
+        {
+            if (!Regex.IsMatch(part, @"^xl/pivotTables/[^/]+\.bin$", RegexOptions.CultureInvariant))
+                continue;
+            byte[] bytes = _package.GetPart(part);
+            foreach (var record in XlsbFormulaContext.ReadRecords(bytes))
+            {
+                if (record.Id != 0x118 || record.DataEnd - record.DataStart < 36)
+                    continue;
+                uint count = BitConverter.ToUInt32(bytes, record.DataStart + 32);
+                int available = (record.DataEnd - record.DataStart - 36) / 2;
+                string name = System.Text.Encoding.Unicode.GetString(bytes, record.DataStart + 36, (int)Math.Min(count, (uint)available) * 2);
+                if (string.Equals(name, pivotName, StringComparison.Ordinal))
+                    pivotPart = part;
+            }
+            if (pivotPart is not null)
+                break;
+        }
+        if (pivotPart is null)
+            throw new KeyNotFoundException($"XlsbUpdater: pivot table '{pivotName}' was not found.");
+
+        foreach (var (sheetName, sheetPath) in _sheetNameToPath)
+        {
+            string relsPath = CommentPartEditing.RelationshipsPathFor(sheetPath);
+            byte[]? relsBytes = _package.TryGetPart(relsPath);
+            if (relsBytes is null)
+                continue;
+            XDocument relsDoc = CommentPartEditing.LoadRelationships(relsBytes);
+            XElement relsRoot = relsDoc.Root!;
+            XNamespace relsNs = relsRoot.Name.Namespace;
+            string directory = sheetPath[..sheetPath.LastIndexOf('/')];
+            foreach (XElement rel in relsRoot.Elements(relsNs + "Relationship"))
+            {
+                string target = rel.Attribute("Target")?.Value ?? string.Empty;
+                if (string.Equals(XlsxUpdater.NormalizePartTarget(directory, target), pivotPart, StringComparison.Ordinal))
+                {
+                    hostSheet = sheetName;
+                    break;
+                }
+            }
+            if (hostSheet is not null)
+                break;
+        }
+        if (hostSheet is null)
+            throw new InvalidDataException($"XlsbUpdater: pivot table '{pivotName}' has no host worksheet.");
+
+        byte[] stylesData = _package.GetPart(_stylesPath!);
+        int?[] formatIds = new int?[values.Count];
+        for (int i = 0; i < values.Count; i++)
+        {
+            if (values[i].NumberFormat is { } format)
+                formatIds[i] = RegisterXlsbNumberFormat(stylesData, format, out stylesData);
+        }
+        _package.SetPart(_stylesPath!, stylesData);
+
+        string[] subtotalCodes = ["sum", "count", "average", "max", "min"];
+        byte[] tableBytes = _package.GetPart(pivotPart);
+        using var rebuilt = new MemoryStream();
+        int dataFieldIndex = 0;
+        foreach (var record in XlsbFormulaContext.ReadRecords(tableBytes))
+        {
+            if (record.Id == 0x125)
+            {
+                if (dataFieldIndex >= values.Count)
+                    throw new InvalidDataException($"XlsbUpdater: pivot '{pivotName}' data field count changed; surgical patching requires the same count.");
+                PivotValueInfo value = values[dataFieldIndex];
+                int payloadLength = record.DataEnd - record.DataStart;
+                byte[] payload = new byte[value.Caption is null ? payloadLength : 25 + 4 + value.Caption.Length * 2];
+                Array.Copy(tableBytes, record.DataStart, payload, 0, Math.Min(25, payloadLength));
+                BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(0), (uint)value.FieldIndex);
+                int code = Array.IndexOf(subtotalCodes, value.Function);
+                BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(4), (uint)(code < 0 ? 0 : code));
+                BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(20), (uint)(formatIds[dataFieldIndex] ?? 0));
+                if (payloadLength > 24)
+                    payload[24] = tableBytes[record.DataStart + 24];
+                if (value.Caption is not null)
+                {
+                    byte[] wide = WideBytes(value.Caption);
+                    wide.CopyTo(payload.AsSpan(25));
+                }
+                else if (payloadLength > 25)
+                {
+                    Array.Copy(tableBytes, record.DataStart + 25, payload, 25, Math.Min(payload.Length - 25, payloadLength - 25));
+                }
+                byte[] recordBytes = Biff12UpdaterUtils.BuildRecord(0x125, payload);
+                rebuilt.Write(recordBytes, 0, recordBytes.Length);
+                dataFieldIndex++;
+            }
+            else
+            {
+                rebuilt.Write(tableBytes, record.HeaderStart, record.DataEnd - record.HeaderStart);
+            }
+        }
+        if (dataFieldIndex != values.Count)
+            throw new InvalidDataException($"XlsbUpdater: pivot '{pivotName}' data field count changed; surgical patching requires the same count.");
+        _package.SetPart(pivotPart, rebuilt.ToArray());
+        UpdateCells(hostSheet, cells);
+    }
+
+    /// <summary>
     /// Removes a pivot table: its part (and its cache part and workbook cache
     /// entry when no other pivot uses the cache), the sheet/workbook
     /// relationships and content-type overrides, and clears the rendered
