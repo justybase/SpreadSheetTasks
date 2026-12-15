@@ -11,9 +11,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Stream-based writers spool to a temporary file and publish to the
   caller's stream only on successful save, so failed writes leave the
   target stream untouched (matching the path writers' staged publish).
-- Chartsheets (XLSX): `Workbook.Chartsheets` exposes loaded chartsheets
-  with their parsed chart, and `Workbook.AddChartsheet` writes chartsheet,
-  drawing and chart parts on save of XLSX workbooks (loaded and created).
+- Chartsheets (XLSX and XLSB): `Workbook.Chartsheets` exposes loaded
+  chartsheets with their parsed chart, and `Workbook.AddChartsheet` writes
+  chartsheet, drawing and chart parts on save (binary chartsheet part and
+  bundle entry for XLSB, via `XlsbUpdater.AddChartsheet`).
 - Chart editing on loaded workbooks: chart titles and series
   formulas/title text are written on save when changed, and
   `Worksheet.RemoveChart` removes chart parts/frames/relationships.

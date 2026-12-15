@@ -1359,18 +1359,7 @@ public sealed class XlsxUpdater : IDisposable
             + "<sheetViews><sheetView zoomScale=\"100\" zoomToFit=\"1\" workbookViewId=\"0\"/></sheetViews>"
             + "<pageMargins left=\"0.7\" right=\"0.7\" top=\"0.75\" bottom=\"0.75\" header=\"0.3\" footer=\"0.3\"/>"
             + "<drawing r:id=\"rId1\"/></chartsheet>";
-        const string drawingXml = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
-            + "<xdr:wsDr xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\" "
-            + "xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\">"
-            + "<xdr:absoluteAnchor><xdr:pos x=\"0\" y=\"0\"/><xdr:ext cx=\"9293679\" cy=\"6068786\"/>"
-            + "<xdr:graphicFrame macro=\"\"><xdr:nvGraphicFramePr><xdr:cNvPr id=\"2\" name=\"Chart 1\"/>"
-            + "<xdr:cNvGraphicFramePr><a:graphicFrameLocks noGrp=\"1\"/></xdr:cNvGraphicFramePr>"
-            + "</xdr:nvGraphicFramePr><xdr:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/></xdr:xfrm>"
-            + "<a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/chart\">"
-            + "<c:chart xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" "
-            + "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" r:id=\"rId1\"/>"
-            + "</a:graphicData></a:graphic></xdr:graphicFrame>"
-            + "<xdr:clientData/></xdr:absoluteAnchor></xdr:wsDr>";
+        const string drawingXml = ChartEditing.ChartsheetDrawingXml;
 
         XDocument types = CommentPartEditing.LoadContentTypes(_package.GetPart("[Content_Types].xml"));
         _ = CommentPartEditing.AddContentTypeOverride(types, chartPart,

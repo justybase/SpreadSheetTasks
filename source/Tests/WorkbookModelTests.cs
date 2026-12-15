@@ -747,10 +747,12 @@ public class WorkbookModelTests
         title: "Sales",
         anchor: "E2");
 
-    [Fact]
-    public void Workbook_CreateWithChartsheet_RoundTrips()
+    [Theory]
+    [InlineData(".xlsx")]
+    [InlineData(".xlsb")]
+    public void Workbook_CreateWithChartsheet_RoundTrips(string extension)
     {
-        string path = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsx");
+        string path = SylvanInteropTestHelpers.CreateTempExcelPath(extension);
         try
         {
             using (var workbook = Workbook.Create())
@@ -816,21 +818,42 @@ public class WorkbookModelTests
         }
     }
 
-    [Fact]
-    public void Workbook_CreateChartsheet_XlsbRefused()
+    [Theory]
+    [InlineData(".xlsx")]
+    [InlineData(".xlsb")]
+    public void Workbook_Loaded_AddChartsheetXlsb_RoundTrips(string extension)
     {
-        string path = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsb");
+        string path = SylvanInteropTestHelpers.CreateTempExcelPath(extension);
+        string output = SylvanInteropTestHelpers.CreateTempExcelPath(extension);
         try
         {
-            using var workbook = Workbook.Create();
-            workbook.AddSheet("Data").AppendRow(["x"]);
-            workbook.AddChartsheet("SalesChart", SampleChart());
-            Assert.Throws<UnsupportedFeatureException>(() => workbook.Save(path));
-            Assert.False(File.Exists(path));
+            using (var writer = ExcelWriter.CreateWriter(path))
+            {
+                writer.AddSheet("Data");
+                writer.WriteSheet(new object?[][]
+                {
+                    ["Quarter", "Sales"],
+                    ["Q1", 10],
+                    ["Q2", 30],
+                }, headers: false);
+            }
+
+            using (var workbook = Workbook.Load(path))
+            {
+                workbook.AddChartsheet("SalesChart", SampleChart());
+                workbook.Save(output);
+            }
+
+            using var reloaded = Workbook.Load(output);
+            Chartsheet chartsheet = Assert.Single(reloaded.Chartsheets);
+            Assert.Equal("SalesChart", chartsheet.Name);
+            Assert.Equal("bar", chartsheet.LoadedChart?.ChartType);
+            Assert.Equal("Sales", reloaded["Data"]["B1"]);
         }
         finally
         {
             File.Delete(path);
+            File.Delete(output);
         }
     }
 

@@ -1727,18 +1727,6 @@ public sealed class Workbook : IDisposable
         List<Chartsheet> pendingChartsheets = _chartsheets
             .Where(sheet => sheet.Chart is not null && !sheet.Saved)
             .ToList();
-        string ResolveChartsheetSource(Chartsheet chartsheet)
-        {
-            string source = chartsheet.SourceSheetName ?? _sheets[0].Name;
-            if (_sheets.All(sheet => !string.Equals(sheet.Name, source, StringComparison.OrdinalIgnoreCase)))
-                throw new ArgumentException($"chartsheet '{chartsheet.Name}' source worksheet '{source}' was not found");
-            return source;
-        }
-        if (_isXlsb && pendingChartsheets.Count > 0)
-        {
-            throw new UnsupportedFeatureException(
-                "adding chartsheets to an XLSB workbook is not supported yet; chartsheets can be added to XLSX workbooks");
-        }
         void ApplyChartEdits(Worksheet sheet,
             Action<string, string?> setTitle,
             Action<string, int, string, string> setFormula,
@@ -1779,8 +1767,7 @@ public sealed class Workbook : IDisposable
                 xlsxUpdater.AddNamedStyle(style);
             foreach (Chartsheet chartsheet in pendingChartsheets)
             {
-                string source = ResolveChartsheetSource(chartsheet);
-                xlsxUpdater.AddChartsheet(chartsheet.Name, ChartParts.BuildChartXml(chartsheet.Chart!, source));
+                xlsxUpdater.AddChartsheet(chartsheet.Name, BuildChartsheetXml(chartsheet, xlsb: false));
             }
             foreach (Worksheet sheet in _sheets)
             {
@@ -1844,6 +1831,8 @@ public sealed class Workbook : IDisposable
         {
             foreach (NamedStyle style in pendingNamedStyles)
                 xlsbUpdater.AddNamedStyle(style);
+            foreach (Chartsheet chartsheet in pendingChartsheets)
+                xlsbUpdater.AddChartsheet(chartsheet.Name, BuildChartsheetXml(chartsheet, xlsb: true));
             foreach (Worksheet sheet in _sheets)
             {
                 foreach ((string oldName, string newName) in sheet.RenamedSlicers)
@@ -2115,6 +2104,31 @@ public sealed class Workbook : IDisposable
         return render;
     }
 
+    private string ResolveChartsheetSourceName(Chartsheet chartsheet)
+    {
+        string source = chartsheet.SourceSheetName ?? _sheets[0].Name;
+        if (_sheets.All(sheet => !string.Equals(sheet.Name, source, StringComparison.OrdinalIgnoreCase)))
+            throw new ArgumentException($"chartsheet '{chartsheet.Name}' source worksheet '{source}' was not found");
+        return source;
+    }
+
+    private string BuildChartsheetXml(Chartsheet chartsheet, bool xlsb)
+    {
+        string source = ResolveChartsheetSourceName(chartsheet);
+        ChartCellStore? cells = null;
+        if (xlsb)
+        {
+            Worksheet sourceSheet = this[source];
+            cells = new ChartCellStore(ChartParts.ChartCellSpans([chartsheet.Chart!]));
+            for (int r = 0; r < sourceSheet.MaxRow; r++)
+            {
+                int row = r;
+                cells.Capture(row, 0, sourceSheet.MaxColumn, rel => sourceSheet.ValueAt(row, rel));
+            }
+        }
+        return ChartParts.BuildChartXml(chartsheet.Chart!, source, cells, xlsb);
+    }
+
     private bool IsCrossFormatDestination(string path)
     {
         string extension = Path.GetExtension(path);
@@ -2146,11 +2160,6 @@ public sealed class Workbook : IDisposable
         List<Chartsheet> pendingChartsheets = _chartsheets
             .Where(sheet => sheet.Chart is not null && !sheet.Saved)
             .ToList();
-        if (isXlsb && pendingChartsheets.Count > 0)
-        {
-            throw new UnsupportedFeatureException(
-                "adding chartsheets to an XLSB workbook is not supported yet; chartsheets can be added to XLSX workbooks");
-        }
         var stylesByName = new Dictionary<string, NamedStyle>(StringComparer.OrdinalIgnoreCase);
         foreach (NamedStyle style in _namedStyles)
             stylesByName[style.Name] = style;
@@ -2176,17 +2185,22 @@ public sealed class Workbook : IDisposable
                 writer.WriteSheet(sheet.GetValuesWithStyles(stylesByName), headers: false);
             }
         }
-        if (!isXlsb && pendingChartsheets.Count > 0)
+        if (pendingChartsheets.Count > 0)
         {
-            using var updater = new XlsxUpdater(fullPath);
-            foreach (Chartsheet chartsheet in pendingChartsheets)
+            if (isXlsb)
             {
-                string source = chartsheet.SourceSheetName ?? _sheets[0].Name;
-                if (_sheets.All(sheet => !string.Equals(sheet.Name, source, StringComparison.OrdinalIgnoreCase)))
-                    throw new ArgumentException($"chartsheet '{chartsheet.Name}' source worksheet '{source}' was not found");
-                updater.AddChartsheet(chartsheet.Name, ChartParts.BuildChartXml(chartsheet.Chart!, source));
+                using var updater = new XlsbUpdater(fullPath);
+                foreach (Chartsheet chartsheet in pendingChartsheets)
+                    updater.AddChartsheet(chartsheet.Name, BuildChartsheetXml(chartsheet, xlsb: true));
+                updater.Save();
             }
-            updater.Save();
+            else
+            {
+                using var updater = new XlsxUpdater(fullPath);
+                foreach (Chartsheet chartsheet in pendingChartsheets)
+                    updater.AddChartsheet(chartsheet.Name, BuildChartsheetXml(chartsheet, xlsb: false));
+                updater.Save();
+            }
             foreach (Chartsheet chartsheet in pendingChartsheets)
                 chartsheet.Saved = true;
         }

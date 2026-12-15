@@ -211,6 +211,119 @@ public sealed class XlsbUpdater : IDisposable
         _package.SetPart("xl/workbook.bin", RewriteSheetList(workbook, entries));
     }
 
+    // Excel's chartsheet part template (153 bytes): BrtBeginSheet, wsProp,
+    // view, margins, BrtDrawing (rId1), AC header block (uid patched per sheet), BrtEndSheet.
+    private static readonly byte[] ChartsheetTemplateBin = Convert.FromHexString(
+        "8101008b050ea1370040000000000000000000008b01008d010a0300a9000000000000008e01008c01009d050a00000000000000000000dc0330666666666666e63f666666666666e63f000000000000e83f000000000000e83f333333333333d33f333333333333d33fa6040c0400000072004900640031002506010000100080801810343e2717bf3c4b4cab86ad03846da0cb2600820100");
+    private static readonly byte[] ChartsheetTemplateUid = Convert.FromHexString("343e2717bf3c4b4cab86ad03846da0cb");
+
+    /// <summary>
+    /// Adds a chartsheet holding one chart (given as chart-part XML): chartsheet,
+    /// drawing and chart parts, relationships, content types and the workbook
+    /// sheet bundle entry. Returns the chartsheet part path.
+    /// </summary>
+    public string AddChartsheet(string name, string chartXml)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(chartXml);
+        XlsxUpdater.CheckSheetName(name, _sheetNames);
+        byte[] workbook = _package.GetPart("xl/workbook.bin");
+        List<BundleEntry> entries = ReadBundles(workbook);
+        if (entries.Any(entry => string.Equals(entry.Name, name, StringComparison.OrdinalIgnoreCase)))
+            throw new ArgumentException($"A sheet named '{name}' already exists.", nameof(name));
+
+        int NextNumber(string pattern)
+        {
+            int highest = 0;
+            foreach (string part in _package.PartNames)
+            {
+                Match match = Regex.Match(part, pattern, RegexOptions.CultureInvariant);
+                if (match.Success && int.TryParse(match.Groups[1].Value, out int number))
+                    highest = Math.Max(highest, number);
+            }
+            return highest + 1;
+        }
+
+        int chartNumber = NextNumber(@"^xl/charts/chart(\d+)\.xml$");
+        int drawingNumber = NextNumber(@"^xl/drawings/drawing(\d+)\.xml$");
+        int chartsheetNumber = NextNumber(@"^xl/chartsheets/sheet(\d+)\.bin$");
+        string chartPart = $"xl/charts/chart{chartNumber}.xml";
+        string drawingPart = $"xl/drawings/drawing{drawingNumber}.xml";
+        string chartsheetPart = $"xl/chartsheets/sheet{chartsheetNumber}.bin";
+
+        byte[] chartsheetBytes = (byte[])ChartsheetTemplateBin.Clone();
+        int uidOffset = chartsheetBytes.AsSpan().IndexOf(ChartsheetTemplateUid);
+        if (uidOffset >= 0)
+        {
+            byte[] hash = System.Security.Cryptography.SHA1.HashData(
+                System.Text.Encoding.UTF8.GetBytes($"xlspy:chartsheet:{chartsheetNumber}:{name}"));
+            byte[] uid = hash[..16];
+            uid[6] = (byte)((uid[6] & 0x0F) | 0x50);
+            uid[8] = (byte)((uid[8] & 0x3F) | 0x80);
+            uid.CopyTo(chartsheetBytes.AsSpan(uidOffset));
+        }
+
+        const string relsPath = "xl/_rels/workbook.bin.rels";
+        XDocument rels = CommentPartEditing.LoadRelationships(_package.GetPart(relsPath));
+        XElement relsRoot = rels.Root!;
+        XNamespace relsNs = relsRoot.Name.Namespace;
+        var usedIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (XElement relationship in relsRoot.Elements(relsNs + "Relationship"))
+        {
+            string? id = relationship.Attribute("Id")?.Value;
+            if (id is not null)
+                usedIds.Add(id);
+        }
+        int ridNumber = 1;
+        while (usedIds.Contains($"rId{ridNumber}"))
+            ridNumber++;
+        string rid = $"rId{ridNumber}";
+        relsRoot.Add(new XElement(relsNs + "Relationship",
+            new XAttribute("Id", rid),
+            new XAttribute("Type", CommentPartEditing.OfficeRelationshipsNamespaceUri + "/chartsheet"),
+            new XAttribute("Target", CommentPartEditing.RelativeTarget("xl/workbook.bin", chartsheetPart))));
+
+        string drawingRelsPath = CommentPartEditing.RelationshipsPathFor(drawingPart);
+        XDocument drawingRels = CommentPartEditing.LoadRelationships(null);
+        drawingRels.Root!.Add(new XElement(drawingRels.Root.Name.Namespace + "Relationship",
+            new XAttribute("Id", "rId1"),
+            new XAttribute("Type", CommentPartEditing.OfficeRelationshipsNamespaceUri + "/chart"),
+            new XAttribute("Target", CommentPartEditing.RelativeTarget(drawingPart, chartPart))));
+
+        string chartsheetRelsPath = CommentPartEditing.RelationshipsPathFor(chartsheetPart);
+        XDocument chartsheetRels = CommentPartEditing.LoadRelationships(null);
+        chartsheetRels.Root!.Add(new XElement(chartsheetRels.Root.Name.Namespace + "Relationship",
+            new XAttribute("Id", "rId1"),
+            new XAttribute("Type", CommentPartEditing.OfficeRelationshipsNamespaceUri + "/drawing"),
+            new XAttribute("Target", CommentPartEditing.RelativeTarget(chartsheetPart, drawingPart))));
+
+        XDocument types = CommentPartEditing.LoadContentTypes(_package.GetPart("[Content_Types].xml"));
+        _ = CommentPartEditing.AddContentTypeOverride(types, chartPart,
+            "application/vnd.openxmlformats-officedocument.drawingml.chart+xml");
+        _ = CommentPartEditing.AddContentTypeOverride(types, drawingPart,
+            "application/vnd.openxmlformats-officedocument.drawing+xml");
+        _ = CommentPartEditing.AddContentTypeOverride(types, chartsheetPart,
+            "application/vnd.ms-excel.chartsheet");
+
+        uint tabId = (entries.Count == 0 ? 0 : entries.Max(entry => entry.TabId)) + 1;
+        entries.Add(new BundleEntry(null, 0, tabId, rid, name));
+
+        var updates = new Dictionary<string, byte[]>
+        {
+            [chartPart] = Encoding.UTF8.GetBytes(chartXml),
+            [drawingPart] = Encoding.UTF8.GetBytes(ChartEditing.ChartsheetDrawingXml),
+            [chartsheetPart] = chartsheetBytes,
+            [drawingRelsPath] = UpdaterXmlUtils.SaveXDocument(drawingRels),
+            [chartsheetRelsPath] = UpdaterXmlUtils.SaveXDocument(chartsheetRels),
+            [relsPath] = UpdaterXmlUtils.SaveXDocument(rels),
+            ["[Content_Types].xml"] = UpdaterXmlUtils.SaveXDocument(types),
+            ["xl/workbook.bin"] = RewriteSheetList(workbook, entries),
+        };
+        ApplyParts(updates, []);
+        _relationshipTargets[rid] = chartsheetPart;
+        return chartsheetPart;
+    }
+
     /// <summary>Adds an empty worksheet at <paramref name="index"/> (default: last); returns its part path.</summary>
     public string AddSheet(string name, int? index = null, string state = "visible")
     {
