@@ -1088,6 +1088,115 @@ public class UpdaterTests
     }
 
     [Fact]
+    public void XlsxUpdater_SheetManagement_AddRenameReorderRemove()
+    {
+        string source = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsx");
+        string output = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsx");
+        string output2 = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsx");
+        try
+        {
+            using (var writer = new XlsxWriter(source))
+            {
+                writer.SetDefinedName(new DefinedName("Rate", "Data!$A$1"));
+                writer.SetDefinedName(new DefinedName("LocalRate", "Data!$B$1", scope: "Data"));
+                writer.AddSheet("Data");
+                writer.WriteSheet(new object?[][]
+                {
+                    ["x", new Formula("Lists!A1", value: "one"), new Hyperlink("#Lists!A1")],
+                }, headers: false);
+                writer.AddSheet("Lists");
+                writer.WriteSheet(new object?[][] { ["one"] }, headers: false);
+                writer.AddSheet("Extra");
+                writer.WriteSheet(new object?[][] { ["z"] }, headers: false);
+            }
+
+            string addedPath;
+            using (var updater = new XlsxUpdater(source))
+            {
+                Assert.Throws<ArgumentException>(() => updater.AddSheet("Data"));
+                Assert.Throws<ArgumentException>(() => updater.AddSheet("Bad/Name"));
+                Assert.Throws<ArgumentException>(() => updater.AddSheet("Lists", state: "ghost"));
+                Assert.Throws<ArgumentOutOfRangeException>(() => updater.SetActiveSheet(3));
+                Assert.Throws<KeyNotFoundException>(() => updater.SetSheetState("Nope", "hidden"));
+
+                addedPath = updater.AddSheet("NewSheet", index: 1, state: "hidden");
+                Assert.Equal("xl/worksheets/sheet4.xml", addedPath);
+                Assert.Equal(["Data", "NewSheet", "Lists", "Extra"], updater.GetSheetNames());
+                Assert.Equal("hidden", updater.GetSheetStates()["NewSheet"]);
+
+                updater.SetSheetState("Lists", "veryHidden");
+                updater.SetActiveSheet(3);
+                Assert.Equal(3, updater.GetActiveSheet());
+
+                updater.RenameSheet("Lists", "Refs");
+                Assert.Throws<ArgumentException>(() => updater.RenameSheet("Refs", "Data"));
+                Assert.Throws<KeyNotFoundException>(() => updater.RenameSheet("Nope", "X"));
+
+                updater.ReorderSheets(["Extra", "Data", "NewSheet", "Refs"]);
+                Assert.Throws<ArgumentException>(() => updater.ReorderSheets(["Extra", "Data"]));
+                Assert.Equal(0, updater.GetActiveSheet());
+                updater.Save(output);
+            }
+
+            string allSheetsText = string.Concat(
+                System.Text.Encoding.UTF8.GetString(ReadPart(output, "xl/worksheets/sheet1.xml")),
+                System.Text.Encoding.UTF8.GetString(ReadPart(output, "xl/worksheets/sheet2.xml")),
+                System.Text.Encoding.UTF8.GetString(ReadPart(output, "xl/worksheets/sheet3.xml")));
+            Assert.Contains("<f>Refs!A1</f>", allSheetsText);
+            Assert.DoesNotContain("Lists!", allSheetsText);
+            Assert.Contains("location=\"Refs!A1\"", allSheetsText);
+            string addedXml = System.Text.Encoding.UTF8.GetString(ReadPart(output, addedPath));
+            Assert.Contains("<sheetData/>", addedXml);
+
+            using (var updater = new XlsxUpdater(output))
+            {
+                Assert.Equal(["Extra", "Data", "NewSheet", "Refs"], updater.GetSheetNames());
+                var states = updater.GetSheetStates();
+                Assert.Equal("hidden", states["NewSheet"]);
+                Assert.Equal("veryHidden", states["Refs"]);
+                Assert.Equal("visible", states["Data"]);
+                var names = updater.GetDefinedNames();
+                Assert.Contains(names, name => name.Name == "Rate" && name.Scope is null);
+                Assert.Contains(names, name => name.Name == "LocalRate" && name.Scope == "Data");
+
+                updater.RemoveSheet("NewSheet");
+                updater.RemoveSheet("Extra");
+                Assert.Equal(["Data", "Refs"], updater.GetSheetNames());
+                var namesAfter = updater.GetDefinedNames();
+                Assert.Contains(namesAfter, name => name.Name == "LocalRate" && name.Scope == "Data");
+                updater.RemoveSheet("Refs");
+                Assert.Single(updater.GetSheetNames());
+                var lastSheet = Assert.Throws<ArgumentException>(() => updater.RemoveSheet("Data"));
+                Assert.Contains("at least one sheet", lastSheet.Message);
+                updater.Save(output2);
+            }
+
+            using (var archive = ZipFile.OpenRead(output2))
+            {
+                var worksheetParts = archive.Entries
+                    .Where(entry => entry.FullName.StartsWith("xl/worksheets/", StringComparison.Ordinal)
+                        && entry.FullName.EndsWith(".xml", StringComparison.Ordinal)
+                        && !entry.FullName.Contains("/_rels/"))
+                    .ToList();
+                Assert.Single(worksheetParts);
+            }
+            string workbookXml = System.Text.Encoding.UTF8.GetString(ReadPart(output2, "xl/workbook.xml"));
+            Assert.Single(System.Text.RegularExpressions.Regex.Matches(workbookXml, "<sheet[ >]"));
+            Assert.Contains("name=\"LocalRate\" localSheetId=\"0\"", workbookXml);
+
+            using var reader = new XlsxOrXlsbReadOrEdit();
+            reader.Open(output2);
+            Assert.Equal("x", reader.GetRowsOfSheet("Data").First()[0]);
+        }
+        finally
+        {
+            DeleteIfExists(source);
+            DeleteIfExists(output);
+            DeleteIfExists(output2);
+        }
+    }
+
+    [Fact]
     public void XlsbUpdater_FormulaFailures_AreAtomicAndUpdaterStaysUsable()
     {
         string source = CreateXlsbBaseWithRate();

@@ -8,6 +8,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Sheet management in `XlsxUpdater`: `AddSheet`, `RemoveSheet`,
+  `RenameSheet` (formula/defined-name/hyperlink/chart references rewritten
+  through a port of xlspy's sheet-reference renamer), `ReorderSheets`,
+  `GetSheetStates`/`SetSheetState` and `GetActiveSheet`/`SetActiveSheet`,
+  with Excel's sheet-name validation, `localSheetId`/`activeTab`/`firstSheet`
+  remapping, orphan part cleanup on removal (pivot-hosting/source sheets
+  refused), and recalculation invalidation. Differential output matches
+  xlspy (order, states, sheetIds, defined names, rewritten references);
+  Excel COM confirms the result.
 - Threaded-comment editing in both updaters (`GetThreadedComments` /
   `SetThreadedComments`): per-cell conversation patches (null removes) over
   the shared XML threaded/person parts, with untouched messages preserved

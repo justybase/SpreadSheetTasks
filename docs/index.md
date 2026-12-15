@@ -1494,6 +1494,18 @@ updater.SetThreadedComments("Data", new Dictionary<string, ThreadedComment?>
 });
 ```
 
+`XlsxUpdater` also manages the workbook's sheets:
+`AddSheet(name, index, state)` inserts an empty worksheet (returning its part
+path), `RemoveSheet(name)` drops the sheet and the parts only it used (local
+defined names go with it and later `localSheetId`s shift; sheets hosting or
+feeding pivot tables are refused), `RenameSheet(old, new)` rewrites sheet
+references in formulas, defined names, hyperlinks and charts,
+`ReorderSheets(order)` reorders the tabs (remapping local defined names and
+the active tab), and `GetSheetStates()`/`SetSheetState(name, state)` plus
+`GetActiveSheet()`/`SetActiveSheet(index)` cover visibility and the opening
+sheet. Sheet names are validated like Excel's (1–31 chars, no `: \ / ? * [ ]`,
+no surrounding apostrophes, not `History`, no case-insensitive duplicates).
+
 When a pivot cache uses the replaced worksheet as its source, the updater also
 changes the source range and record count and marks the cache and dependent
 pivot table for refresh on opening in Excel. It does not require Excel or COM

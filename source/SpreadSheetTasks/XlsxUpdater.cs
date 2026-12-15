@@ -49,6 +49,7 @@ public sealed class XlsxUpdater : IDisposable
     private readonly List<string> _pivotCachePaths = [];
     private readonly List<string> _pivotTablePaths = [];
     private readonly Dictionary<string, string> _relationshipTargets = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _chartsheetNames = new(StringComparer.Ordinal);
     private string? _sharedStringsPath;
     private string? _stylesPath;
     private SharedStringsState? _sharedStrings;
@@ -1214,6 +1215,884 @@ public sealed class XlsxUpdater : IDisposable
         ApplyParts(updates, removedParts);
     }
 
+    private const string WorksheetContentType =
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml";
+
+    private static readonly byte[] EmptyWorksheetXml = Encoding.UTF8.GetBytes(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+        + $"<worksheet xmlns=\"{UpdaterXmlUtils.SpreadsheetNamespace}\"><sheetData/></worksheet>");
+
+    private static readonly string[] WorkbookViewSuccessors =
+    [
+        "sheets", "functionGroups", "externalReferences", "definedNames", "calcPr", "oleSize",
+        "customWorkbookViews", "pivotCaches", "smartTagPr", "smartTagTypes", "webPublishing",
+        "fileRecoveryPr", "webPublishObjects", "extLst",
+    ];
+
+    private static readonly HashSet<string> SheetStates = new(StringComparer.Ordinal)
+    {
+        "visible", "hidden", "veryHidden",
+    };
+
+    private string WorkbookXmlText() => Encoding.UTF8.GetString(_package.GetPart("xl/workbook.xml"));
+
+    /// <summary>Sheet visibility (<c>visible</c>, <c>hidden</c> or <c>veryHidden</c>) by name.</summary>
+    public IReadOnlyDictionary<string, string> GetSheetStates()
+    {
+        ThrowIfDisposed();
+        using var stream = new MemoryStream(_package.GetPart("xl/workbook.xml"), writable: false);
+        XDocument document = XDocument.Load(stream);
+        XElement root = document.Root!;
+        XNamespace ns = root.Name.Namespace;
+        var states = new Dictionary<string, string>(StringComparer.Ordinal);
+        XElement? sheets = root.Element(ns + "sheets");
+        if (sheets is null)
+            return states;
+        foreach (XElement node in sheets.Elements(ns + "sheet"))
+        {
+            string? name = node.Attribute("name")?.Value;
+            if (name is null)
+                continue;
+            string state = node.Attribute("state")?.Value ?? "visible";
+            states[name] = SheetStates.Contains(state) ? state : "visible";
+        }
+        return states;
+    }
+
+    /// <summary>The index of the sheet Excel shows when the workbook opens.</summary>
+    public int GetActiveSheet()
+    {
+        ThrowIfDisposed();
+        using var stream = new MemoryStream(_package.GetPart("xl/workbook.xml"), writable: false);
+        XDocument document = XDocument.Load(stream);
+        XElement root = document.Root!;
+        XNamespace ns = root.Name.Namespace;
+        XElement? view = root.Element(ns + "bookViews")?.Element(ns + "workbookView");
+        if (view is null)
+            return 0;
+        return ParseIntAttribute(view.Attribute("activeTab")?.Value) ?? 0;
+    }
+
+    /// <summary>Makes the sheet at zero-based <paramref name="index"/> the active one.</summary>
+    public void SetActiveSheet(int index)
+    {
+        ThrowIfDisposed();
+        if (index < 0 || index >= _sheetNames.Count)
+            throw new ArgumentOutOfRangeException(nameof(index), "active sheet index out of range");
+        string xml = WorkbookXmlText();
+        int? first = null;
+        Match viewMatch = UpdaterXmlUtils.ElementPattern("workbookView").Match(xml);
+        if (viewMatch.Success)
+            first = ParseIntAttribute(GetTagAttribute(OpeningTagOf(viewMatch.Value), "firstSheet"));
+        string updated = WriteWorkbookView(xml, index, first);
+        if (!string.Equals(updated, xml, StringComparison.Ordinal))
+            _package.SetPart("xl/workbook.xml", Encoding.UTF8.GetBytes(updated));
+    }
+
+    /// <summary>Sets a sheet to <c>visible</c>, <c>hidden</c> or <c>veryHidden</c>.</summary>
+    public void SetSheetState(string name, string state)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(name);
+        CheckSheetState(state);
+        string xml = WorkbookXmlText();
+        bool found = false;
+        string updated = UpdaterXmlUtils.ElementPattern("sheet").Replace(xml, match =>
+        {
+            if (!string.Equals(GetTagAttribute(match.Value, "name"), name, StringComparison.Ordinal))
+                return match.Value;
+            found = true;
+            string opening = OpeningTagOf(match.Value);
+            return UpdaterXmlUtils.ReplaceTagAttribute(opening, "state", state) + match.Value[opening.Length..];
+        });
+        if (!found)
+            throw new KeyNotFoundException($"Worksheet not found: {name}");
+        if (!string.Equals(updated, xml, StringComparison.Ordinal))
+            _package.SetPart("xl/workbook.xml", Encoding.UTF8.GetBytes(updated));
+    }
+
+    /// <summary>Adds an empty worksheet at <paramref name="index"/> (default: last); returns its part path.</summary>
+    public string AddSheet(string name, int? index = null, string state = "visible")
+    {
+        ThrowIfDisposed();
+        CheckSheetName(name, _sheetNames);
+        CheckSheetState(state);
+        List<string> current = _sheetNames.ToList();
+        int position = index is null ? current.Count : Math.Clamp(index.Value, 0, current.Count);
+        string path = NextSheetPart();
+        string xml = WorkbookXmlText();
+        int sheetId = 0;
+        using (var stream = new MemoryStream(_package.GetPart("xl/workbook.xml"), writable: false))
+        {
+            XDocument document = XDocument.Load(stream);
+            XElement root = document.Root!;
+            XNamespace ns = root.Name.Namespace;
+            XElement? sheets = root.Element(ns + "sheets");
+            if (sheets is not null)
+            {
+                foreach (XElement node in sheets.Elements(ns + "sheet"))
+                    sheetId = Math.Max(sheetId, ParseIntAttribute(node.Attribute("sheetId")?.Value) ?? 0);
+            }
+        }
+        sheetId++;
+
+        const string relsPath = "xl/_rels/workbook.xml.rels";
+        XDocument rels = CommentPartEditing.LoadRelationships(_package.GetPart(relsPath));
+        string rid = $"rId{NextRelationshipNumber(rels)}";
+        XElement relsRoot = rels.Root!;
+        relsRoot.Add(new XElement(relsRoot.Name.Namespace + "Relationship",
+            new XAttribute("Id", rid),
+            new XAttribute("Type", CommentPartEditing.OfficeRelationshipsNamespaceUri + "/worksheet"),
+            new XAttribute("Target", CommentPartEditing.RelativeTarget("xl/workbook.xml", path))));
+
+        XDocument types = CommentPartEditing.LoadContentTypes(_package.GetPart("[Content_Types].xml"));
+        _ = CommentPartEditing.AddContentTypeOverride(types, path, WorksheetContentType);
+
+        string stateAttribute = state == "visible" ? string.Empty : $" state=\"{state}\"";
+        string fragment = $"<sheet xmlns:r=\"{CommentPartEditing.OfficeRelationshipsNamespaceUri}\""
+            + $" name=\"{EscapeXmlAttributeValue(name)}\" sheetId=\"{sheetId}\" r:id=\"{rid}\"{stateAttribute}/>";
+        xml = SpliceSheetEntry(xml, fragment, position);
+
+        var order = current.ToList();
+        order.Insert(position, name);
+        var mapping = new Dictionary<int, int>();
+        for (int oldIndex = 0; oldIndex < current.Count; oldIndex++)
+            mapping[oldIndex] = order.IndexOf(current[oldIndex]);
+        int previousActive = GetActiveSheet();
+        int active = mapping.TryGetValue(previousActive, out int mapped) ? mapped : previousActive;
+        var states = new Dictionary<string, string>(GetSheetStates(), StringComparer.Ordinal)
+        {
+            [name] = state,
+        };
+        xml = RemapActiveAndFirst(xml, mapping, order, states, active);
+
+        var updates = new Dictionary<string, byte[]>
+        {
+            ["xl/workbook.xml"] = Encoding.UTF8.GetBytes(xml),
+            [path] = EmptyWorksheetXml,
+            [relsPath] = UpdaterXmlUtils.SaveXDocument(rels),
+            ["[Content_Types].xml"] = UpdaterXmlUtils.SaveXDocument(types),
+        };
+        var removedParts = new List<string>();
+        RecalculateXlsx(updates, removedParts);
+        ApplyParts(updates, removedParts);
+        _relationshipTargets[rid] = path;
+        RebuildSheetIndex(order, (name, path));
+        return path;
+    }
+
+    /// <summary>
+    /// Removes a sheet, its part and the parts only it refers to. References
+    /// to it in defined names are dropped (local names) or left to Excel's
+    /// `#REF!` handling; removing a sheet that hosts pivot tables, or that a
+    /// pivot cache reads from, is refused.
+    /// </summary>
+    public void RemoveSheet(string name)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(name);
+        if (!_sheetNameToPath.TryGetValue(name, out string? path))
+            throw new KeyNotFoundException($"Worksheet not found: {name}");
+        if (_sheetNames.Count == 1)
+            throw new ArgumentException("a workbook must keep at least one sheet");
+
+        if (_package.PartNames.Any(part =>
+            Regex.IsMatch(part, @"^xl/pivotTables/[^/]+\.xml$", RegexOptions.CultureInvariant)))
+        {
+            foreach (string cachePart in _pivotCachePaths)
+            {
+                using var cacheStream = new MemoryStream(_package.GetPart(cachePart), writable: false);
+                XDocument cacheDocument = XDocument.Load(cacheStream);
+                XElement cacheRoot = cacheDocument.Root!;
+                XNamespace cacheNs = cacheRoot.Name.Namespace;
+                foreach (XElement source in cacheRoot.Descendants(cacheNs + "worksheetSource"))
+                {
+                    string? sourceSheet = source.Attribute("sheet")?.Value;
+                    if (string.Equals(sourceSheet, name, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new UnsupportedFeatureException(
+                            $"sheet '{name}' is the source of a pivot cache; removing it is not supported yet");
+                    }
+                }
+            }
+            string sheetRelsPath = CommentPartEditing.RelationshipsPathFor(path);
+            byte[]? sheetRels = _package.TryGetPart(sheetRelsPath);
+            if (sheetRels is not null)
+            {
+                XDocument sheetRelsDoc = CommentPartEditing.LoadRelationships(sheetRels);
+                XElement sheetRelsRoot = sheetRelsDoc.Root!;
+                XNamespace sheetRelsNs = sheetRelsRoot.Name.Namespace;
+                bool hostsPivot = sheetRelsRoot.Elements(sheetRelsNs + "Relationship")
+                    .Any(element => (element.Attribute("Type")?.Value ?? string.Empty)
+                        .EndsWith("/pivotTable", StringComparison.Ordinal));
+                if (hostsPivot)
+                {
+                    throw new UnsupportedFeatureException(
+                        $"sheet '{name}' holds pivot tables; removing it is not supported yet");
+                }
+            }
+        }
+
+        List<string> current = _sheetNames.ToList();
+        int removedIndex = current.IndexOf(name);
+        var order = current.Where(sheet => !string.Equals(sheet, name, StringComparison.Ordinal)).ToList();
+        string xml = WorkbookXmlText();
+        (xml, string? rid) = RemoveSheetEntry(xml, name);
+        xml = StripLocalSheetNames(xml, removedIndex);
+        var mapping = new Dictionary<int, int>();
+        foreach (string sheet in order)
+            mapping[current.IndexOf(sheet)] = order.IndexOf(sheet);
+        int previousActive = GetActiveSheet();
+        int active = mapping.TryGetValue(previousActive, out int mapped)
+            ? mapped
+            : Math.Min(previousActive, order.Count - 1);
+        var states = new Dictionary<string, string>(GetSheetStates(), StringComparer.Ordinal);
+        states.Remove(name);
+        xml = RemapActiveAndFirst(xml, mapping, order, states, active);
+
+        const string relsPath = "xl/_rels/workbook.xml.rels";
+        XDocument rels = CommentPartEditing.LoadRelationships(_package.GetPart(relsPath));
+        XElement relsRoot = rels.Root!;
+        XNamespace relsNs = relsRoot.Name.Namespace;
+        if (rid is not null)
+        {
+            XElement? relationship = relsRoot.Elements(relsNs + "Relationship")
+                .FirstOrDefault(element => string.Equals(
+                    element.Attribute("Id")?.Value, rid, StringComparison.Ordinal));
+            relationship?.Remove();
+        }
+        XDocument types = CommentPartEditing.LoadContentTypes(_package.GetPart("[Content_Types].xml"));
+
+        var removedParts = new List<string>();
+        var skip = new HashSet<string>(StringComparer.Ordinal)
+        {
+            CommentPartEditing.RelationshipsPathFor(path),
+        };
+        DropSheetPartTree(path, removedParts, skip);
+        RemovePartOverrides(types, removedParts);
+
+        var updates = new Dictionary<string, byte[]>
+        {
+            ["xl/workbook.xml"] = Encoding.UTF8.GetBytes(xml),
+            [relsPath] = UpdaterXmlUtils.SaveXDocument(rels),
+            ["[Content_Types].xml"] = UpdaterXmlUtils.SaveXDocument(types),
+        };
+        RecalculateXlsx(updates, removedParts);
+        ApplyParts(updates, removedParts);
+        if (rid is not null)
+            _relationshipTargets.Remove(rid);
+        _chartsheetNames.Remove(name);
+        RebuildSheetIndex(order, null);
+    }
+
+    /// <summary>Renames a sheet and rewrites references to it in formulas, defined names, hyperlinks and charts.</summary>
+    public void RenameSheet(string oldName, string newName)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(oldName);
+        if (!_sheetNameToPath.ContainsKey(oldName))
+            throw new KeyNotFoundException($"Worksheet not found: {oldName}");
+        if (string.Equals(oldName, newName, StringComparison.Ordinal))
+            return;
+        CheckSheetName(newName, _sheetNames.Where(sheet => !string.Equals(sheet, oldName, StringComparison.Ordinal)));
+        string xml = WorkbookXmlText();
+        (string updated, bool found) = RenameSheetEntry(xml, oldName, newName);
+        if (!found)
+            throw new KeyNotFoundException($"Worksheet not found: {oldName}");
+        updated = RenameDefinedNames(updated, oldName, newName);
+        var updates = new Dictionary<string, byte[]>
+        {
+            ["xl/workbook.xml"] = Encoding.UTF8.GetBytes(updated),
+        };
+        foreach ((string part, byte[] bytes) in RenamedReferenceParts(oldName, newName))
+            updates[part] = bytes;
+        foreach ((string part, byte[] bytes) in RenamedChartParts(oldName, newName))
+            updates[part] = bytes;
+        ApplyParts(updates, []);
+        _sheetNameToPath[newName] = _sheetNameToPath[oldName];
+        _sheetNameToPath.Remove(oldName);
+        List<string> order = _sheetNames
+            .Select(sheet => string.Equals(sheet, oldName, StringComparison.Ordinal) ? newName : sheet)
+            .ToList();
+        if (_chartsheetNames.Remove(oldName))
+            _chartsheetNames.Add(newName);
+        RebuildSheetIndex(order, null);
+    }
+
+    /// <summary>Puts the sheets in <paramref name="order"/> (every sheet name, once).</summary>
+    public void ReorderSheets(IEnumerable<string> order)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(order);
+        List<string> newOrder = order.ToList();
+        List<string> current = _sheetNames.ToList();
+        if (!newOrder.OrderBy(name => name, StringComparer.Ordinal)
+                .SequenceEqual(current.OrderBy(name => name, StringComparer.Ordinal)))
+        {
+            throw new ArgumentException("order must list every sheet exactly once");
+        }
+        if (newOrder.SequenceEqual(current))
+            return;
+
+        string xml = WorkbookXmlText();
+        Match container = UpdaterXmlUtils.ElementPattern("sheets").Match(xml);
+        if (!container.Success)
+            throw new InvalidDataException("workbook.xml sheets element was not found");
+        string body = container.Value;
+        var byName = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (Match match in UpdaterXmlUtils.ElementPattern("sheet").Matches(body))
+        {
+            string? entryName = GetTagAttribute(match.Value, "name");
+            if (entryName is not null)
+                byName[entryName] = match.Value;
+        }
+        if (newOrder.Any(sheet => !byName.ContainsKey(sheet)))
+            throw new ArgumentException("order must list every sheet exactly once");
+        int openingEnd = body.IndexOf('>');
+        int closingStart = body.LastIndexOf("</", StringComparison.Ordinal);
+        if (openingEnd < 0 || closingStart < 0)
+            throw new InvalidDataException("workbook.xml sheets element was not found");
+        openingEnd++;
+        string reorderedBody = body[..openingEnd]
+            + string.Concat(newOrder.Select(sheet => byName[sheet]))
+            + body[closingStart..];
+        xml = xml[..container.Index] + reorderedBody + xml[(container.Index + container.Length)..];
+
+        var mapping = new Dictionary<int, int>();
+        for (int newIndex = 0; newIndex < newOrder.Count; newIndex++)
+            mapping[current.IndexOf(newOrder[newIndex])] = newIndex;
+        xml = UpdaterXmlUtils.ElementPattern("definedName").Replace(xml, match =>
+            RemapLocalSheetId(match.Value, mapping));
+        int active = GetActiveSheet();
+        active = mapping.TryGetValue(active, out int mapped) ? mapped : active;
+        IReadOnlyDictionary<string, string> states = GetSheetStates();
+        xml = RemapActiveAndFirst(xml, mapping, newOrder, states, active);
+
+        var updates = new Dictionary<string, byte[]> { ["xl/workbook.xml"] = Encoding.UTF8.GetBytes(xml) };
+        var removedParts = new List<string>();
+        RecalculateXlsx(updates, removedParts);
+        ApplyParts(updates, removedParts);
+        RebuildSheetIndex(newOrder, null);
+    }
+
+    private void RebuildSheetIndex(List<string> order, (string Name, string Path)? added)
+    {
+        var newPaths = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (string sheet in order)
+        {
+            if (added is { } addition && string.Equals(sheet, addition.Name, StringComparison.Ordinal))
+                newPaths[sheet] = addition.Path;
+            else if (_sheetNameToPath.TryGetValue(sheet, out string? existingPath))
+                newPaths[sheet] = existingPath;
+        }
+        _sheetNameToPath.Clear();
+        foreach (var (sheet, path) in newPaths)
+            _sheetNameToPath[sheet] = path;
+        _sheetNames.Clear();
+        _sheetNames.AddRange(order);
+    }
+
+    private static int? ParseIntAttribute(string? value)
+        => int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed) ? parsed : null;
+
+    private static string OpeningTagOf(string fragment)
+    {
+        Match match = Regex.Match(fragment, "<[^>]+>", RegexOptions.CultureInvariant);
+        if (!match.Success)
+            throw new InvalidDataException("XML opening tag was not found.");
+        return match.Value;
+    }
+
+    private static void CheckSheetState(string state)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+        if (!SheetStates.Contains(state))
+            throw new ArgumentException($"invalid sheet state '{state}'", nameof(state));
+    }
+
+    private static void CheckSheetName(string name, IEnumerable<string> existing)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        if (name.Length is < 1 or > 31)
+            throw new ArgumentException($"sheet name must be 1 to 31 characters, got '{name}'", nameof(name));
+        string forbidden = new(name.Where(c => ":\\/?*[]".Contains(c)).Distinct().ToArray());
+        if (forbidden.Length > 0)
+        {
+            throw new ArgumentException(
+                $"sheet name '{name}' contains '{forbidden}', which Excel forbids", nameof(name));
+        }
+        if (name.Any(c => c < 0x20 || c is '\uFFFE' or '\uFFFF'))
+            throw new ArgumentException($"sheet name '{name}' contains control characters", nameof(name));
+        if (name[0] == '\'' || name[^1] == '\'')
+            throw new ArgumentException($"sheet name '{name}' must not start or end with an apostrophe", nameof(name));
+        if (string.Equals(name, "History", StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("'History' is a sheet name Excel reserves", nameof(name));
+        if (existing.Any(other => string.Equals(other, name, StringComparison.OrdinalIgnoreCase)))
+            throw new ArgumentException($"duplicate sheet name '{name}' (Excel ignores case)", nameof(name));
+    }
+
+    private string NextSheetPart()
+    {
+        int highest = 0;
+        foreach (string part in _package.PartNames)
+        {
+            Match match = Regex.Match(part, @"^xl/worksheets/sheet(\d+)\.xml$", RegexOptions.CultureInvariant);
+            if (match.Success && int.TryParse(match.Groups[1].Value, out int number))
+                highest = Math.Max(highest, number);
+        }
+        return $"xl/worksheets/sheet{highest + 1}.xml";
+    }
+
+    private static int NextRelationshipNumber(XDocument relationships)
+    {
+        XElement root = relationships.Root!;
+        XNamespace ns = root.Name.Namespace;
+        int highest = 0;
+        foreach (XElement relationship in root.Elements(ns + "Relationship"))
+        {
+            string? id = relationship.Attribute("Id")?.Value;
+            if (id is not null && Regex.IsMatch(id, @"^rId\d+$", RegexOptions.CultureInvariant)
+                && int.TryParse(id[3..], out int number))
+            {
+                highest = Math.Max(highest, number);
+            }
+        }
+        return highest + 1;
+    }
+
+    private static string WriteWorkbookView(string xml, int active, int? first)
+    {
+        Match view = UpdaterXmlUtils.ElementPattern("workbookView").Match(xml);
+        if (!view.Success)
+        {
+            string firstAttribute = first is null ? string.Empty : $" firstSheet=\"{Math.Min(first.Value, active)}\"";
+            string fragment = $"<bookViews xmlns=\"{UpdaterXmlUtils.SpreadsheetNamespace}\">"
+                + $"<workbookView activeTab=\"{active}\"{firstAttribute}/></bookViews>";
+            return UpdaterXmlUtils.ReplaceElement(xml, "bookViews", fragment, WorkbookViewSuccessors);
+        }
+        string opening = OpeningTagOf(view.Value);
+        string updatedOpening = SetViewAttributes(opening, active, first);
+        return xml[..view.Index] + updatedOpening + xml[(view.Index + opening.Length)..];
+    }
+
+    private static string SetViewAttributes(string opening, int active, int? first)
+    {
+        string updated = UpdaterXmlUtils.ReplaceTagAttribute(
+            opening, "activeTab", active.ToString(CultureInfo.InvariantCulture));
+        if (first is not null)
+        {
+            updated = UpdaterXmlUtils.ReplaceTagAttribute(
+                updated, "firstSheet", Math.Min(first.Value, active).ToString(CultureInfo.InvariantCulture));
+        }
+        return updated;
+    }
+
+    private static string RemapActiveAndFirst(
+        string xml,
+        Dictionary<int, int> mapping,
+        List<string> order,
+        IReadOnlyDictionary<string, string> states,
+        int active)
+    {
+        if (active < 0 || active >= order.Count
+            || !string.Equals(states.GetValueOrDefault(order[active], "visible"), "visible", StringComparison.Ordinal))
+        {
+            active = 0;
+            for (int place = 0; place < order.Count; place++)
+            {
+                if (string.Equals(states.GetValueOrDefault(order[place], "visible"), "visible", StringComparison.Ordinal))
+                {
+                    active = place;
+                    break;
+                }
+            }
+        }
+        int? first = null;
+        Match view = UpdaterXmlUtils.ElementPattern("workbookView").Match(xml);
+        if (view.Success)
+        {
+            first = ParseIntAttribute(GetTagAttribute(OpeningTagOf(view.Value), "firstSheet"));
+            if (first is not null)
+                first = Math.Min(mapping.GetValueOrDefault(first.Value, 0), active);
+        }
+        return WriteWorkbookView(xml, active, first);
+    }
+
+    private static string SpliceSheetEntry(string xml, string fragment, int index)
+    {
+        Match container = UpdaterXmlUtils.ElementPattern("sheets").Match(xml);
+        if (!container.Success)
+            throw new InvalidDataException("workbook.xml sheets element was not found");
+        string body = container.Value;
+        MatchCollection rows = UpdaterXmlUtils.ElementPattern("sheet").Matches(body);
+        int position;
+        if (rows.Count == 0)
+        {
+            position = body.LastIndexOf("</", StringComparison.Ordinal);
+            if (position < 0)
+                position = body.Length;
+        }
+        else if (index < rows.Count)
+        {
+            position = rows[index].Index;
+        }
+        else
+        {
+            position = body.LastIndexOf("</", StringComparison.Ordinal);
+            if (position < 0)
+                position = body.Length;
+        }
+        string newBody = body[..position] + fragment + body[position..];
+        return xml[..container.Index] + newBody + xml[(container.Index + container.Length)..];
+    }
+
+    private static (string Xml, string? RelationshipId) RemoveSheetEntry(string xml, string name)
+    {
+        foreach (Match match in UpdaterXmlUtils.ElementPattern("sheet").Matches(xml))
+        {
+            if (!string.Equals(GetTagAttribute(match.Value, "name"), name, StringComparison.Ordinal))
+                continue;
+            string? rid = null;
+            foreach (var (attrName, attrValue) in ParseTagAttributes(match.Value))
+            {
+                string local = attrName[(attrName.LastIndexOf(':') + 1)..];
+                if (local == "id")
+                    rid = attrValue;
+            }
+            return (xml[..match.Index] + xml[(match.Index + match.Length)..], rid);
+        }
+        return (xml, null);
+    }
+
+    private static string StripLocalSheetNames(string xml, int removedIndex)
+    {
+        return UpdaterXmlUtils.ElementPattern("definedName").Replace(xml, match =>
+        {
+            string opening = OpeningTagOf(match.Value);
+            int? localSheetId = ParseIntAttribute(GetTagAttribute(opening, "localSheetId"));
+            if (localSheetId is null)
+                return match.Value;
+            if (localSheetId.Value == removedIndex)
+                return string.Empty;
+            if (localSheetId.Value > removedIndex)
+            {
+                return UpdaterXmlUtils.ReplaceTagAttribute(
+                    opening, "localSheetId", (localSheetId.Value - 1).ToString(CultureInfo.InvariantCulture))
+                    + match.Value[opening.Length..];
+            }
+            return match.Value;
+        });
+    }
+
+    private static string RemapLocalSheetId(string elementXml, Dictionary<int, int> mapping)
+    {
+        string opening = OpeningTagOf(elementXml);
+        int? old = ParseIntAttribute(GetTagAttribute(opening, "localSheetId"));
+        if (old is null || !mapping.TryGetValue(old.Value, out int mapped))
+            return elementXml;
+        return UpdaterXmlUtils.ReplaceTagAttribute(
+            opening, "localSheetId", mapped.ToString(CultureInfo.InvariantCulture))
+            + elementXml[opening.Length..];
+    }
+
+    private static string SheetPartTarget(string sourcePart, string target)
+    {
+        if (target.StartsWith('/'))
+            return NormalizePackagePath(target[1..]);
+        string directory = UpdaterXmlUtils.GetDirectoryName(sourcePart);
+        return NormalizePackagePath(directory.Length == 0 ? target : $"{directory}/{target}");
+    }
+
+    private static string NormalizePackagePath(string path)
+    {
+        var segments = new List<string>();
+        foreach (string segment in path.Replace('\\', '/').Split('/'))
+        {
+            if (segment is "" or ".")
+                continue;
+            if (segment == "..")
+            {
+                if (segments.Count > 0)
+                    segments.RemoveAt(segments.Count - 1);
+                continue;
+            }
+            segments.Add(segment);
+        }
+        return string.Join("/", segments);
+    }
+
+    private bool SheetPartReferenced(string part, HashSet<string> skip)
+    {
+        foreach (string name in _package.PartNames)
+        {
+            if (!name.EndsWith(".rels", StringComparison.OrdinalIgnoreCase) || skip.Contains(name))
+                continue;
+            XDocument document;
+            try
+            {
+                document = CommentPartEditing.LoadRelationships(_package.GetPart(name));
+            }
+            catch
+            {
+                return true;
+            }
+            string source = name.StartsWith("_rels/", StringComparison.Ordinal)
+                ? string.Empty
+                : name[..^5].Replace("/_rels/", "/", StringComparison.Ordinal);
+            XElement root = document.Root!;
+            XNamespace ns = root.Name.Namespace;
+            foreach (XElement relationship in root.Elements(ns + "Relationship"))
+            {
+                if (string.Equals(
+                    relationship.Attribute("TargetMode")?.Value, "External", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                string? target = relationship.Attribute("Target")?.Value;
+                if (target is not null && string.Equals(SheetPartTarget(source, target), part, StringComparison.Ordinal))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    private void DropSheetPartTree(string part, List<string> removed, HashSet<string> skip)
+    {
+        if (removed.Contains(part) || !_package.Contains(part))
+            return;
+        removed.Add(part);
+        string relsName = CommentPartEditing.RelationshipsPathFor(part);
+        skip.Add(relsName);
+        var targets = new List<string>();
+        if (_package.Contains(relsName))
+        {
+            XDocument document = CommentPartEditing.LoadRelationships(_package.GetPart(relsName));
+            XElement root = document.Root!;
+            XNamespace ns = root.Name.Namespace;
+            foreach (XElement relationship in root.Elements(ns + "Relationship"))
+            {
+                if (string.Equals(
+                    relationship.Attribute("TargetMode")?.Value, "External", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                string? target = relationship.Attribute("Target")?.Value;
+                if (target is not null)
+                    targets.Add(SheetPartTarget(part, target));
+            }
+            removed.Add(relsName);
+        }
+        foreach (string target in targets)
+        {
+            if (!removed.Contains(target) && !SheetPartReferenced(target, skip))
+                DropSheetPartTree(target, removed, skip);
+        }
+    }
+
+    private static void RemovePartOverrides(XDocument types, IEnumerable<string> parts)
+    {
+        var names = new HashSet<string>(parts.Select(part => "/" + part), StringComparer.Ordinal);
+        XElement root = types.Root!;
+        XNamespace ns = root.Name.Namespace;
+        foreach (XElement element in root.Elements(ns + "Override").ToList())
+        {
+            if (names.Contains(element.Attribute("PartName")?.Value ?? string.Empty))
+                element.Remove();
+        }
+    }
+
+    private static (string Xml, bool Found) RenameSheetEntry(string xml, string oldName, string newName)
+    {
+        foreach (Match match in UpdaterXmlUtils.ElementPattern("sheet").Matches(xml))
+        {
+            if (!string.Equals(GetTagAttribute(match.Value, "name"), oldName, StringComparison.Ordinal))
+                continue;
+            string opening = OpeningTagOf(match.Value);
+            string renamed = UpdaterXmlUtils.ReplaceTagAttribute(opening, "name", newName);
+            return (xml[..match.Index] + renamed + match.Value[opening.Length..]
+                + xml[(match.Index + match.Length)..], true);
+        }
+        return (xml, false);
+    }
+
+    private static string RenameDefinedNames(string xml, string oldName, string newName)
+    {
+        return DefinedNameElementRegex.Replace(xml, match =>
+            match.Groups[1].Value + RenameFormulaText(match.Groups[2].Value, oldName, newName) + match.Groups[3].Value);
+    }
+
+    private Dictionary<string, byte[]> RenamedReferenceParts(string oldName, string newName)
+    {
+        var parts = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+        foreach (string name in _package.PartNames)
+        {
+            if (!Regex.IsMatch(name, @"^xl/(?:worksheets|chartsheets|tables)/[^/]+\.xml$",
+                RegexOptions.CultureInvariant))
+            {
+                continue;
+            }
+            string xml = Encoding.UTF8.GetString(_package.GetPart(name));
+            string updated = FormulaElementRegex.Replace(xml, match =>
+                match.Groups[1].Value + RenameFormulaText(match.Groups[2].Value, oldName, newName) + match.Groups[3].Value);
+            updated = HyperlinkLocationRegex.Replace(updated, match =>
+            {
+                string quoted = match.Groups[2].Value;
+                string decoded = UnescapeXmlText(quoted[1..^1]);
+                string renamed = RenameSheetReferences(decoded, oldName, newName);
+                return string.Equals(renamed, decoded, StringComparison.Ordinal)
+                    ? match.Value
+                    : match.Groups[1].Value + "\"" + EscapeXmlAttributeValue(renamed) + "\"";
+            });
+            if (!string.Equals(updated, xml, StringComparison.Ordinal))
+                parts[name] = Encoding.UTF8.GetBytes(updated);
+        }
+        return parts;
+    }
+
+    private Dictionary<string, byte[]> RenamedChartParts(string oldName, string newName)
+    {
+        var parts = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+        foreach (string name in _package.PartNames)
+        {
+            if (!Regex.IsMatch(name, @"^xl/charts/chart[^/]*\.xml$", RegexOptions.CultureInvariant))
+                continue;
+            string xml = Encoding.UTF8.GetString(_package.GetPart(name));
+            string updated = ChartFormulaRegex.Replace(xml, match =>
+            {
+                string decoded = UnescapeXmlText(match.Groups[2].Value);
+                string renamed = RenameSheetReferences(decoded, oldName, newName);
+                return string.Equals(renamed, decoded, StringComparison.Ordinal)
+                    ? match.Value
+                    : match.Groups[1].Value + EscapeFormulaText(renamed) + match.Groups[3].Value;
+            });
+            if (!string.Equals(updated, xml, StringComparison.Ordinal))
+                parts[name] = Encoding.UTF8.GetBytes(updated);
+        }
+        return parts;
+    }
+
+    private static readonly Regex DefinedNameElementRegex = new(
+        @"(<(?:[A-Za-z_][\w.-]*:)?definedName\b[^>]*>)(.*?)(</(?:[A-Za-z_][\w.-]*:)?definedName\s*>)",
+        RegexOptions.CultureInvariant | RegexOptions.Singleline);
+
+    private static readonly Regex FormulaElementRegex = new(
+        @"(<(?:[A-Za-z_][\w.-]*:)?(?:f|formula|formula1|formula2|calculatedColumnFormula)\b[^>]*?(?<!/)>)"
+        + @"(.*?)(</(?:[A-Za-z_][\w.-]*:)?(?:f|formula|formula1|formula2|calculatedColumnFormula)\s*>)",
+        RegexOptions.CultureInvariant | RegexOptions.Singleline);
+
+    private static readonly Regex HyperlinkLocationRegex = new(
+        @"(<(?:[A-Za-z_][\w.-]*:)?hyperlink\b[^>]*?\blocation\s*=\s*)(""[^""]*""|'[^']*')",
+        RegexOptions.CultureInvariant);
+
+    private static readonly Regex ChartFormulaRegex = new(
+        @"(<(?:\w+:)?f(?:\s[^>]*)?>)([^<]*)(</(?:\w+:)?f>)",
+        RegexOptions.CultureInvariant);
+
+    private static string RenameFormulaText(string text, string oldName, string newName)
+    {
+        string decoded = UnescapeXmlText(text);
+        string renamed = RenameSheetReferences(decoded, oldName, newName);
+        return string.Equals(renamed, decoded, StringComparison.Ordinal) ? text : EscapeFormulaText(renamed);
+    }
+
+    private static string UnescapeXmlText(string text)
+    {
+        var builder = new StringBuilder(text.Length);
+        int index = 0;
+        while (index < text.Length)
+        {
+            if (text[index] == '&')
+            {
+                int semi = text.IndexOf(';', index);
+                if (semi > index && semi - index <= 10)
+                {
+                    string entity = text[(index + 1)..semi];
+                    string? decoded = entity switch
+                    {
+                        "amp" => "&",
+                        "lt" => "<",
+                        "gt" => ">",
+                        "quot" => "\"",
+                        "apos" => "'",
+                        _ => null,
+                    };
+                    if (decoded is null && entity.StartsWith('#'))
+                    {
+                        bool hex = entity.Length > 1 && entity[1] == 'x';
+                        if (TryCodePoint(hex ? entity[2..] : entity[1..], hex ? 16 : 10, out int codePoint))
+                            decoded = char.ConvertFromUtf32(codePoint);
+                    }
+                    if (decoded is not null)
+                    {
+                        builder.Append(decoded);
+                        index = semi + 1;
+                        continue;
+                    }
+                }
+            }
+            builder.Append(text[index]);
+            index++;
+        }
+        return builder.ToString();
+    }
+
+    private static bool TryCodePoint(string digits, int radix, out int codePoint)
+    {
+        codePoint = 0;
+        if (digits.Length == 0)
+            return false;
+        if (!int.TryParse(digits, radix == 16 ? NumberStyles.HexNumber : NumberStyles.Integer,
+            CultureInfo.InvariantCulture, out codePoint))
+        {
+            return false;
+        }
+        return codePoint is >= 0 and <= 0x10FFFF;
+    }
+
+    private static readonly Regex SheetReferenceRegex = new(
+        @"(""(?:[^""]|"")*"")|('(?:[^']|'')+'|(?<![\w.\]])[^\s'!""()+\-*/^&=<>,;:{}%\[\]]+(?::[^\s'!""()+\-*/^&=<>,;:{}%\[\]]+)?)!",
+        RegexOptions.CultureInvariant);
+
+    private static readonly Regex PlainSheetNameRegex = new(@"^[A-Za-z_À-￿][\w.]*$",
+        RegexOptions.CultureInvariant);
+
+    private static readonly Regex CellLikeNameRegex = new(@"^(?:[A-Za-z]{1,3}\d+|[RrCc]\d*|[Rr]\d*[Cc]\d*)$",
+        RegexOptions.CultureInvariant);
+
+    private static string SheetPrefix(string name)
+        => PlainSheetNameRegex.IsMatch(name) && !CellLikeNameRegex.IsMatch(name)
+            ? name
+            : "'" + name.Replace("'", "''", StringComparison.Ordinal) + "'";
+
+    private static string RenameSheetReferences(string formula, string oldName, string newName)
+    {
+        string folded = oldName.ToLowerInvariant();
+        return SheetReferenceRegex.Replace(formula, match =>
+        {
+            if (match.Groups[1].Success)
+                return match.Value;
+            string prefix = match.Groups[2].Value;
+            bool quoted = prefix.StartsWith('\'');
+            string[] names = (quoted
+                ? prefix[1..^1].Replace("''", "'", StringComparison.Ordinal)
+                : prefix).Split(':');
+            string lead = string.Empty;
+            if (!quoted && names.Length == 2 && !string.Equals(SheetPrefix(names[0]), names[0], StringComparison.Ordinal))
+            {
+                lead = names[0] + ":";
+                names = names[1..];
+            }
+            if (!names.Any(name => string.Equals(name.ToLowerInvariant(), folded, StringComparison.Ordinal)))
+                return match.Value;
+            string[] renamed = names
+                .Select(name => string.Equals(name.ToLowerInvariant(), folded, StringComparison.Ordinal) ? newName : name)
+                .ToArray();
+            if (renamed.All(name => string.Equals(SheetPrefix(name), name, StringComparison.Ordinal)))
+                return lead + string.Join(":", renamed) + "!";
+            return lead + "'" + string.Join(":", renamed).Replace("'", "''", StringComparison.Ordinal) + "'!";
+        });
+    }
+
     private void RecalculateXlsx(Dictionary<string, byte[]> updates, List<string> removed)
     {
         const string workbookPath = "xl/workbook.xml";
@@ -2137,8 +3016,22 @@ public sealed class XlsxUpdater : IDisposable
     private void LoadWorkbookStructure()
     {
         byte[]? relationships = _package.TryGetPart("xl/_rels/workbook.xml.rels");
+        var chartsheetRelIds = new HashSet<string>(StringComparer.Ordinal);
         if (relationships is not null)
         {
+            using (var relsStream = new MemoryStream(relationships, writable: false))
+            {
+                XDocument relsDocument = XDocument.Load(relsStream);
+                XElement relsRoot = relsDocument.Root!;
+                XNamespace relsNs = relsRoot.Name.Namespace;
+                foreach (XElement relationship in relsRoot.Elements(relsNs + "Relationship"))
+                {
+                    string type = relationship.Attribute("Type")?.Value ?? string.Empty;
+                    string? id = relationship.Attribute("Id")?.Value;
+                    if (type.EndsWith("/chartsheet", StringComparison.Ordinal) && id is not null)
+                        chartsheetRelIds.Add(id);
+                }
+            }
             var targets = UpdaterXmlUtils.ReadRelationships(relationships, "xl/workbook.xml");
             foreach (var pair in targets)
             {
@@ -2172,6 +3065,8 @@ public sealed class XlsxUpdater : IDisposable
                 throw new InvalidDataException($"The XLSX workbook contains duplicate worksheet name '{name}'.");
             _sheetNameToPath[name] = location;
             _sheetNames.Add(name);
+            if (chartsheetRelIds.Contains(relationshipId))
+                _chartsheetNames.Add(name);
         }
 
         foreach (string partName in _package.PartNames)
