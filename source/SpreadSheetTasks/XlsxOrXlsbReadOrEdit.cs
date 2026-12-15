@@ -189,14 +189,32 @@ public sealed partial class XlsxOrXlsbReadOrEdit : ExcelReaderAbstract, IDisposa
         if (updateMode)
         {
             var updateStream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
-            _xlsxArchive = new ZipArchive(updateStream, ZipArchiveMode.Update);
+            try
+            {
+                _xlsxArchive = new ZipArchive(updateStream, ZipArchiveMode.Update);
+            }
+            catch
+            {
+                updateStream.Dispose();
+                throw;
+            }
         }
         else
         {
             // Read-only, shared access: the previous FileMode.Open overload requested ReadWrite
             // and FileShare.None, which failed on read-only files and blocked concurrent readers.
             var readStream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 64 * 1024);
-            _xlsxArchive = new ZipArchive(readStream, ZipArchiveMode.Read);
+            try
+            {
+                _xlsxArchive = new ZipArchive(readStream, ZipArchiveMode.Read);
+            }
+            catch
+            {
+                // ZipArchive reads the central directory eagerly enough that a
+                // corrupt package can fail here; do not leak the file stream.
+                readStream.Dispose();
+                throw;
+            }
         }
 
         OpenXlsxArchive(readSharedStrings);
@@ -263,7 +281,15 @@ public sealed partial class XlsxOrXlsbReadOrEdit : ExcelReaderAbstract, IDisposa
     {
         _mode = Modes.xlsb;
         var readStream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 64 * 1024);
-        _xlsxArchive = new ZipArchive(readStream, ZipArchiveMode.Read);
+        try
+        {
+            _xlsxArchive = new ZipArchive(readStream, ZipArchiveMode.Read);
+        }
+        catch
+        {
+            readStream.Dispose();
+            throw;
+        }
 
         OpenXlsbArchive(readSharedStrings);
     }
@@ -490,6 +516,13 @@ public sealed partial class XlsxOrXlsbReadOrEdit : ExcelReaderAbstract, IDisposa
         }
     }
 
+    private string SharedStringAt(int index)
+    {
+        if (_sharedStringArray is null || (uint)index >= (uint)_sharedStringArray.Length)
+            throw new InvalidDataException($"Shared string index {index} is out of range.");
+        return _sharedStringArray[index];
+    }
+
     public void FillSharedStrings()
     {
         if (_sharedStringsLocation == null)
@@ -696,7 +729,8 @@ public sealed partial class XlsxOrXlsbReadOrEdit : ExcelReaderAbstract, IDisposa
             int stringNum = 0;
 
             reader.ReadSharedStrings();
-            if (_sharedStringArray == null && reader._sharedStringUniqueCount != 0)
+            if (_sharedStringArray == null && reader._sharedStringUniqueCount != 0
+                && reader._sharedStringUniqueCount <= 1_048_576)
             {
                 _sharedStringArray = new string[reader._sharedStringUniqueCount];
             }
@@ -1191,7 +1225,7 @@ public sealed partial class XlsxOrXlsbReadOrEdit : ExcelReaderAbstract, IDisposa
                     {
                         _len = ReadValueChunkSafe(xmlReader);
                         valueX.type = ExcelDataType.String;
-                        valueX.strValue = _sharedStringArray[ParseToUnsignedIntFromBuffer(_buffer, _len)];
+                        valueX.strValue = SharedStringAt((int)ParseToUnsignedIntFromBuffer(_buffer, _len));
                     }
                     else if (sstMark == 's' || sstMark == 'i' && sstLen == 9)  // InlineStr?
                     {
@@ -1232,7 +1266,7 @@ public sealed partial class XlsxOrXlsbReadOrEdit : ExcelReaderAbstract, IDisposa
                         }
                         else if (styleId != -1)
                         {
-                            if (_fastDateStyles is not null && _fastDateStyles[styleId]
+                            if (_fastDateStyles is not null && styleId >= 0 && styleId < _fastDateStyles.Length && _fastDateStyles[styleId]
                                 && double.TryParse(_buffer.AsSpan(0, _len), NumberStyles.Float, provider: invariantCultureInfo, out double doubleDate)
                                 //&& FastDoubleParser.TryParseDouble(_buffer.AsSpan(0, len), out double doubleDate)
                                 )
@@ -1370,7 +1404,7 @@ public sealed partial class XlsxOrXlsbReadOrEdit : ExcelReaderAbstract, IDisposa
         {
             int index = int.TryParse(valueText, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed) ? parsed : 0;
             valueX.type = ExcelDataType.String;
-            valueX.strValue = _sharedStringArray[index];
+            valueX.strValue = SharedStringAt(index);
         }
         else if (sstMark == 'f')
         {
@@ -1565,7 +1599,8 @@ public sealed partial class XlsxOrXlsbReadOrEdit : ExcelReaderAbstract, IDisposa
 
         while (!_biffReader._readCell) //read to cell
         {
-            _biffReader.ReadWorksheet();
+            if (!_biffReader.ReadWorksheet())
+                break; // truncated sheet: no cell record before EOF
         }
         //prevColNum = colNum;
         _rowNum = _biffReader._rowIndex;
@@ -1645,7 +1680,7 @@ public sealed partial class XlsxOrXlsbReadOrEdit : ExcelReaderAbstract, IDisposa
                 {
                     case CellType.sharedString:
                         valueX.type = ExcelDataType.String;
-                        valueX.strValue = _sharedStringArray[_biffReader._intValue];
+                        valueX.strValue = SharedStringAt(_biffReader._intValue);
                         break;
                     case CellType.stringVal:
                         valueX.type = ExcelDataType.String;
@@ -1668,7 +1703,8 @@ public sealed partial class XlsxOrXlsbReadOrEdit : ExcelReaderAbstract, IDisposa
                         {
                             double doubleVal = _biffReader._doubleVal;
                             var styleIndex = _biffReader._xfIndex;
-                            if (styleIndex != 0 && _fastDateStyles is not null && _fastDateStyles[styleIndex])
+                            if (styleIndex != 0 && _fastDateStyles is not null
+                                && styleIndex >= 0 && styleIndex < _fastDateStyles.Length && _fastDateStyles[styleIndex])
                             {
                                 valueX.type = ExcelDataType.DateTime;
                                 valueX.dtValue = ConvertFromOADate(doubleVal);
@@ -1914,16 +1950,17 @@ public sealed partial class XlsxOrXlsbReadOrEdit : ExcelReaderAbstract, IDisposa
     {
         ActualSheetName = sheetName;
         Read();
-        object[] row = new object[FieldCount];
+        object[] row = new object[Math.Max(FieldCount, innerRow?.Length ?? 0)];
         GetValues(row);
         yield return row;
 
         while (isXlsx ? ReadXlsx() : ReadXlsb())
         {
             // Copies always get the current width; a reused buffer is replaced only when a row became wider.
-            if (!reuseBuffer || row.Length < FieldCount)
+            int width = Math.Max(FieldCount, innerRow?.Length ?? 0);
+            if (!reuseBuffer || row.Length < width)
             {
-                row = new object[FieldCount];
+                row = new object[width];
             }
             GetValues(row);
             yield return row;

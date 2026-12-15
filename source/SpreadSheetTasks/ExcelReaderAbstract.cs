@@ -106,7 +106,10 @@ namespace SpreadSheetTasks
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void GetValues(object[] row)
         {
-            for (int i = 0; i < row.Length; i++)
+            if (innerRow is null)
+                return;
+            int count = Math.Min(row.Length, innerRow.Length);
+            for (int i = 0; i < count; i++)
             {
                 ref var w = ref innerRow[i];
                 row[i] = w.type switch

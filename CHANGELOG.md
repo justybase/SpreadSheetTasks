@@ -8,6 +8,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Deterministic corrupt-input fuzz tests for the reader (truncated archives
+  and per-entry mutations for XLSX/XLSB), which fixed an infinite loop in
+  the XLSB first-cell scan on truncated sheets, untyped
+  `IndexOutOfRangeException`s from corrupt shared-string/style indexes
+  (now typed `InvalidDataException`s / bounds-checked), a `GetValues`
+  overrun on short row buffers, and a file-stream leak when package
+  construction fails on corrupt input.
 - Strict Open XML read support: the reader accepts `purl.oclc.org`
   namespace URIs (workbook relationship types normalized to their
   transitional spellings when resolving parts).

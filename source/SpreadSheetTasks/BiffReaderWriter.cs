@@ -352,10 +352,27 @@ namespace SpreadSheetTasks
             _formulaParsed = null;
             //isSharedStringVal = false;
 
+            // Corrupt/truncated cell records shorter than column+style+value
+            // cannot be parsed; skip them instead of slicing out of range.
+            int minimumCellLength = recordId switch
+            {
+                _blank => 8,
+                _boolError or _formulaError or _bool or _formulaBool => 9,
+                _number or _sharedString or _string or _formulaString => 12,
+                _float or _formulaNumber => 16,
+                _ => 0,
+            };
+            if (data.Length < minimumCellLength)
+            {
+                return;
+            }
+
             switch (recordId)
             {
                 case _row: // BrtRowHdr 0 = 0x0000
                     {
+                        if (data.Length < 4)
+                            break;
                         _rowIndex = GetInt32(data, 0);
                         //    byte flags = buffer[11];
                         //    bool hidden = (flags & 0b10000) != 0;
