@@ -19,6 +19,7 @@
    - [Defined names and protection](#defined-names-and-protection)
    - [Comments](#comments)
    - [Threaded comments](#threaded-comments)
+   - [Charts](#charts)
    - [Formulas](#formulas)
    - [Rich text](#rich-text)
    - [Multi-sheet write](#multi-sheet-write)
@@ -634,6 +635,69 @@ those companions automatically inside the sheet's comments and VML parts;
 Excel shows the threaded conversation on the cell and hides the companion, while
 a normal `Comment` on another cell stays a classic note. xlspy's reader reads
 both kinds separately; C# reader/updater methods are planned for a later phase.
+
+### Charts
+
+Charts are written by both `XlsxWriter` and `XlsbWriter` through
+`SheetOptions.Charts`. A `Chart` has a type (`bar`, `barh`, `line`, `area`,
+`pie`, `doughnut`, `scatter` or `radar`), one or more `ChartSeries` reading A1
+ranges, and optional title, anchor cell, size in centimetres and formatting.
+Data series can be combined (`chartType`), placed on a secondary axis
+(`secondaryAxis` plus `y2Axis`), or grouped with `grouping: "stacked"` /
+`"percent_stacked"`. `ChartAxis`, `ChartLegend`, `ChartMarker`, `DataLabels`,
+`Trendline` and `ErrorBars` cover axes, legends, markers, data labels,
+trendlines and error bars.
+
+```csharp
+using SpreadSheetTasks;
+
+using var writer = new XlsxWriter("charts.xlsx"); // works the same with XlsbWriter
+writer.AddSheet("Data");
+writer.WriteSheet(
+    new object?[][]
+    {
+        ["Quarter", "Sales", "Costs"],
+        ["Q1", 10, 4],
+        ["Q2", 30, 12],
+        ["Q3", 20, 9],
+    },
+    new SheetOptions
+    {
+        Charts =
+        [
+            new Chart(
+                "bar",
+                [
+                    new ChartSeries("B2:B4", titleCell: "B1", categories: "A2:A4"),
+                    new ChartSeries("C2:C4", titleCell: "C1", categories: "A2:A4"),
+                ],
+                title: "Sales & costs",
+                anchor: "E2",
+                grouping: "stacked",
+                gapWidth: 40,
+                legend: new ChartLegend("bottom")),
+            new Chart(
+                "line",
+                [new ChartSeries("B2:B4", title: "Trend", categories: "A2:A4")],
+                title: "Trend",
+                anchor: "E18",
+                yAxis: new ChartAxis(title: "Units", minimum: 0, numberFormat: "0"),
+                dataLabels: new DataLabels(position: "above")),
+        ],
+    },
+    headers: false);
+```
+
+Chart references may name another sheet (`"Data!B2:B4"` or
+`"'My Data'!B2:B4"`); sheet names are quoted and XML-escaped. XLSX chart XML
+is cache-free like xlspy/openpyxl. XLSB chart XML carries cached values and
+text categories for the cells the charts read, so Excel displays series
+without recalculating, and uses explicit legacy colours, titles, axis
+attributes and style extensions to render like the XLSX version. Both formats
+share drawing XML with chart frames first and pictures after them; sheets can
+combine charts with tables, comments, threaded comments, hyperlinks and
+images. Reader/updater chart support and chartsheets are planned for later
+phases.
 
 ### Formulas
 

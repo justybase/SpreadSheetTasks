@@ -8,6 +8,26 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Charts in both writers via `SheetOptions.Charts`: `Chart`, `ChartSeries`,
+  `ChartAxis`, `ChartLegend`, `ChartMarker`, `DataLabels`, `Trendline` and
+  `ErrorBars`. Supports bar, horizontal bar, line, area, pie, doughnut,
+  scatter and radar charts with combined series, secondary axes, grouping
+  (stacked/percent stacked), data labels, trendlines, error bars, custom axes
+  (titles, min/max, major unit, number format, gridlines, reverse, visibility),
+  legends, gap width, doughnut hole size, series colours/markers/lines,
+  chart/plot fills, borders, default text formatting, title size and automatic
+  single-series titles; unsupported chart types and invalid options are
+  rejected before rows are written. XLSX emits cache-free chart XML matching
+  xlspy (and the openpyxl oracle), one-cell chart anchors, drawing XML with
+  charts ordered before pictures, sheet/content-type relationships and the
+  Office theme only when drawings exist. XLSB emits the same drawing parts with
+  chart XML carrying captured cell caches (numbers, strings, rich text,
+  formatted cells, missing points), explicit legacy colours, title sizes,
+  axis attributes and `c14` style extensions, plus `BrtDrawing` and
+  workbook-global chart ids. Verified against xlspy, openpyxl and Excel COM in
+  both `.xlsx` and `.xlsb` (chart types, series values/categories, titles,
+  anchors, sizes, gap width, hole size, fills, axes, legends, combined axes
+  and markers).
 - Excel 365 threaded comments in both writers: `ThreadedComment` (text,
   author, optional `Created` timestamp, `Resolved`, optional `Id`, one-level
   `Replies` via `Reply()`, `Messages`, `ParentId`) through

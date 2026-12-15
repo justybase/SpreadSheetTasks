@@ -120,6 +120,14 @@ public sealed class SheetOptions
     public IReadOnlyList<Image>? Images { get; init; }
 
     /// <summary>
+    /// Charts anchored to cells of the written sheet: bar, horizontal bar, line,
+    /// area, pie, doughnut, scatter and radar charts, including combined charts,
+    /// secondary axes, trendlines, error bars and chart formatting. Supported by
+    /// both writers.
+    /// </summary>
+    public IReadOnlyList<Chart>? Charts { get; init; }
+
+    /// <summary>
     /// Classic cell notes keyed by single-cell A1 references (for example
     /// <c>"A2"</c>). Each comment carries its text, author and VML display size;
     /// supported by both writers. Comments on merged cells must use the
@@ -167,6 +175,7 @@ internal sealed class ResolvedSheetOptions
     public required DataValidation[] DataValidations { get; init; }
     public required ConditionalFormatRule[] ConditionalFormats { get; init; }
     public required Image[] Images { get; init; }
+    public required Chart[] Charts { get; init; }
     public required SheetComment[] Comments { get; init; }
     public required SheetThreadedComment[] ThreadedComments { get; init; }
     public PrintSettings? PrintSettings { get; init; }
@@ -363,6 +372,17 @@ internal sealed class ResolvedSheetOptions
             }
         }
 
+        Chart[] charts = [];
+        if (options.Charts is not null)
+        {
+            charts = new Chart[options.Charts.Count];
+            for (int i = 0; i < charts.Length; i++)
+            {
+                charts[i] = options.Charts[i]
+                    ?? throw new ArgumentException("Charts cannot contain null entries.", nameof(options.Charts));
+            }
+        }
+
         var mergedBounds = new (int FirstRow, int FirstColumn, int LastRow, int LastColumn)[merges.Length];
         for (int i = 0; i < merges.Length; i++)
         {
@@ -472,6 +492,7 @@ internal sealed class ResolvedSheetOptions
             DataValidations = dataValidations,
             ConditionalFormats = conditionalFormats,
             Images = images,
+            Charts = charts,
             Comments = comments,
             ThreadedComments = threadedComments,
             PrintSettings = options.PrintSettings,

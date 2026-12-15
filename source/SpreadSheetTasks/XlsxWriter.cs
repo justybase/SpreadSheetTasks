@@ -24,12 +24,54 @@ namespace SpreadSheetTasks
         internal readonly MediaParts _mediaParts = new();
         private readonly Dictionary<int, List<Image>> _sheetImages = [];
         private readonly Dictionary<int, List<string>> _sheetImageMedia = [];
+        private readonly Dictionary<int, List<Chart>> _sheetCharts = [];
+        private readonly Dictionary<int, List<int>> _sheetChartIds = [];
         private readonly Dictionary<int, List<SheetComment>> _sheetComments = [];
         private readonly Dictionary<int, List<SheetThreadedComment>> _sheetThreadedComments = [];
         private readonly Dictionary<int, string> _threadedXmlBySheet = [];
         private string? _personsXml;
         private bool _threadedPrepared;
-        private bool HasDrawings => _sheetImages.Count > 0;
+        private bool HasDrawings => _sheetImages.Count > 0 || _sheetCharts.Count > 0;
+
+        private SortedSet<int> DrawingSheetIndexes()
+        {
+            var indexes = new SortedSet<int>();
+            foreach (int sheetIndex in _sheetImages.Keys)
+            {
+                indexes.Add(sheetIndex);
+            }
+            foreach (int sheetIndex in _sheetCharts.Keys)
+            {
+                indexes.Add(sheetIndex);
+            }
+            return indexes;
+        }
+
+        private bool HasSheetDrawing(int sheetIndex)
+        {
+            bool hasImages = _sheetImages.TryGetValue(sheetIndex, out List<Image>? images) && images.Count > 0;
+            bool hasCharts = _sheetCharts.TryGetValue(sheetIndex, out List<Chart>? charts) && charts.Count > 0;
+            return hasImages || hasCharts;
+        }
+
+        private void AssignChartIds()
+        {
+            _sheetChartIds.Clear();
+            int nextChartId = 1;
+            foreach (int sheetIndex in DrawingSheetIndexes())
+            {
+                if (!_sheetCharts.TryGetValue(sheetIndex, out List<Chart>? charts) || charts.Count == 0)
+                {
+                    continue;
+                }
+                var ids = new List<int>(charts.Count);
+                for (int i = 0; i < charts.Count; i++)
+                {
+                    ids.Add(nextChartId++);
+                }
+                _sheetChartIds[sheetIndex] = ids;
+            }
+        }
         private List<TableWriteState>? _activeTables;
         private int? _hyperlinkStyleXf;
         internal readonly List<DifferentialStyle> _dxfList = [];
@@ -838,6 +880,16 @@ namespace SpreadSheetTasks
             _sheetImageMedia[sheetCnt] = names;
         }
 
+        private void BeginSheetCharts()
+        {
+            Chart[] charts = _activeSheetOptions?.Charts ?? [];
+            if (charts.Length == 0)
+            {
+                return;
+            }
+            _sheetCharts[sheetCnt] = new List<Chart>(charts);
+        }
+
         private void BeginSheetComments()
         {
             SheetComment[] comments = _activeSheetOptions?.Comments ?? [];
@@ -867,7 +919,7 @@ namespace SpreadSheetTasks
 
         private string BuildDrawingElementXml()
         {
-            if (!_sheetImages.TryGetValue(sheetCnt, out List<Image>? images) || images.Count == 0)
+            if (!HasSheetDrawing(sheetCnt))
             {
                 return string.Empty;
             }
@@ -885,7 +937,7 @@ namespace SpreadSheetTasks
                 return string.Empty;
             }
             int tableCount = _sheetTableIds.TryGetValue(sheetCnt, out List<int>? tableIds) ? tableIds.Count : 0;
-            bool hasDrawing = _sheetImages.TryGetValue(sheetCnt, out List<Image>? images) && images.Count > 0;
+            bool hasDrawing = HasSheetDrawing(sheetCnt);
             int relationId = tableCount + ExternalHyperlinkCount(sheetCnt) + (hasDrawing ? 1 : 0) + 2;
             return $"<legacyDrawing r:id=\"rId{relationId.ToString(CultureInfo.InvariantCulture)}\"/>";
         }
@@ -910,6 +962,7 @@ namespace SpreadSheetTasks
             _newTypes = new TypeCode[ColumnCount];
             BeginSheetTables();
             BeginSheetImages();
+            BeginSheetCharts();
             BeginSheetComments();
             BeginSheetThreadedComments();
 
@@ -1815,6 +1868,8 @@ namespace SpreadSheetTasks
                 sheetIndexes.Add(sheetIndex);
             foreach (int sheetIndex in _sheetImages.Keys)
                 sheetIndexes.Add(sheetIndex);
+            foreach (int sheetIndex in _sheetCharts.Keys)
+                sheetIndexes.Add(sheetIndex);
             foreach (int sheetIndex in _sheetComments.Keys)
                 sheetIndexes.Add(sheetIndex);
             foreach (int sheetIndex in _sheetThreadedComments.Keys)
@@ -1829,7 +1884,7 @@ namespace SpreadSheetTasks
                 }
                 bool hasTables = tableIds is { Count: > 0 };
                 bool hasLinks = external is { Count: > 0 };
-                bool hasDrawing = _sheetImages.TryGetValue(sheetIndex, out List<Image>? images) && images.Count > 0;
+                bool hasDrawing = HasSheetDrawing(sheetIndex);
                 bool hasThreaded = _sheetThreadedComments.TryGetValue(sheetIndex, out List<SheetThreadedComment>? threadedComments)
                     && threadedComments.Count > 0;
                 bool hasComments = (_sheetComments.TryGetValue(sheetIndex, out List<SheetComment>? sheetComments) && sheetComments.Count > 0)
@@ -1961,6 +2016,7 @@ namespace SpreadSheetTasks
             ValidateDefinedNames();
             ValidateHyperlinkTargets();
             PrepareThreadedParts();
+            AssignChartIds();
             WriteSheetRels();
 
             var e1 = _excelArchiveFile.CreateEntry("[Content_Types].xml");
@@ -2000,9 +2056,13 @@ namespace SpreadSheetTasks
                 {
                     writer.Write($"<Override PartName=\"/xl/tables/table{tableId}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml\"/>");
                 }
-                foreach (int sheetIndex in _sheetImages.Keys.OrderBy(index => index))
+                foreach (int sheetIndex in DrawingSheetIndexes())
                 {
                     writer.Write($"<Override PartName=\"/xl/drawings/drawing{sheetIndex + 1}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.drawing+xml\"/>");
+                }
+                foreach (int chartId in _sheetChartIds.Values.SelectMany(ids => ids).OrderBy(id => id))
+                {
+                    writer.Write($"<Override PartName=\"/xl/charts/chart{chartId}.xml\" ContentType=\"{ChartParts.ChartContentType}\"/>");
                 }
                 foreach (int sheetIndex in _sheetComments.Keys.OrderBy(index => index))
                 {
@@ -2351,17 +2411,34 @@ namespace SpreadSheetTasks
                 tableWriter.Write(tableXml);
             }
 
-            foreach (int sheetIndex in _sheetImages.Keys.OrderBy(index => index))
+            foreach (int sheetIndex in DrawingSheetIndexes())
             {
                 int drawingNumber = sheetIndex + 1;
+                List<Chart> charts = _sheetCharts.TryGetValue(sheetIndex, out List<Chart>? sheetCharts)
+                    ? sheetCharts
+                    : [];
+                List<int> chartIds = _sheetChartIds.TryGetValue(sheetIndex, out List<int>? ids) ? ids : [];
+                string sheetName = _sheetList[sheetIndex].name;
+                for (int i = 0; i < charts.Count; i++)
+                {
+                    var chartEntry = _excelArchiveFile.CreateEntry($"xl/charts/chart{chartIds[i]}.xml");
+                    using var chartWriter = new StreamWriter(chartEntry.Open(), new UTF8Encoding(false));
+                    chartWriter.Write(ChartParts.BuildChartXml(charts[i], sheetName));
+                }
+                List<Image> images = _sheetImages.TryGetValue(sheetIndex, out List<Image>? sheetImages)
+                    ? sheetImages
+                    : [];
+                List<string> imageMedia = _sheetImageMedia.TryGetValue(sheetIndex, out List<string>? media)
+                    ? media
+                    : [];
                 var drawingEntry = _excelArchiveFile.CreateEntry($"xl/drawings/drawing{drawingNumber}.xml");
                 using (var drawingWriter = new StreamWriter(drawingEntry.Open(), new UTF8Encoding(false)))
                 {
-                    drawingWriter.Write(DrawingParts.BuildDrawingXml(_sheetImages[sheetIndex]));
+                    drawingWriter.Write(DrawingParts.BuildDrawingXml(charts, chartIds, images));
                 }
                 var drawingRelsEntry = _excelArchiveFile.CreateEntry($"xl/drawings/_rels/drawing{drawingNumber}.xml.rels");
                 using var drawingRelsWriter = new StreamWriter(drawingRelsEntry.Open(), new UTF8Encoding(false));
-                drawingRelsWriter.Write(DrawingParts.BuildDrawingRelsXml(_sheetImageMedia[sheetIndex]));
+                drawingRelsWriter.Write(DrawingParts.BuildDrawingRelsXml(chartIds, imageMedia));
             }
 
             foreach (int sheetIndex in _sheetComments.Keys.OrderBy(index => index))

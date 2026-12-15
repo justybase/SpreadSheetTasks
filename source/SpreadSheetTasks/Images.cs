@@ -322,7 +322,7 @@ namespace SpreadSheetTasks
     {
         internal const long EmuPerPixel = 9525;
 
-        internal static string BuildDrawingXml(IReadOnlyList<Image> images)
+        internal static string BuildDrawingXml(IReadOnlyList<Chart> charts, IReadOnlyList<int> chartIds, IReadOnlyList<Image> images)
         {
             var builder = new StringBuilder();
             builder.Append("<wsDr ")
@@ -330,9 +330,15 @@ namespace SpreadSheetTasks
                 .Append("xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" ")
                 .Append("xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" ")
                 .Append("xmlns=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\">");
-            for (int i = 0; i < images.Count; i++)
+            for (int i = 0; i < charts.Count; i++)
             {
                 int position = i + 1;
+                builder.Append(ChartParts.BuildChartFrameXml(charts[i], position));
+            }
+            int offset = charts.Count;
+            for (int i = 0; i < images.Count; i++)
+            {
+                int position = offset + i + 1;
                 builder.Append(BuildPictureFrameXml(images[i], position));
             }
             builder.Append("</wsDr>");
@@ -375,20 +381,30 @@ namespace SpreadSheetTasks
             return builder.ToString();
         }
 
-        internal static string BuildDrawingRelsXml(IReadOnlyList<string> imageNames)
+        internal static string BuildDrawingRelsXml(IReadOnlyList<int> chartIds, IReadOnlyList<string> imageNames)
         {
             var builder = new StringBuilder();
             builder.Append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n")
                 .Append("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n");
-            for (int i = 0; i < imageNames.Count; i++)
+            for (int i = 0; i < chartIds.Count; i++)
             {
                 int position = i + 1;
                 builder.Append("<Relationship Id=\"rId")
                     .Append(position.ToString(CultureInfo.InvariantCulture))
-                    .Append("\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"../media/")
-                    .Append(imageNames[i]).Append("\"/>\n");
+                    .Append("\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart\" Target=\"../charts/chart")
+                    .Append(chartIds[i].ToString(CultureInfo.InvariantCulture))
+                    .Append(".xml\"/>");
             }
-            builder.Append("</Relationships>");
+            int offset = chartIds.Count;
+            for (int i = 0; i < imageNames.Count; i++)
+            {
+                int position = offset + i + 1;
+                builder.Append("<Relationship Id=\"rId")
+                    .Append(position.ToString(CultureInfo.InvariantCulture))
+                    .Append("\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"../media/")
+                    .Append(imageNames[i]).Append("\"/>");
+            }
+            builder.Append("\n</Relationships>");
             return builder.ToString();
         }
 
