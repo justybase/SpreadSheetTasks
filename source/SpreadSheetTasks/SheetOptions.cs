@@ -126,6 +126,13 @@ public sealed class SheetOptions
     /// workbook names.
     /// </summary>
     public PrintSettings? PrintSettings { get; init; }
+
+    /// <summary>
+    /// Worksheet protection with optional legacy password hash and selection
+    /// flags. Supported by both writers; <c>enabled: false</c> turns the
+    /// sheet protection off.
+    /// </summary>
+    public SheetProtection? SheetProtection { get; init; }
 }
 
 /// <summary>Validated, format-independent form of <see cref="SheetOptions"/>.</summary>
@@ -144,6 +151,7 @@ internal sealed class ResolvedSheetOptions
     public required ConditionalFormatRule[] ConditionalFormats { get; init; }
     public required Image[] Images { get; init; }
     public PrintSettings? PrintSettings { get; init; }
+    public SheetProtection? SheetProtection { get; init; }
     public (int XSplit, int YSplit, string TopLeftCell, string ActivePane)? Freeze { get; init; }
     public string? TabColorRgb { get; init; }
 
@@ -351,6 +359,7 @@ internal sealed class ResolvedSheetOptions
             ConditionalFormats = conditionalFormats,
             Images = images,
             PrintSettings = options.PrintSettings,
+            SheetProtection = options.SheetProtection,
             Freeze = freeze,
             TabColorRgb = tabColor is null ? null : "FF" + tabColor,
         };

@@ -8,6 +8,26 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Worksheet and workbook protection in both writers: `SheetProtection`
+  (`enabled`, `selectLockedCells`, `selectUnlockedCells`, `password`,
+  `hashedPassword`) through `SheetOptions.SheetProtection`, and
+  `WorkbookProtection` (`lockStructure`, `password`) through
+  `SetWorkbookProtection`. Passwords are validated as ASCII up to 15
+  characters and hashed with Excel's legacy 16-bit XOR hash (exposed as
+  `PasswordHash`). XLSX writes `<sheetProtection>` after `</sheetData>` and
+  `<workbookProtection>` after `<workbookPr>`; XLSB replaces the template
+  `BrtSheetProtection` record (removing it when disabled) and inserts
+  `BrtBookProtection` before the book-views record. Verified with openpyxl,
+  xlspy and Excel COM in `.xlsx` and `.xlsb`.
+- Defined-name writer CRUD: `DefinedName` (with xlspy-compatible validation,
+  sheet-title scope resolution at save, `hidden` and `comment`) and
+  `ExcelWriter.SetDefinedName` / `GetDefinedNames` / `RemoveDefinedName`.
+  XLSX writes global and sheet-local names after built-in filter/print names,
+  replacing names case-insensitively per name+scope while preserving order;
+  a missing scope sheet fails atomically on save. XLSB user-defined names are
+  refused with `UnsupportedFeatureException` until the BIFF12 formula compiler
+  (Faza 3), while built-in filter/print names keep working. xlspy and Excel
+  COM confirm the XLSX names, hidden flag and comment.
 - Pictures in both writers via `SheetOptions.Images`: `Image` accepts a path,
   `byte[]`, `ReadOnlyMemory<byte>` or `Stream`, reads pixel dimensions from
   PNG/JPEG/GIF/BMP headers, supports a single-cell A1 anchor, optional

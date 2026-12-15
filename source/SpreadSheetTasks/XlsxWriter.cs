@@ -1030,6 +1030,10 @@ namespace SpreadSheetTasks
                 }
             }
             sheetWritter.Write("</sheetData>");
+            if (_activeSheetOptions?.SheetProtection is { } sheetProtection)
+            {
+                sheetWritter.Write(sheetProtection.ToXml());
+            }
             if (doAutofilter)
             {
                 int filterFirstRow = startingRow + (_areHeaders ? CurrentHeaderRows : 1);
@@ -1809,8 +1813,22 @@ namespace SpreadSheetTasks
         }
 
         private const string _filterDefinedName = "_xlnm._FilterDatabase";
+        private void ValidateDefinedNames()
+        {
+            if (_definedNames.Count == 0)
+            {
+                return;
+            }
+            var sheetNames = _sheetList.Select(sheet => sheet.name).ToList();
+            foreach (DefinedName definition in _definedNames)
+            {
+                definition.ToXml(sheetNames);
+            }
+        }
+
         internal override void FinalizeFile()
         {
+            ValidateDefinedNames();
             ValidateHyperlinkTargets();
             WriteSheetRels();
 
@@ -1896,7 +1914,12 @@ namespace SpreadSheetTasks
                 writer.Write("xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" ");
                 writer.Write("xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><fileVersion ");
                 writer.Write("appName=\"xl\" lastEdited=\"4\" lowestEdited=\"4\" rupBuild=\"4505\"/><workbookPr ");
-                writer.Write("defaultThemeVersion=\"124226\"/><bookViews><workbookView xWindow=\"240\" yWindow=\"15\" ");
+                writer.Write("defaultThemeVersion=\"124226\"/>");
+                if (_workbookProtection is { } workbookProtection)
+                {
+                    writer.Write(workbookProtection.ToXml());
+                }
+                writer.Write("<bookViews><workbookView xWindow=\"240\" yWindow=\"15\" ");
                 writer.Write("windowWidth=\"16095\" windowHeight=\"9660\"/></bookViews>");
                 writer.Write("<sheets>");
                 for (int i = 0; i < _sheetList.Count; i++)
@@ -1936,6 +1959,14 @@ namespace SpreadSheetTasks
                         definedNames.Add(
                             $"<definedName name=\"_xlnm.Print_Titles\" localSheetId=\"{sheetIndex}\">" +
                             $"{EscapeXmlText(titles)}</definedName>");
+                    }
+                }
+                if (_definedNames.Count > 0)
+                {
+                    var sheetTitles = _sheetList.Select(sheet => sheet.name).ToList();
+                    foreach (DefinedName definition in _definedNames)
+                    {
+                        definedNames.Add(definition.ToXml(sheetTitles));
                     }
                 }
                 if (definedNames.Count > 0)

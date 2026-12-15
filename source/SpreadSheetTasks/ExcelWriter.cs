@@ -39,6 +39,8 @@ namespace SpreadSheetTasks
         internal CellStyle? _headerStyle;
         internal ResolvedSheetOptions? _activeSheetOptions;
         internal readonly Dictionary<int, PrintSettings> _sheetPrintSettings = new();
+        internal readonly List<DefinedName> _definedNames = new();
+        internal WorkbookProtection? _workbookProtection;
         internal int _nextTableId = 1;
         internal readonly HashSet<string> _tableNames = new(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<int> _seenCfPriorities = new();
@@ -176,6 +178,68 @@ namespace SpreadSheetTasks
             ReserveConditionalFormatPriorities(resolved.ConditionalFormats);
             _activeSheetOptions = resolved;
             SetStyles(options.HeaderStyle, options.Styles);
+        }
+
+        /// <summary>Checks whether this writer's format can emit user-defined names.</summary>
+        internal virtual void EnsureDefinedNamesSupported()
+        {
+        }
+
+        /// <summary>
+        /// Adds a global or sheet-scoped defined name, replacing an existing name
+        /// with the same name (ignoring case) and scope. A name scoped by
+        /// <see cref="DefinedName.Scope"/> is checked against the sheet titles when
+        /// the workbook is saved. XLSX supports this; XLSB refuses until the BIFF12
+        /// formula compiler lands.
+        /// </summary>
+        public void SetDefinedName(DefinedName definition)
+        {
+            ArgumentNullException.ThrowIfNull(definition);
+            EnsureDefinedNamesSupported();
+            for (int i = 0; i < _definedNames.Count; i++)
+            {
+                DefinedName existing = _definedNames[i];
+                if (existing.Name.Equals(definition.Name, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(existing.Scope, definition.Scope, StringComparison.Ordinal))
+                {
+                    _definedNames[i] = definition;
+                    return;
+                }
+            }
+            _definedNames.Add(definition);
+        }
+
+        /// <summary>The defined names set on this writer so far, in insertion order.</summary>
+        public IReadOnlyList<DefinedName> GetDefinedNames() => _definedNames.ToArray();
+
+        /// <summary>
+        /// Removes a defined name; with <paramref name="scope"/>, only the name local
+        /// to that worksheet. Does nothing when no matching name is present.
+        /// </summary>
+        public void RemoveDefinedName(string name, string? scope = null)
+        {
+            _ = new DefinedName(name, "0", scope);
+            EnsureDefinedNamesSupported();
+            for (int i = 0; i < _definedNames.Count; i++)
+            {
+                DefinedName existing = _definedNames[i];
+                if (existing.Name.Equals(name, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(existing.Scope, scope, StringComparison.Ordinal))
+                {
+                    _definedNames.RemoveAt(i);
+                    return;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Locks the workbook structure (with an optional legacy password hash).
+        /// Use <c>new WorkbookProtection(lockStructure: false)</c> to leave it unlocked.
+        /// </summary>
+        public void SetWorkbookProtection(WorkbookProtection protection)
+        {
+            ArgumentNullException.ThrowIfNull(protection);
+            _workbookProtection = protection;
         }
 
         private void ValidateConditionalFormatPriorities(ConditionalFormatRule[] rules)

@@ -319,6 +319,13 @@ namespace SpreadSheetTasks
             }
         }
 
+        internal override void EnsureDefinedNamesSupported()
+        {
+            throw new UnsupportedFeatureException(
+                "XLSB user-defined names require the BIFF12 formula compiler and are not supported yet. " +
+                "Write XLSX for them, or omit the name.");
+        }
+
         internal record FilterData
         {
             public byte SheetIndex { get; set; }
@@ -477,7 +484,19 @@ namespace SpreadSheetTasks
                     throw;
                 }
                 FlushRowBuffer();
-                _stream.Write(_sheet1Bytes[218..290].AsSpan());
+                if (_activeSheetOptions?.SheetProtection is { } sheetProtection)
+                {
+                    byte[] protectionRecord = ProtectionBinary.BuildSheetProtectionRecord(sheetProtection);
+                    byte[] tail = ProtectionBinary.ReplaceRecord(
+                        _sheet1Bytes.AsSpan(218, 290 - 218),
+                        ProtectionBinary.SheetProtectionRecordId,
+                        protectionRecord);
+                    _stream.Write(tail, 0, tail.Length);
+                }
+                else
+                {
+                    _stream.Write(_sheet1Bytes[218..290].AsSpan());
+                }
 
                 if (doAutofilter)
                 {
@@ -2184,7 +2203,20 @@ namespace SpreadSheetTasks
             using (var str = newEntry.Open())
             {
                 using var sw = new BinaryWriter(str);
-                sw.Write(_workbookBinStart);
+                if (_workbookProtection is { } workbookProtection && workbookProtection.LockStructure)
+                {
+                    byte[] protectionRecord = ProtectionBinary.BuildWorkbookProtectionRecord(workbookProtection);
+                    int insertOffset = ProtectionBinary.FindRecordHeader(
+                        _workbookBinStart,
+                        ProtectionBinary.BookViewsBeginRecordId);
+                    sw.Write(_workbookBinStart, 0, insertOffset);
+                    sw.Write(protectionRecord, 0, protectionRecord.Length);
+                    sw.Write(_workbookBinStart, insertOffset, _workbookBinStart.Length - insertOffset);
+                }
+                else
+                {
+                    sw.Write(_workbookBinStart);
+                }
 
                 for (int i = 0; i < _sheetList.Count; i++)
                 {

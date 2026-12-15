@@ -16,6 +16,7 @@
    - [Data validation](#data-validation)
    - [Print settings](#print-settings)
    - [Images](#images)
+   - [Defined names and protection](#defined-names-and-protection)
    - [Formulas](#formulas)
    - [Rich text](#rich-text)
    - [Multi-sheet write](#multi-sheet-write)
@@ -519,6 +520,42 @@ Unsupported formats, empty or truncated headers and non-XML-safe description
 text are rejected when the `Image` is created; an `Images` list containing
 `null` is refused before rows are written. Excel COM and openpyxl confirm
 picture positions, sizes and alternative text in `.xlsx` and `.xlsb`.
+
+### Defined names and protection
+
+`DefinedName` adds a global or sheet-local workbook name through
+`SetDefinedName`; `GetDefinedNames` lists the names set on the writer and
+`RemoveDefinedName(name, scope)` removes one. Names are validated like xlspy
+(letters/digits/underscore/dot, no cell or R1C1 references, no reserved
+`_xlnm.` names, non-empty XML-safe formula). A leading `=` is stripped, a name
+scoped by sheet title is resolved against the workbook's sheets on save, and
+replacing a name (ignoring case, with the same scope) keeps its position.
+
+```csharp
+using SpreadSheetTasks;
+
+using var writer = new XlsxWriter("report.xlsx");
+writer.SetDefinedName(new DefinedName("Rates", "'Data'!$A$1"));
+writer.SetDefinedName(new DefinedName("Rates", "42", scope: "Data"));
+writer.SetDefinedName(new DefinedName("Rate", "Data!$A$1", hidden: true, comment: "the agreed rate"));
+writer.SetWorkbookProtection(new WorkbookProtection(password: "abc"));
+
+writer.AddSheet("Data");
+writer.WriteSheet(new object?[][] { ["Amount"], [1200] }, new SheetOptions
+{
+    SheetProtection = new SheetProtection(password: "abc", selectLockedCells: false),
+});
+```
+
+`SheetProtection` and `WorkbookProtection` work in both `XlsxWriter` and
+`XlsbWriter`. Passwords must be ASCII and at most 15 characters; the legacy
+16-bit Excel hash is exposed as `PasswordHash` (a precomputed hash can be
+passed as `hashedPassword`). `selectLockedCells`/`selectUnlockedCells` mean
+"allow selection"; `new SheetProtection(enabled: false)` or
+`new WorkbookProtection(lockStructure: false)` turns protection off.
+User-defined names are XLSX-only for now: `XlsbWriter.SetDefinedName` throws
+`UnsupportedFeatureException` until the BIFF12 formula compiler lands
+(built-in filter/print names keep working in XLSB).
 
 ### Formulas
 
