@@ -23,6 +23,8 @@ namespace SpreadSheetTasks
         private readonly Dictionary<int, List<int>> _sheetTableIds = [];
         private List<TableWriteState>? _activeTables;
         private int? _hyperlinkStyleXf;
+        internal readonly List<DifferentialStyle> _dxfList = [];
+        private readonly Dictionary<DifferentialStyle, int> _dxfIndex = new();
 
         private const double _dateTimeWidth = 16.0;
         private const double _dateWidth = 10.140625;
@@ -654,6 +656,79 @@ namespace SpreadSheetTasks
             .Replace(">", "&gt;")
             .Replace("\"", "&quot;");
 
+        private int RegisterDxfStyle(DifferentialStyle dxf)
+        {
+            Font? font = dxf.Font is { } rawFont && !ConditionalFormattingValidation.IsEmptyFont(rawFont)
+                ? rawFont
+                : null;
+            IFill? fill = dxf.Fill is PatternFill patternFill && patternFill.IsEmpty ? null : dxf.Fill;
+            Border? border = dxf.Border is { } rawBorder && !rawBorder.IsEmpty ? rawBorder : null;
+            Alignment? alignment = dxf.Alignment is { } rawAlignment && !rawAlignment.IsEmpty ? rawAlignment : null;
+            Protection? protection = dxf.Protection is { } rawProtection && !rawProtection.IsEmpty ? rawProtection : null;
+            if (dxf.NumberFormat is not null && !_formatRegistry.ContainsKey(dxf.NumberFormat))
+            {
+                _formatRegistry[dxf.NumberFormat] = _nextNumFmtId++;
+            }
+            var normalized = new DifferentialStyle(font, fill, border, dxf.NumberFormat, alignment, protection);
+            if (_dxfIndex.TryGetValue(normalized, out int existing))
+            {
+                return existing;
+            }
+            int index = _dxfList.Count;
+            _dxfList.Add(normalized);
+            _dxfIndex[normalized] = index;
+            return index;
+        }
+
+        private static string EscapeFormatCode(string value) => value
+            .Replace("&", "&amp;")
+            .Replace("\"", "&quot;")
+            .Replace("<", "&lt;")
+            .Replace(">", "&gt;");
+
+        private string BuildDxfsXml()
+        {
+            if (_dxfList.Count == 0)
+            {
+                return "<dxfs count=\"0\"/>";
+            }
+            var builder = new StringBuilder();
+            builder.Append("<dxfs count=\"").Append(_dxfList.Count).Append("\">");
+            foreach (DifferentialStyle dxf in _dxfList)
+            {
+                builder.Append("<dxf>");
+                if (dxf.Font is not null)
+                {
+                    builder.Append(StyleXml.FontXml(dxf.Font, forDxf: true));
+                }
+                if (dxf.NumberFormat is not null)
+                {
+                    int numFmtId = _formatRegistry[dxf.NumberFormat];
+                    builder.Append("<numFmt numFmtId=\"").Append(numFmtId)
+                        .Append("\" formatCode=\"").Append(EscapeFormatCode(dxf.NumberFormat)).Append("\"/>");
+                }
+                if (dxf.Fill is not null)
+                {
+                    builder.Append(StyleXml.FillXml(dxf.Fill, forDxf: true));
+                }
+                if (dxf.Alignment is not null)
+                {
+                    builder.Append(StyleXml.AlignmentXml(dxf.Alignment));
+                }
+                if (dxf.Border is not null)
+                {
+                    builder.Append(StyleXml.BorderXml(dxf.Border));
+                }
+                if (dxf.Protection is not null)
+                {
+                    builder.Append(StyleXml.ProtectionXml(dxf.Protection));
+                }
+                builder.Append("</dxf>");
+            }
+            builder.Append("</dxfs>");
+            return builder.ToString();
+        }
+
         private string BuildMergeCellsXml()
         {
             if (_activeSheetOptions is null || _activeSheetOptions.Merges.Length == 0)
@@ -936,6 +1011,10 @@ namespace SpreadSheetTasks
             sheetWritter.Write(BuildMergeCellsXml());
             if (_activeSheetOptions is not null)
             {
+                sheetWritter.Write(ConditionalFormattingXml.BuildSheetXml(
+                    _activeSheetOptions.ConditionalFormats,
+                    ClaimConditionalFormatPriority,
+                    RegisterDxfStyle));
                 sheetWritter.Write(DataValidationXml.BuildDataValidationsXml(_activeSheetOptions.DataValidations));
             }
             sheetWritter.Write(BuildHyperlinksXml());
@@ -2017,8 +2096,8 @@ namespace SpreadSheetTasks
                 writer.Write("<cellStyles ");
                 writer.Write("count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/>");
                 writer.Write("</cellStyles>");
-                writer.Write("<dxfs ");
-                writer.Write("count=\"0\"/><tableStyles count=\"0\" defaultTableStyle=\"TableStyleMedium9\" ");
+                writer.Write(BuildDxfsXml());
+                writer.Write("<tableStyles count=\"0\" defaultTableStyle=\"TableStyleMedium9\" ");
                 writer.Write("defaultPivotStyle=\"PivotStyleLight16\"/></styleSheet>");
             }
 

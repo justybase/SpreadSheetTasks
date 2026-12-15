@@ -12,6 +12,7 @@
    - [Cell styles](#cell-styles)
    - [Sheet options](#sheet-options)
    - [Excel tables](#excel-tables)
+   - [Conditional formatting](#conditional-formatting)
    - [Data validation](#data-validation)
    - [Print settings](#print-settings)
    - [Formulas](#formulas)
@@ -360,6 +361,48 @@ becomes `sum` and a formula becomes `custom`, or give explicit
 range as `AutoFilter` replaces the sheet-level filter. Headerless tables use
 `headerRow: false`. XLSB refuses `custom` totals formulas with
 `UnsupportedFeatureException` until the BIFF12 formula compiler lands.
+
+### Conditional formatting
+
+Add conditional formatting rules with `SheetOptions.ConditionalFormats`.
+All xlspy rule families are available: `CellIsRule`, `FormulaRule`,
+`ColorScaleRule`, `DataBarRule`, `IconSetRule`, `TopBottomRule`,
+`AboveAverageRule`, `TextRule`, `DuplicateRule`, `TimePeriodRule` and
+`BlanksRule`, with thresholds described by `FormatObject`. Rules that apply a
+style take a `DifferentialStyle` (`dxf`) for font, fill, border, number
+format, alignment and protection.
+
+```csharp
+using SpreadSheetTasks;
+
+var warning = new DifferentialStyle(
+    font: new Font(bold: true, color: "#9C0006"),
+    fill: new PatternFill("solid", startColor: "#FFC7CE"));
+
+using var writer = new XlsxWriter("formatted.xlsx");
+writer.AddSheet("Data");
+writer.WriteSheet(rows, new SheetOptions
+{
+    ConditionalFormats =
+    [
+        new CellIsRule("B2:B50", "greaterThan", ["100"], dxf: warning, stopIfTrue: true),
+        new FormulaRule("C2:C50", "MOD(C2,2)=0", dxf: warning),
+        new ColorScaleRule("D2:D50", new FormatObject("min"), new FormatObject("percentile", 50),
+            new FormatObject("max"), ["FFF8696B", "FFFFEB84", "FF63BE7B"]),
+        new DataBarRule("E2:E50", null, null, "638EC6", showValue: false),
+        new IconSetRule("F2:F50", "3Arrows", [0, 33, 67], reverse: true),
+        new TextRule("G2:G50", "contains", "urgent", dxf: warning),
+        new TopBottomRule("B2:B50", rank: 10, dxf: warning),
+    ],
+}, headers: false);
+```
+
+Rules are grouped by `sqref` in first-seen order and get sequential
+priorities; an explicit `priority:` is reserved while automatic priorities
+skip it (duplicate priorities are rejected before rows are written). XLSX
+writes conditional formatting rules with their differential styles; XLSB
+refuses `ConditionalFormats` with `UnsupportedFeatureException` until the
+BIFF12 formula compiler lands.
 
 ### Data validation
 

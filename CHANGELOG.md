@@ -8,6 +8,21 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Conditional formatting rules for XLSX via `SheetOptions.ConditionalFormats`:
+  `CellIsRule`, `FormulaRule`, `ColorScaleRule`, `DataBarRule`, `IconSetRule`,
+  `TopBottomRule`, `AboveAverageRule`, `TextRule`, `DuplicateRule`,
+  `TimePeriodRule`, `BlanksRule` and `FormatObject`, with `DifferentialStyle`
+  written to `xl/styles.xml` `<dxfs>` (font, number format, pattern/gradient
+  fill, alignment, border, protection; deduplicated and schema-ordered).
+  Rules are validated like xlspy, grouped by `sqref` in first-seen order,
+  and priorities are claimed workbook-wide (explicit priorities are reserved
+  before automatic ones and duplicate priorities are refused before any row
+  is written). XLSX emits xlspy-identical formulas and attributes for all rule
+  families, escaping text/formulas and placing `<conditionalFormatting>`
+  between `<mergeCells>` and `<dataValidations>`. XLSB refuses
+  `ConditionalFormats` with `UnsupportedFeatureException` until the BIFF12
+  formula compiler lands (Faza 3). openpyxl and Excel COM confirm all rule
+  families, priorities and differential styles.
 - `SheetOptions` for `WriteSheet` calls (XLSX and XLSB): merged cells, freeze
   panes, tab colour, zoom, grid-line/heading/zero-value/right-to-left view
   flags, fixed column widths and multiple header rows. XLSX writes all of

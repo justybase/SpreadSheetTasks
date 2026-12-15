@@ -106,6 +106,14 @@ public sealed class SheetOptions
     public IReadOnlyList<DataValidation>? DataValidations { get; init; }
 
     /// <summary>
+    /// Conditional-formatting rules (cell comparisons, formulas, color scales, data
+    /// bars, icon sets, top/bottom, above-average, text, duplicate, time period and
+    /// blank/error rules). XLSX writes them with their differential styles; XLSB
+    /// refuses the option until the BIFF12 formula compiler (Faza 3).
+    /// </summary>
+    public IReadOnlyList<ConditionalFormatRule>? ConditionalFormats { get; init; }
+
+    /// <summary>
     /// Print layout (page margins, paper/orientation, fit-to-page or scale,
     /// header/footer, print area, repeating titles and manual page breaks).
     /// Supported by both writers; print area and titles become built-in
@@ -127,6 +135,7 @@ internal sealed class ResolvedSheetOptions
     public OutlineIndex? ColumnOutline { get; init; }
     public required ExcelTable[] Tables { get; init; }
     public required DataValidation[] DataValidations { get; init; }
+    public required ConditionalFormatRule[] ConditionalFormats { get; init; }
     public PrintSettings? PrintSettings { get; init; }
     public (int XSplit, int YSplit, string TopLeftCell, string ActivePane)? Freeze { get; init; }
     public string? TabColorRgb { get; init; }
@@ -151,6 +160,7 @@ internal sealed class ResolvedSheetOptions
         if (!Source.ShowZeroValues) yield return nameof(SheetOptions.ShowZeroValues);
         if (Source.RightToLeft) yield return nameof(SheetOptions.RightToLeft);
         if (DataValidations.Length > 0) yield return nameof(SheetOptions.DataValidations);
+        if (ConditionalFormats.Length > 0) yield return nameof(SheetOptions.ConditionalFormats);
     }
 
     public static ResolvedSheetOptions Resolve(SheetOptions options)
@@ -276,6 +286,38 @@ internal sealed class ResolvedSheetOptions
             }
         }
 
+        ConditionalFormatRule[] conditionalFormats = [];
+        if (options.ConditionalFormats is not null)
+        {
+            conditionalFormats = new ConditionalFormatRule[options.ConditionalFormats.Count];
+            for (int i = 0; i < conditionalFormats.Length; i++)
+            {
+                ConditionalFormatRule rule = options.ConditionalFormats[i]
+                    ?? throw new ArgumentException("ConditionalFormats cannot contain null entries.", nameof(options.ConditionalFormats));
+                if (!ConditionalFormattingValidation.IsSupportedRule(rule))
+                {
+                    throw new ArgumentException(
+                        $"unsupported conditional formatting rule {rule.GetType().Name}.",
+                        nameof(options.ConditionalFormats));
+                }
+                if (rule is ColorScaleRule colorScale)
+                {
+                    foreach (Color color in colorScale.Colors)
+                    {
+                        if (color.Rgb is null)
+                        {
+                            throw new ArgumentException("CF colorScale/dataBar colors must be RGB colors.", nameof(options.ConditionalFormats));
+                        }
+                    }
+                }
+                else if (rule is DataBarRule dataBar && dataBar.Color.Rgb is null)
+                {
+                    throw new ArgumentException("CF colorScale/dataBar colors must be RGB colors.", nameof(options.ConditionalFormats));
+                }
+                conditionalFormats[i] = rule;
+            }
+        }
+
         return new ResolvedSheetOptions
         {
             Source = options,
@@ -288,6 +330,7 @@ internal sealed class ResolvedSheetOptions
             ColumnOutline = columnOutline,
             Tables = tables,
             DataValidations = dataValidations,
+            ConditionalFormats = conditionalFormats,
             PrintSettings = options.PrintSettings,
             Freeze = freeze,
             TabColorRgb = tabColor is null ? null : "FF" + tabColor,

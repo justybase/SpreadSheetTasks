@@ -41,6 +41,9 @@ namespace SpreadSheetTasks
         internal readonly Dictionary<int, PrintSettings> _sheetPrintSettings = new();
         internal int _nextTableId = 1;
         internal readonly HashSet<string> _tableNames = new(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<int> _seenCfPriorities = new();
+        private readonly HashSet<int> _reservedCfPriorities = new();
+        internal int _nextCfPriority = 1;
         internal bool _aborted;
 
         internal void MarkAborted() => _aborted = true;
@@ -168,9 +171,77 @@ namespace SpreadSheetTasks
         {
             var resolved = ResolvedSheetOptions.Resolve(options);
             ValidateTableNames(resolved.Tables);
+            ValidateConditionalFormatPriorities(resolved.ConditionalFormats);
             EnsureSheetOptionsSupported(resolved);
+            ReserveConditionalFormatPriorities(resolved.ConditionalFormats);
             _activeSheetOptions = resolved;
             SetStyles(options.HeaderStyle, options.Styles);
+        }
+
+        private void ValidateConditionalFormatPriorities(ConditionalFormatRule[] rules)
+        {
+            if (rules.Length == 0)
+            {
+                return;
+            }
+            var local = new HashSet<int>();
+            foreach (ConditionalFormatRule rule in rules)
+            {
+                if (rule.Priority is not int priority)
+                {
+                    continue;
+                }
+                if (!local.Add(priority) || _seenCfPriorities.Contains(priority) || _reservedCfPriorities.Contains(priority))
+                {
+                    throw new ArgumentException(
+                        $"duplicate conditional formatting priority {priority}.",
+                        nameof(SheetOptions.ConditionalFormats));
+                }
+            }
+        }
+
+        private void ReserveConditionalFormatPriorities(ConditionalFormatRule[] rules)
+        {
+            foreach (ConditionalFormatRule rule in rules)
+            {
+                if (rule.Priority is int priority)
+                {
+                    _reservedCfPriorities.Add(priority);
+                    _nextCfPriority = Math.Max(_nextCfPriority, priority + 1);
+                }
+            }
+        }
+
+        /// <summary>Claims the priority of a conditional-formatting rule in emission order.</summary>
+        internal int ClaimConditionalFormatPriority(ConditionalFormatRule rule)
+        {
+            int priority;
+            if (rule.Priority is int explicitPriority)
+            {
+                priority = explicitPriority;
+                if (_seenCfPriorities.Contains(priority))
+                {
+                    throw new ArgumentException(
+                        $"duplicate conditional formatting priority {priority}.",
+                        nameof(SheetOptions.ConditionalFormats));
+                }
+            }
+            else
+            {
+                while (_seenCfPriorities.Contains(_nextCfPriority) || _reservedCfPriorities.Contains(_nextCfPriority))
+                {
+                    _nextCfPriority++;
+                }
+                priority = _nextCfPriority;
+                _nextCfPriority++;
+            }
+            if (priority <= 0)
+            {
+                throw new ArgumentException("conditional formatting priority must be positive.", nameof(rule));
+            }
+            _seenCfPriorities.Add(priority);
+            _nextCfPriority = Math.Max(_nextCfPriority, priority + 1);
+            return priority;
         }
 
         private void ValidateTableNames(ExcelTable[] tables)
