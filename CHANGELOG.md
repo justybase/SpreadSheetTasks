@@ -70,8 +70,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   definitions and applies per-cell style assignments on save of a
   loaded file (through the updaters' new `UpdateCellsWithStyles`).
 - Excel-accurate automatic column widths: measured with embedded design-unit
-  advances for Calibri, Arial, Times New Roman and Courier New
-  (regular/bold/italic at any size, with per-size GDI hinting, fallback
+  advances for every font family xlspy measures (21 families;
+  regular/bold/italic at any size, with per-size GDI hinting, fallback
   fonts, margin and italic slant; unknown families as widened Calibri)
   instead of the `1.25·len + 2` heuristic, including AutoFit margin/spare
   pixel, cell padding, the autofilter button allowance, General-format

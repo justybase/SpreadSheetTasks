@@ -5,13 +5,13 @@ namespace SpreadSheetTasks;
 
 /// <summary>
 /// Excel-accurate automatic column widths measured with GDI advances at
-/// 96 DPI (see <see cref="FontMetrics"/>: Calibri, Arial, Times New Roman
-/// and Courier New design units with per-size hinting, fallback fonts,
-/// ascent-based margin and italic slant; unknown families measure as
-/// widened Calibri), plus Excel AutoFit's margin/spare pixel, converted to
-/// column-width characters (one unit is the width of the digit 0 in
-/// Calibri 11, 7 pixels) including the 5-pixel cell padding stored in the
-/// file. Mirrors xlspy's <c>_widths</c> measurement.
+/// 96 DPI (see <see cref="FontMetrics"/>: xlspy's measured families'
+/// design units with per-size GDI hinting, fallback fonts, ascent-based
+/// margin and italic slant; unknown families measure as widened Calibri),
+/// plus Excel AutoFit's margin/spare pixel, converted to column-width
+/// characters (one unit is the width of the digit 0 in Calibri 11, 7
+/// pixels) including the 5-pixel cell padding stored in the file. Mirrors
+/// xlspy's <c>_widths</c> measurement.
 /// </summary>
 internal static class TextWidths
 {
