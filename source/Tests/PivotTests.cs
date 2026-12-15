@@ -255,29 +255,67 @@ public class PivotTests
     }
 
     [Fact]
-    public void XlsbWriter_PivotSlicers_RefusedForNow()
+    public void XlsbWriter_PivotSlicerAndTimeline_WriteParts()
     {
         string path = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsb");
         try
         {
-            using var writer = new XlsbWriter(path);
-            writer.AddSheet("Data");
-            Assert.Throws<UnsupportedFeatureException>(() => writer.WriteSheet(SalesRows(), new SheetOptions
+            using (var writer = new XlsbWriter(path))
             {
-                Tables = [SalesTable()],
-                Pivots =
-                [
-                    new PivotTable(
-                        SalesTable(), rows: "Region",
-                        values: [new PivotValue("Sales")], location: "A6"),
-                ],
-                PivotSlicers = [new PivotSlicer("PivotTable1", "Region", anchor: "E2")],
-            }, headers: false));
+                writer.AddSheet("Data");
+                var table = new ExcelTable("SalesTable", "A1:C4");
+                writer.WriteSheet(new object?[][]
+                {
+                    ["Region", "When", "Sales"],
+                    ["North", new DateTime(2024, 1, 15), 1300],
+                    ["South", new DateTime(2024, 6, 20), 1600],
+                    ["North", new DateTime(2024, 11, 5), 1400],
+                }, new SheetOptions
+                {
+                    Tables = [table],
+                    Pivots =
+                    [
+                        new PivotTable(
+                            table, rows: "Region",
+                            values: [new PivotValue("Sales")],
+                            location: "A6", name: "ByRegion"),
+                    ],
+                    PivotSlicers =
+                    [
+                        new PivotSlicer("ByRegion", "Region", anchor: "E2"),
+                    ],
+                    Timelines =
+                    [
+                        new Timeline("ByRegion", "When", anchor: "E5"),
+                    ],
+                }, headers: false);
+            }
+
+            byte[] slicerPart = ReadEntryBytes(path, "xl/slicers/slicer1.bin");
+            Assert.Contains(ReadBiffRecords(slicerPart), record => record.Id == 0x43B);
+
+            byte[] pivotCachePart = ReadEntryBytes(path, "xl/slicerCaches/slicerCache1.bin");
+            var pivotCacheRecords = ReadBiffRecords(pivotCachePart);
+            Assert.Contains(pivotCacheRecords, record => record.Id == 0x44C);
+            Assert.Contains(pivotCacheRecords, record => record.Id == 0x44E);
+
+            string timelinePart = ReadEntry(path, "xl/timelines/timeline1.xml");
+            Assert.Contains("<timeline name=\"When\" cache=\"Timeline_When\"", timelinePart);
+            string timelineCache = ReadEntry(path, "xl/timelineCaches/timelineCache1.xml");
+            Assert.Contains("startDate=\"2024-01-01T00:00:00\" endDate=\"2025-01-01T00:00:00\"", timelineCache);
+
+            string drawing = ReadEntry(path, "xl/drawings/drawing1.xml");
+            Assert.Contains("<sle:slicer", drawing);
+            Assert.Contains("<tsle:timeslicer", drawing);
+
+            byte[] workbook = ReadEntryBytes(path, "xl/workbook.bin");
+            var workbookRecords = ReadBiffRecords(workbook);
+            Assert.Contains(workbookRecords, record => record.Id == 0x81B);
+            Assert.Contains(workbookRecords, record => record.Id == 0x823);
         }
         finally
         {
-            if (File.Exists(path))
-                File.Delete(path);
+            File.Delete(path);
         }
     }
 

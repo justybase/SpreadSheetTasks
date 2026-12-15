@@ -324,7 +324,10 @@ namespace SpreadSheetTasks
                     && name != nameof(SheetOptions.ShowRowColHeaders)
                     && name != nameof(SheetOptions.ShowZeroValues)
                     && name != nameof(SheetOptions.RightToLeft)
-                    && name != nameof(SheetOptions.Pivots))
+                    && name != nameof(SheetOptions.Pivots)
+                    && name != nameof(SheetOptions.Slicers)
+                    && name != nameof(SheetOptions.PivotSlicers)
+                    && name != nameof(SheetOptions.Timelines))
                 .ToList();
             if (unsupported.Count > 0)
             {
@@ -375,6 +378,25 @@ namespace SpreadSheetTasks
         private readonly Dictionary<int, List<string>> _sheetImageMedia = [];
         private readonly Dictionary<int, List<Chart>> _sheetCharts = [];
         private readonly Dictionary<int, List<Shape>> _sheetShapes = [];
+        private readonly Dictionary<int, List<(Slicer Slicer, int PartNo)>> _sheetSlicers = [];
+        private readonly Dictionary<int, List<(PivotSlicer Slicer, int PartNo)>> _sheetPivotSlicers = [];
+        private readonly Dictionary<int, List<(Timeline Timeline, int PartNo)>> _sheetTimelines = [];
+        private readonly Dictionary<int, uint> _pivotSlicerCacheIds = [];
+        private readonly List<string> _slicerCacheNames = [];
+        private readonly List<int> _slicerCachePartNos = [];
+        private readonly HashSet<string> _slicerNames = new(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _slicerCacheNamesSet = new(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _slicerTargets = new(StringComparer.Ordinal);
+        private readonly List<string> _timelineCacheNames = [];
+        private readonly List<int> _timelineCachePartNos = [];
+        private readonly Dictionary<int, int> _sheetSlicerPartNos = [];
+        private readonly Dictionary<int, (int? Slicer, int? Timeline)> _sheetSlicerRelIds = [];
+        private int _nextSlicerPart = 1;
+        private int _nextTimelinePart = 1;
+        private List<PivotSlicer>? _pendingPivotSlicers;
+        private List<Timeline>? _pendingTimelines;
+        private int? _currentSheetSlicerRelId;
+        private int? _currentSheetTimelineRelId;
         private readonly Dictionary<int, List<PivotRender>> _sheetPivots = [];
         private readonly Dictionary<string, List<PivotRender>> _pendingPivots = new(StringComparer.OrdinalIgnoreCase);
         private readonly List<PivotRender> _pivotRenders = [];
@@ -396,7 +418,8 @@ namespace SpreadSheetTasks
         private int? _hyperlinkStyleXf;
         private string? _personsXml;
         private bool _threadedPrepared;
-        private bool HasDrawings => _sheetImages.Count > 0 || _sheetCharts.Count > 0 || _sheetShapes.Count > 0;
+        private bool HasDrawings => _sheetImages.Count > 0 || _sheetCharts.Count > 0 || _sheetShapes.Count > 0
+            || _sheetSlicers.Count > 0 || _sheetPivotSlicers.Count > 0 || _sheetTimelines.Count > 0;
         private List<TableWriteState>? _activeTables;
         private XlsbFormulaContext? _formulaContext;
         private readonly Dictionary<int, (string Name, string[] Columns, string SheetTitle)> _tableRegistry = [];
@@ -446,6 +469,18 @@ namespace SpreadSheetTasks
             {
                 ids.Add(sheetId);
             }
+            foreach (int sheetId in _sheetSlicers.Keys)
+            {
+                ids.Add(sheetId);
+            }
+            foreach (int sheetId in _sheetPivotSlicers.Keys)
+            {
+                ids.Add(sheetId);
+            }
+            foreach (int sheetId in _sheetTimelines.Keys)
+            {
+                ids.Add(sheetId);
+            }
             return ids;
         }
 
@@ -454,7 +489,10 @@ namespace SpreadSheetTasks
             bool hasImages = _sheetImages.TryGetValue(sheetId, out List<Image>? images) && images.Count > 0;
             bool hasCharts = _sheetCharts.TryGetValue(sheetId, out List<Chart>? charts) && charts.Count > 0;
             bool hasShapes = _sheetShapes.TryGetValue(sheetId, out List<Shape>? shapes) && shapes.Count > 0;
-            return hasImages || hasCharts || hasShapes;
+            bool hasSlicers = _sheetSlicers.TryGetValue(sheetId, out var slicers) && slicers.Count > 0;
+            bool hasPivotSlicers = _sheetPivotSlicers.TryGetValue(sheetId, out var pivotSlicers) && pivotSlicers.Count > 0;
+            bool hasTimelines = _sheetTimelines.TryGetValue(sheetId, out var timelines) && timelines.Count > 0;
+            return hasImages || hasCharts || hasShapes || hasSlicers || hasPivotSlicers || hasTimelines;
         }
 
         public override void WriteSheet(IDataReader dataReader, Boolean headers = true, int maxRows = -1, int startingRow = 0, int startingColumn = 0, bool doAutofilter = false)
@@ -541,10 +579,11 @@ namespace SpreadSheetTasks
             BeginSheetImages(sheetId);
             BeginSheetCharts(sheetId);
             BeginSheetShapes(sheetId);
+            BeginSheetSlicers(sheetId);
+            BeginSheetPivots(sheetId);
             BeginSheetComments(sheetId);
             BeginSheetThreadedComments(sheetId);
             BeginSheetLinks(sheetId);
-            BeginSheetPivots(sheetId);
             ChartCellStore? chartCells = null;
             _sheetChartCells.TryGetValue(sheetId, out chartCells);
             var newEntry = _excelArchiveFile.CreateEntry(_sheetList[sheetCnt - 1].pathInArchive);
@@ -746,6 +785,16 @@ namespace SpreadSheetTasks
                     byte[] sparklineRecords = SparklineParts.BuildXlsbBin(
                         sparklineOptions.Sparklines, _currentSheetTitle, GetFormulaContext());
                     _stream.Write(sparklineRecords, 0, sparklineRecords.Length);
+                }
+                if (_currentSheetSlicerRelId is { } slicerRelId)
+                {
+                    byte[] slicerRecords = PivotBinaryXml.BuildSheetSlicersBin($"rId{slicerRelId}");
+                    _stream.Write(slicerRecords, 0, slicerRecords.Length);
+                }
+                if (_currentSheetTimelineRelId is { } timelineRelId)
+                {
+                    byte[] timelineRecords = PivotBinaryXml.BuildSheetTimelinesBin($"rId{timelineRelId}");
+                    _stream.Write(timelineRecords, 0, timelineRecords.Length);
                 }
                 _stream.Write(_sheet1Bytes[346..].AsSpan());
                 _activeTables = null;
@@ -1545,7 +1594,7 @@ namespace SpreadSheetTasks
 
         private List<string> PivotCacheRelIds()
         {
-            int first = _sheetList.Count + 5;
+            int first = _sheetList.Count + 5 + _slicerCacheNames.Count;
             return Enumerable.Range(0, _pivotRenders.Count).Select(index => $"rId{first + index}").ToList();
         }
 
@@ -1564,7 +1613,9 @@ namespace SpreadSheetTasks
                     $"xl/pivotCache/pivotCacheDefinition{render.CacheId}.bin");
                 using (var cacheStream = cacheEntry.Open())
                 {
-                    byte[] cacheBytes = PivotBinaryXml.BuildCacheBin(render);
+                    byte[] cacheBytes = PivotBinaryXml.BuildCacheBin(
+                        render,
+                        _pivotSlicerCacheIds.TryGetValue(render.CacheId, out uint slicerCacheId) ? (int)slicerCacheId : 0);
                     cacheStream.Write(cacheBytes, 0, cacheBytes.Length);
                 }
                 var tableEntry = _excelArchiveFile.CreateEntry($"xl/pivotTables/pivotTable{render.PivotId}.bin");
@@ -1581,29 +1632,155 @@ namespace SpreadSheetTasks
             }
         }
 
+        private List<string> SlicerCacheRelIds()
+        {
+            int first = _sheetList.Count + 5;
+            return Enumerable.Range(0, _slicerCacheNames.Count).Select(index => $"rId{first + index}").ToList();
+        }
+
+        private List<string> TimelineCacheRelIds()
+        {
+            int first = _sheetList.Count + 5 + _slicerCacheNames.Count + _pivotRenders.Count;
+            return Enumerable.Range(0, _timelineCacheNames.Count).Select(index => $"rId{first + index}").ToList();
+        }
+
         private byte[] InsertWorkbookPivotCaches(byte[] endBytes)
         {
-            if (_pivotRenders.Count == 0)
-                return endBytes;
-            List<string> relIds = PivotCacheRelIds();
-            byte[] caches = PivotBinaryXml.BuildWorkbookCachesBin(
-                _pivotRenders.Select((render, index) => (render.CacheId, relIds[index])).ToList());
-            int split = -1;
-            foreach (var record in XlsbFormulaContext.ReadRecords(endBytes))
+            byte[] result = endBytes;
+            if (_pivotRenders.Count > 0)
             {
-                if (record.Id == 0x9B)
+                List<string> relIds = PivotCacheRelIds();
+                byte[] caches = PivotBinaryXml.BuildWorkbookCachesBin(
+                    _pivotRenders.Select((render, index) => (render.CacheId, relIds[index])).ToList());
+                int split = -1;
+                foreach (var record in XlsbFormulaContext.ReadRecords(result))
                 {
-                    split = record.HeaderStart;
-                    break;
+                    if (record.Id == 0x9B)
+                    {
+                        split = record.HeaderStart;
+                        break;
+                    }
+                }
+                if (split < 0)
+                    throw new InvalidDataException("XLSB workbook end template has no BrtFileRecover record.");
+                byte[] combined = new byte[result.Length + caches.Length];
+                Array.Copy(result, 0, combined, 0, split);
+                Array.Copy(caches, 0, combined, split, caches.Length);
+                Array.Copy(result, split, combined, split + caches.Length, result.Length - split);
+                result = combined;
+            }
+
+            byte[] slicerCaches = PivotBinaryXml.BuildWorkbookSlicerCachesBin(SlicerCacheRelIds());
+            byte[] timelineCaches = PivotBinaryXml.BuildWorkbookTimelinesBin(TimelineCacheRelIds());
+            if (slicerCaches.Length > 0 || timelineCaches.Length > 0)
+            {
+                int insertAt = -1;
+                foreach (var record in XlsbFormulaContext.ReadRecords(result))
+                {
+                    if (record.Id == 0x9B)
+                    {
+                        insertAt = record.DataEnd;
+                        break;
+                    }
+                }
+                if (insertAt < 0)
+                    throw new InvalidDataException("XLSB workbook end template has no BrtFileRecover record.");
+                byte[] extra = new byte[slicerCaches.Length + timelineCaches.Length];
+                Array.Copy(slicerCaches, 0, extra, 0, slicerCaches.Length);
+                Array.Copy(timelineCaches, 0, extra, slicerCaches.Length, timelineCaches.Length);
+                byte[] combined = new byte[result.Length + extra.Length];
+                Array.Copy(result, 0, combined, 0, insertAt);
+                Array.Copy(extra, 0, combined, insertAt, extra.Length);
+                Array.Copy(result, insertAt, combined, insertAt + extra.Length, result.Length - insertAt);
+                result = combined;
+            }
+            return result;
+        }
+
+        private void WriteSlicerParts()
+        {
+            var tableInfoByName = new Dictionary<string, (int Id, string[] Names)>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (tableId, (tableName, names, _)) in _tableRegistry)
+                tableInfoByName[tableName] = (tableId, names);
+
+            int nextSheetSlicerPart = 1;
+            foreach (var sheet in _sheetList)
+            {
+                int sheetId = sheet.sheetId;
+                List<(Slicer Slicer, int PartNo)> tableSlicers =
+                    _sheetSlicers.TryGetValue(sheetId, out var ts) ? ts : [];
+                List<(PivotSlicer Slicer, int PartNo)> pivotSlicers =
+                    _sheetPivotSlicers.TryGetValue(sheetId, out var ps) ? ps : [];
+                if (tableSlicers.Count == 0 && pivotSlicers.Count == 0
+                    && (!_sheetTimelines.TryGetValue(sheetId, out var sheetTimelines) || sheetTimelines.Count == 0))
+                {
+                    continue;
+                }
+
+                foreach ((Slicer slicer, int partNo) in tableSlicers)
+                {
+                    if (!tableInfoByName.TryGetValue(slicer.Table, out var info))
+                        throw new ArgumentException($"slicer table '{slicer.Table}' is not a table written to this sheet");
+                    int columnId = Array.FindIndex(info.Names,
+                        name => string.Equals(name, slicer.Column, StringComparison.OrdinalIgnoreCase)) + 1;
+                    if (columnId == 0)
+                        throw new ArgumentException($"slicer column '{slicer.Column}' is not a column of table '{slicer.Table}'");
+                    int cacheNo = _slicerCacheNames.IndexOf(slicer.CacheName) + 1;
+                    var cacheEntry = _excelArchiveFile.CreateEntry($"xl/slicerCaches/slicerCache{cacheNo}.bin");
+                    using (var cacheStream = cacheEntry.Open())
+                    {
+                        byte[] cacheBytes = PivotBinaryXml.BuildSlicerCacheBin(slicer, info.Id, columnId);
+                        cacheStream.Write(cacheBytes, 0, cacheBytes.Length);
+                    }
+                    _ = partNo;
+                }
+
+                foreach ((PivotSlicer slicer, int partNo) in pivotSlicers)
+                {
+                    var info = _resolvedPivotSlicerInfo[(slicer, partNo)];
+                    int cacheNo = _slicerCacheNames.IndexOf(slicer.CacheName) + 1;
+                    var cacheEntry = _excelArchiveFile.CreateEntry($"xl/slicerCaches/slicerCache{cacheNo}.bin");
+                    using (var cacheStream = cacheEntry.Open())
+                    {
+                        byte[] cacheBytes = PivotBinaryXml.BuildPivotSlicerCacheBin(
+                            slicer, info.PivotName, info.TabId, info.CacheId, info.ItemCount);
+                        cacheStream.Write(cacheBytes, 0, cacheBytes.Length);
+                    }
+                }
+
+                if (tableSlicers.Count > 0 || pivotSlicers.Count > 0)
+                {
+                    int partNo = nextSheetSlicerPart++;
+                    _sheetSlicerPartNos[sheetId] = partNo;
+                    var payloads = new List<(string, string, string, int)>();
+                    foreach ((Slicer slicer, _) in tableSlicers)
+                        payloads.Add((slicer.DisplayName, slicer.CacheName, slicer.DisplayCaption, slicer.Columns));
+                    foreach ((PivotSlicer slicer, _) in pivotSlicers)
+                        payloads.Add((slicer.DisplayName, slicer.CacheName, slicer.DisplayCaption, slicer.Columns));
+                    var partEntry = _excelArchiveFile.CreateEntry($"xl/slicers/slicer{partNo}.bin");
+                    using (var partStream = partEntry.Open())
+                    {
+                        byte[] partBytes = PivotBinaryXml.BuildSlicersPartBin(payloads);
+                        partStream.Write(partBytes, 0, partBytes.Length);
+                    }
+                }
+
+                if (_sheetTimelines.TryGetValue(sheetId, out var timelines))
+                {
+                    foreach ((Timeline timeline, int partNo) in timelines)
+                    {
+                        var info = _resolvedTimelineInfo[(timeline, partNo)];
+                        var partEntry = _excelArchiveFile.CreateEntry($"xl/timelines/timeline{partNo}.xml");
+                        using (var partWriter = new StreamWriter(partEntry.Open(), new UTF8Encoding(false)))
+                            partWriter.Write(SlicerParts.BuildTimelinePartXml(timeline, info.Start));
+                        var cacheEntry = _excelArchiveFile.CreateEntry(
+                            $"xl/timelineCaches/timelineCache{partNo}.xml");
+                        using var cacheWriter = new StreamWriter(cacheEntry.Open(), new UTF8Encoding(false));
+                        cacheWriter.Write(SlicerParts.BuildTimelineCacheXml(
+                            timeline, info.PivotName, info.TabId, info.CacheId, info.Start, info.End));
+                    }
                 }
             }
-            if (split < 0)
-                throw new InvalidDataException("XLSB workbook end template has no BrtFileRecover record.");
-            byte[] result = new byte[endBytes.Length + caches.Length];
-            Array.Copy(endBytes, 0, result, 0, split);
-            Array.Copy(caches, 0, result, split, caches.Length);
-            Array.Copy(endBytes, split, result, split + caches.Length, endBytes.Length - split);
-            return result;
         }
 
         private void WriteDrawingParts()
@@ -1633,10 +1810,20 @@ namespace SpreadSheetTasks
                 List<Shape> shapes = _sheetShapes.TryGetValue(sheetId, out List<Shape>? sheetShapes)
                     ? sheetShapes
                     : [];
+                List<Slicer> slicers = _sheetSlicers.TryGetValue(sheetId, out var sheetSlicers)
+                    ? sheetSlicers.Select(entry => entry.Slicer).ToList()
+                    : [];
+                List<PivotSlicer> pivotSlicers = _sheetPivotSlicers.TryGetValue(sheetId, out var sheetPivotSlicers)
+                    ? sheetPivotSlicers.Select(entry => entry.Slicer).ToList()
+                    : [];
+                List<Timeline> timelines = _sheetTimelines.TryGetValue(sheetId, out var sheetTimelines)
+                    ? sheetTimelines.Select(entry => entry.Timeline).ToList()
+                    : [];
                 var drawingEntry = _excelArchiveFile.CreateEntry($"xl/drawings/drawing{sheetId}.xml");
                 using (var drawingWriter = new StreamWriter(drawingEntry.Open(), new UTF8Encoding(false)))
                 {
-                    drawingWriter.Write(DrawingParts.BuildDrawingXml(charts, chartIds, images, shapes));
+                    drawingWriter.Write(DrawingParts.BuildDrawingXml(
+                        charts, chartIds, images, shapes, slicers, pivotSlicers, timelines));
                 }
                 var drawingRelsEntry = _excelArchiveFile.CreateEntry($"xl/drawings/_rels/drawing{sheetId}.xml.rels");
                 using var drawingRelsWriter = new StreamWriter(drawingRelsEntry.Open(), new UTF8Encoding(false));
@@ -1787,15 +1974,45 @@ namespace SpreadSheetTasks
             _sheetThreadedComments[sheetId] = new List<SheetThreadedComment>(threaded);
         }
 
+        private void BeginSheetSlicers(int sheetId)
+        {
+            Slicer[] slicers = _activeSheetOptions?.Slicers ?? [];
+            if (slicers.Length == 0)
+            {
+                return;
+            }
+            List<Slicer> resolved = SlicerParts.Normalize(
+                slicers, _activeSheetOptions!.Tables, _slicerNames, _slicerCacheNamesSet, _slicerTargets);
+            var list = new List<(Slicer, int)>(resolved.Count);
+            foreach (Slicer slicer in resolved)
+            {
+                int partNo = _nextSlicerPart++;
+                list.Add((slicer, partNo));
+                _slicerCacheNames.Add(slicer.CacheName);
+                _slicerCachePartNos.Add(partNo);
+            }
+            _sheetSlicers[sheetId] = list;
+        }
+
         private void BeginSheetLinks(int sheetId)
         {
             _currentLinkRids = new Dictionary<string, string>(StringComparer.Ordinal);
             int tableCount = _sheetTables.TryGetValue(sheetId, out var entries) ? entries.Count : 0;
-            bool hasDrawing = HasSheetDrawing(sheetId);
+            // Pivot slicers/timelines are only resolved at finalize time, so
+            // their drawing presence must come from the sheet options here.
+            bool hasDrawing = HasSheetDrawing(sheetId)
+                || (_activeSheetOptions?.PivotSlicers.Length > 0)
+                || (_activeSheetOptions?.Timelines.Length > 0);
             bool hasComments = (_sheetComments.TryGetValue(sheetId, out List<SheetComment>? comments) && comments.Count > 0)
                 || (_sheetThreadedComments.TryGetValue(sheetId, out List<SheetThreadedComment>? threaded) && threaded.Count > 0);
             bool hasThreaded = _sheetThreadedComments.TryGetValue(sheetId, out List<SheetThreadedComment>? threadedAll) && threadedAll.Count > 0;
-            _linkRidStart = 2 + tableCount + (hasDrawing ? 1 : 0) + (hasComments ? 2 : 0) + (hasThreaded ? 1 : 0);
+            int slicerRelBase = 2 + tableCount + (hasDrawing ? 1 : 0) + (hasComments ? 2 : 0) + (hasThreaded ? 1 : 0);
+            bool hasSlicerPart = _sheetSlicers.ContainsKey(sheetId) || _pendingPivotSlicers is { Count: > 0 };
+            bool hasTimelinePart = _pendingTimelines is { Count: > 0 };
+            _currentSheetSlicerRelId = hasSlicerPart ? slicerRelBase : null;
+            _currentSheetTimelineRelId = hasTimelinePart ? slicerRelBase + (hasSlicerPart ? 1 : 0) : null;
+            _sheetSlicerRelIds[sheetId] = (_currentSheetSlicerRelId, _currentSheetTimelineRelId);
+            _linkRidStart = slicerRelBase + (hasSlicerPart ? 1 : 0) + (hasTimelinePart ? 1 : 0);
         }
 
         private int RegisterDxf(DifferentialStyle? dxf)
@@ -1946,13 +2163,14 @@ namespace SpreadSheetTasks
                 _pivotOverlay = PivotParts.MergeCells(pending);
                 _sheetPivots[sheetId] = pending.ToList();
             }
-            PivotTable[] pivots = _activeSheetOptions?.Pivots ?? [];
-            if (pivots.Length == 0)
+            _pendingPivotSlicers = null;
+            _pendingTimelines = null;
+            if (_activeSheetOptions is null)
             {
                 return;
             }
             List<PivotPlan> plans = PivotParts.NormalizePlans(
-                pivots, _activeSheetOptions!.Tables, _pivotNames, currentSheetName);
+                _activeSheetOptions.Pivots, _activeSheetOptions.Tables, _pivotNames, currentSheetName);
             foreach (PivotPlan plan in plans)
             {
                 int targetIndex = _sheetList.FindIndex(sheet =>
@@ -1964,8 +2182,96 @@ namespace SpreadSheetTasks
                         "write the pivot's sheet after the source sheet");
                 }
             }
+            if (_activeSheetOptions.PivotSlicers.Length > 0)
+            {
+                _pendingPivotSlicers = SlicerParts.NormalizePivotSlicers(
+                    _activeSheetOptions.PivotSlicers, plans, _slicerNames, _slicerCacheNamesSet, _slicerTargets);
+            }
+            if (_activeSheetOptions.Timelines.Length > 0)
+            {
+                _pendingTimelines = SlicerParts.NormalizeTimelines(
+                    _activeSheetOptions.Timelines, plans, _activeSheetOptions.Tables,
+                    _slicerNames, _slicerCacheNamesSet, _slicerTargets);
+            }
             _activePivotFeeders = plans.Select(plan => new PivotFeeder(plan, trackAllFields: true)).ToList();
         }
+
+        private void ResolvePivotSlicersAndTimelines()
+        {
+            bool hasSlicers = _pendingPivotSlicers is { Count: > 0 };
+            bool hasTimelines = _pendingTimelines is { Count: > 0 };
+            if (!hasSlicers && !hasTimelines)
+                return;
+            int sheetId = _sheetList[sheetCnt - 1].sheetId;
+            List<PivotRender> placed = _sheetPivots.TryGetValue(sheetId, out List<PivotRender>? renders)
+                ? renders
+                : [];
+            PivotRender RenderFor(string pivotName)
+                => placed.FirstOrDefault(render =>
+                    string.Equals(render.Plan.Name, pivotName, StringComparison.OrdinalIgnoreCase))
+                    ?? throw new ArgumentException($"pivot slicer pivot '{pivotName}' is not placed on this sheet");
+            int FieldIndexOf(PivotRender render, string field, string pivotName)
+            {
+                int index = render.ColumnNames.FindIndex(name =>
+                    string.Equals(name, field, StringComparison.OrdinalIgnoreCase));
+                if (index < 0)
+                    throw new ArgumentException($"pivot field '{field}' is not a column of pivot '{pivotName}'");
+                return index;
+            }
+            int TargetTabId(PivotRender render)
+            {
+                int index = _sheetList.FindIndex(sheet =>
+                    string.Equals(sheet.name, render.Plan.TargetSheet, StringComparison.OrdinalIgnoreCase));
+                return index >= 0 ? index + 1 : 1;
+            }
+
+            if (hasSlicers)
+            {
+                var resolved = new List<(PivotSlicer, int)>();
+                foreach (PivotSlicer slicer in _pendingPivotSlicers!)
+                {
+                    PivotRender render = RenderFor(slicer.Pivot);
+                    int fieldIndex = FieldIndexOf(render, slicer.Field, slicer.Pivot);
+                    int partNo = _nextSlicerPart++;
+                    uint cacheId = SlicerParts.PivotCacheUid(render.Plan.Name);
+                    _pivotSlicerCacheIds[render.CacheId] = cacheId;
+                    int itemCount = render.SharedItems.TryGetValue(fieldIndex, out List<object>? items)
+                        ? items.Count
+                        : 0;
+                    _slicerCacheNames.Add(slicer.CacheName);
+                    _slicerCachePartNos.Add(partNo);
+                    resolved.Add((slicer, partNo));
+                    _resolvedPivotSlicerInfo[(slicer, partNo)] = (render.Plan.Name, TargetTabId(render), cacheId, itemCount);
+                }
+                _sheetPivotSlicers[sheetId] = resolved;
+            }
+
+            if (hasTimelines)
+            {
+                var resolved = new List<(Timeline, int)>();
+                foreach (Timeline timeline in _pendingTimelines!)
+                {
+                    PivotRender render = RenderFor(timeline.Pivot);
+                    int fieldIndex = FieldIndexOf(render, timeline.Field, timeline.Pivot);
+                    (DateOnly start, DateOnly end) = SlicerParts.TimelineBounds(
+                        render, fieldIndex, render.Plan.Name, timeline.Field);
+                    int partNo = _nextTimelinePart++;
+                    uint cacheId = SlicerParts.PivotCacheUid(render.Plan.Name);
+                    _pivotSlicerCacheIds[render.CacheId] = cacheId;
+                    _timelineCacheNames.Add(timeline.CacheName);
+                    _timelineCachePartNos.Add(partNo);
+                    resolved.Add((timeline, partNo));
+                    _resolvedTimelineInfo[(timeline, partNo)] =
+                        (render.Plan.Name, TargetTabId(render), cacheId, start, end);
+                }
+                _sheetTimelines[sheetId] = resolved;
+            }
+        }
+
+        private readonly Dictionary<(PivotSlicer Slicer, int PartNo), (string PivotName, int TabId, uint CacheId, int ItemCount)>
+            _resolvedPivotSlicerInfo = new();
+        private readonly Dictionary<(Timeline Timeline, int PartNo), (string PivotName, int TabId, uint CacheId, DateOnly Start, DateOnly End)>
+            _resolvedTimelineInfo = new();
 
         private void FeedPivotRow(int absoluteRow, int startingColumn, int columnCount)
         {
@@ -2214,6 +2520,7 @@ namespace SpreadSheetTasks
                 _tableRegistry[state.Id] = (state.Table.DisplayName, names, _currentSheetTitle ?? string.Empty);
                 _tablesBin[state.Id] = BuildTableBin(state, names, totals, _currentSheetTitle);
             }
+            ResolvePivotSlicersAndTimelines();
         }
 
         private static int TotalsIlta(string function) => function switch
@@ -3551,6 +3858,7 @@ namespace SpreadSheetTasks
                 using var tableStream = tableEntry.Open();
                 tableStream.Write(tableBin, 0, tableBin.Length);
             }
+            WriteSlicerParts();
             WritePivotParts();
             WriteDrawingParts();
             WriteCommentParts();
@@ -3687,6 +3995,19 @@ namespace SpreadSheetTasks
                     sw.Write($@"<Override PartName=""/xl/pivotTables/pivotTable{render.PivotId}.bin"" ContentType=""application/vnd.ms-excel.pivotTable""/>");
                     sw.Write($@"<Override PartName=""/xl/pivotCache/pivotCacheDefinition{render.CacheId}.bin"" ContentType=""application/vnd.ms-excel.pivotCacheDefinition""/>");
                 }
+                foreach (int slicerPartNo in _sheetSlicerPartNos.Values.OrderBy(partNo => partNo))
+                {
+                    sw.Write($@"<Override PartName=""/xl/slicers/slicer{slicerPartNo}.bin"" ContentType=""application/vnd.ms-excel.slicer""/>");
+                }
+                foreach (int cachePartNo in _slicerCachePartNos)
+                {
+                    sw.Write($@"<Override PartName=""/xl/slicerCaches/slicerCache{cachePartNo}.bin"" ContentType=""application/vnd.ms-excel.slicerCache""/>");
+                }
+                foreach (int timelinePartNo in _timelineCachePartNos)
+                {
+                    sw.Write($@"<Override PartName=""/xl/timelines/timeline{timelinePartNo}.xml"" ContentType=""application/vnd.ms-excel.timeline+xml""/>");
+                    sw.Write($@"<Override PartName=""/xl/timelineCaches/timelineCache{timelinePartNo}.xml"" ContentType=""application/vnd.ms-excel.timelineCache+xml""/>");
+                }
 
                 if (HasDocumentProperties)
                 {
@@ -3720,13 +4041,21 @@ namespace SpreadSheetTasks
                     sw.Write($@"<Relationship Id=""rId{_sheetList.Count + 3}"" Type=""http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings"" Target=""sharedStrings.bin""/>");
                 }
                 sw.Write($@"<Relationship Id=""rId{_sheetList.Count + 4}"" Type=""http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme"" Target=""theme/theme1.xml""/>");
+                foreach ((int cachePartNo, string relId) in _slicerCachePartNos.Zip(SlicerCacheRelIds()))
+                {
+                    sw.Write($@"<Relationship Id=""{relId}"" Type=""http://schemas.microsoft.com/office/2007/relationships/slicerCache"" Target=""slicerCaches/slicerCache{cachePartNo}.bin""/>");
+                }
                 foreach ((PivotRender render, string relId) in _pivotRenders.Zip(PivotCacheRelIds()))
                 {
                     sw.Write($@"<Relationship Id=""{relId}"" Type=""http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotCacheDefinition"" Target=""pivotCache/pivotCacheDefinition{render.CacheId}.bin""/>");
                 }
+                foreach ((int timelinePartNo, string relId) in _timelineCachePartNos.Zip(TimelineCacheRelIds()))
+                {
+                    sw.Write($@"<Relationship Id=""{relId}"" Type=""http://schemas.microsoft.com/office/2011/relationships/timelineCache"" Target=""timelineCaches/timelineCache{timelinePartNo}.xml""/>");
+                }
                 if (_sheetThreadedComments.Count > 0)
                 {
-                    sw.Write($@"<Relationship Id=""rId{_sheetList.Count + 5 + _pivotRenders.Count}"" Type=""{ThreadedCommentParts.PersonRelationshipType}"" Target=""persons/person.xml""/>");
+                    sw.Write($@"<Relationship Id=""rId{_sheetList.Count + 5 + _slicerCacheNames.Count + _pivotRenders.Count + _timelineCacheNames.Count}"" Type=""{ThreadedCommentParts.PersonRelationshipType}"" Target=""persons/person.xml""/>");
                 }
                 sw.Write(@"</Relationships>");
             }
@@ -3859,6 +4188,20 @@ namespace SpreadSheetTasks
                         sw.Write($@"<Relationship Id=""rId{index + 2}"" Type=""{ThreadedCommentParts.ThreadedRelationshipType}"" Target=""../threadedComments/threadedComment{sheetId}.xml""/>");
                     }
                 }
+                if (_sheetSlicerRelIds.TryGetValue(sheetId, out var slicerRelPair))
+                {
+                    if (slicerRelPair.Slicer is { } slicerRelId
+                        && _sheetSlicerPartNos.TryGetValue(sheetId, out int slicerPartNo))
+                    {
+                        sw.Write($@"<Relationship Id=""rId{slicerRelId}"" Type=""http://schemas.microsoft.com/office/2007/relationships/slicer"" Target=""../slicers/slicer{slicerPartNo}.bin""/>");
+                    }
+                    if (slicerRelPair.Timeline is { } timelineRelId
+                        && _sheetTimelines.TryGetValue(sheetId, out var sheetTimelinesForRel) && sheetTimelinesForRel.Count > 0)
+                    {
+                        int lastTimelinePartNo = sheetTimelinesForRel[^1].PartNo;
+                        sw.Write($@"<Relationship Id=""rId{timelineRelId}"" Type=""http://schemas.microsoft.com/office/2011/relationships/timeline"" Target=""../timelines/timeline{lastTimelinePartNo}.xml""/>");
+                    }
+                }
                 if (_sheetHyperlinks.TryGetValue(sheetId, out var sheetLinkRels) && sheetLinkRels.Count > 0)
                 {
                     var seenRids = new HashSet<string>(StringComparer.Ordinal);
@@ -3881,6 +4224,13 @@ namespace SpreadSheetTasks
                         int commentsIndex = 2 + tableCount + (HasSheetDrawing(sheetId) ? 1 : 0);
                         maxRelId = Math.Max(maxRelId, commentsIndex + 1
                             + (_sheetThreadedComments.TryGetValue(sheetId, out var threadedForMax) && threadedForMax.Count > 0 ? 1 : 0));
+                    }
+                    if (_sheetSlicerRelIds.TryGetValue(sheetId, out var pivotSlicerRelPair))
+                    {
+                        if (pivotSlicerRelPair.Slicer is { } pivotSlicerRelId)
+                            maxRelId = Math.Max(maxRelId, pivotSlicerRelId);
+                        if (pivotSlicerRelPair.Timeline is { } pivotTimelineRelId)
+                            maxRelId = Math.Max(maxRelId, pivotTimelineRelId);
                     }
                     if (_sheetHyperlinks.TryGetValue(sheetId, out var pivotLinkRels))
                     {
@@ -4015,9 +4365,15 @@ namespace SpreadSheetTasks
 
         private void WriteDefinedNames(BinaryWriter sw)
         {
+            if (_slicerCacheNames.Count > 0 || _timelineCacheNames.Count > 0)
+                _ = GetFormulaContext();
             if (_formulaContext is not null)
             {
                 RegisterFormulaContextBuiltinNames(_formulaContext);
+                foreach (string cacheName in _slicerCacheNames)
+                    _formulaContext.AddSlicerName(cacheName);
+                foreach (string cacheName in _timelineCacheNames)
+                    _formulaContext.AddSlicerName(cacheName);
                 List<byte[]> payloads = _formulaContext.BuildNamePayloads();
                 byte[] contextExternals = _formulaContext.BuildExternalsRecords();
                 if (contextExternals.Length > 0)

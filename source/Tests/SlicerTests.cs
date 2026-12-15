@@ -112,23 +112,95 @@ public class SlicerTests
     }
 
     [Fact]
-    public void XlsbWriter_TableSlicers_RefusedForNow()
+    public void XlsbWriter_TableSlicer_WritesBinaryParts()
     {
         string path = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsb");
         try
         {
-            using var writer = new XlsbWriter(path);
-            writer.AddSheet("Data");
-            Assert.Throws<UnsupportedFeatureException>(() => writer.WriteSheet(SalesRows(), new SheetOptions
+            using (var writer = new XlsbWriter(path))
             {
-                Tables = [new ExcelTable("SalesTable", "A1:B4")],
-                Slicers = [new Slicer("SalesTable", "Region")],
-            }, headers: false));
+                writer.AddSheet("Data");
+                writer.WriteSheet(SalesRows(), new SheetOptions
+                {
+                    Tables = [new ExcelTable("SalesTable", "A1:B4")],
+                    Slicers =
+                    [
+                        new Slicer("SalesTable", "Region", anchor: "D2",
+                            width: 160, height: 200, caption: "Region"),
+                    ],
+                }, headers: false);
+            }
+
+            byte[] slicerPart = ReadEntryBytes(path, "xl/slicers/slicer1.bin");
+            var partRecords = ReadBiffRecords(slicerPart);
+            Assert.Contains(partRecords, record => record.Id == 0x45B);
+            Assert.Contains(partRecords, record => record.Id == 0x43B);
+            Assert.Contains(partRecords, record => record.Id == 0x43C);
+            Assert.Contains(partRecords, record => record.Id == 0x45C);
+
+            byte[] cachePart = ReadEntryBytes(path, "xl/slicerCaches/slicerCache1.bin");
+            var cacheRecords = ReadBiffRecords(cachePart);
+            Assert.Contains(cacheRecords, record => record.Id == 0x433);
+            Assert.Contains(cacheRecords, record => record.Id == 0x435);
+            Assert.Contains(cacheRecords, record => record.Id == 0x81D);
+
+            string drawing = ReadEntry(path, "xl/drawings/drawing1.xml");
+            Assert.Contains("<sle:slicer", drawing);
+
+            byte[] sheet = ReadEntryBytes(path, "xl/worksheets/sheet1.bin");
+            var sheetRecords = ReadBiffRecords(sheet);
+            Assert.Contains(sheetRecords, record => record.Id == 0x437);
+            Assert.Contains(sheetRecords, record => record.Id == 0x439);
+
+            byte[] workbook = ReadEntryBytes(path, "xl/workbook.bin");
+            Assert.Contains(ReadBiffRecords(workbook), record => record.Id == 0x81B);
+
+            string sheetRels = ReadEntry(path, "xl/worksheets/_rels/sheet1.bin.rels");
+            Assert.Contains("relationships/slicer\" Target=\"../slicers/slicer1.bin\"", sheetRels);
+            string contentTypes = ReadEntry(path, "[Content_Types].xml");
+            Assert.Contains("/xl/slicers/slicer1.bin", contentTypes);
+            Assert.Contains("/xl/slicerCaches/slicerCache1.bin", contentTypes);
         }
         finally
         {
-            if (File.Exists(path))
-                File.Delete(path);
+            File.Delete(path);
+        }
+    }
+
+    private static byte[] ReadEntryBytes(string path, string name)
+    {
+        using var archive = ZipFile.OpenRead(path);
+        using var stream = archive.GetEntry(name)!.Open();
+        using var memory = new MemoryStream();
+        stream.CopyTo(memory);
+        return memory.ToArray();
+    }
+
+    private static List<(int Id, byte[] Payload)> ReadBiffRecords(byte[] data)
+    {
+        var result = new List<(int, byte[])>();
+        int i = 0;
+        while (i < data.Length)
+        {
+            int id = ReadVarint(data, ref i);
+            int length = ReadVarint(data, ref i);
+            result.Add((id, data[i..(i + length)]));
+            i += length;
+        }
+        return result;
+    }
+
+    private static int ReadVarint(byte[] data, ref int i)
+    {
+        int value = 0;
+        int shift = 0;
+        while (true)
+        {
+            byte b = data[i++];
+            value |= (b & 0x7F) << shift;
+            if ((b & 0x80) == 0)
+                return value;
+            shift += 7;
         }
     }
 }

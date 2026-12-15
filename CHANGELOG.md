@@ -8,6 +8,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Table/pivot slicers and timelines in `XlsbWriter`: per-sheet binary
+  slicer parts, binary slicer/pivot-slicer caches, XML timeline parts,
+  sheet FRT blocks, workbook cache-list FRT blocks, cache defined names in
+  the formula context, and the pivot cache slicer-binding tail. Parts are
+  byte-identical to xlspy.
 - Pivot slicers and timelines in `XlsxWriter` (`SheetOptions.PivotSlicers`
   and `SheetOptions.Timelines`): pivot slicer caches with every item
   selected and the deterministic cache-binding uid in the cache definition,

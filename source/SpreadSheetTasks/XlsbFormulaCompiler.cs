@@ -503,6 +503,18 @@ internal sealed class XlsbFormulaContext
         }
     }
 
+    /// <summary>Registers a slicer/timeline cache link name (flag 0x10, defined as #N/A).</summary>
+    public void AddSlicerName(string cacheName)
+    {
+        _names.Add(new NameEntry
+        {
+            Name = cacheName,
+            Scope = null,
+            Flags = 0x10,
+            Definition = new DefinedName(cacheName, "#N/A"),
+        });
+    }
+
     public void AddBuiltinName(string name, string scope, uint flags, string formula)
     {
         var definition = new DefinedName(name, formula, scope);

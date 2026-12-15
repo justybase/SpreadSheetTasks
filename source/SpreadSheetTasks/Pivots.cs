@@ -1689,6 +1689,171 @@ internal static class PivotBinaryXml
         return output.ToArray();
     }
 
+    private static byte[] RelIdPayload(string relId)
+    {
+        byte[] encoded = Encoding.Unicode.GetBytes(relId);
+        byte[] payload = new byte[6 + encoded.Length];
+        BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(0, 4), 0x08);
+        BinaryPrimitives.WriteUInt16LittleEndian(payload.AsSpan(4, 2), (ushort)relId.Length);
+        encoded.CopyTo(payload.AsSpan(6));
+        return payload;
+    }
+
+    internal static byte[] BuildSlicersPartBin(IReadOnlyList<(string DisplayName, string CacheName, string DisplayCaption, int Columns)> slicers)
+    {
+        using var output = new MemoryStream();
+        WriteRecord(output, 0x45B, Array.Empty<byte>());
+        foreach ((string displayName, string cacheName, string displayCaption, int columns) in slicers)
+        {
+            using var payload = new MemoryStream();
+            payload.WriteByte(0x03);
+            Span<byte> word = stackalloc byte[4];
+            foreach (uint value in new uint[] { 0, (uint)columns, 0, 241300u })
+            {
+                BinaryPrimitives.WriteUInt32LittleEndian(word, value);
+                payload.Write(word);
+            }
+            foreach (string text in new[] { displayName, cacheName, displayCaption })
+            {
+                byte[] wide = XlsbFormulaContext.WideString(text);
+                payload.Write(wide, 0, wide.Length);
+            }
+            WriteRecord(output, 0x43B, payload.ToArray());
+            WriteRecord(output, 0x43C, Array.Empty<byte>());
+        }
+        WriteRecord(output, 0x45C, Array.Empty<byte>());
+        return output.ToArray();
+    }
+
+    internal static byte[] BuildSlicerCacheBin(Slicer slicer, int tableId, int columnId)
+    {
+        using var output = new MemoryStream();
+        WriteRecord(output, 0x433, Array.Empty<byte>());
+        using (var defPayload = new MemoryStream())
+        {
+            byte[] cacheWide = XlsbFormulaContext.WideString(slicer.CacheName);
+            defPayload.Write(cacheWide, 0, cacheWide.Length);
+            byte[] columnWide = XlsbFormulaContext.WideString(slicer.Column);
+            defPayload.Write(columnWide, 0, columnWide.Length);
+            WriteRecord(output, 0x435, defPayload.ToArray());
+        }
+        WriteRecord(output, 0x43D, BitConverter.GetBytes(0u));
+        WriteRecord(output, 0x23, BitConverter.GetBytes(0x0F03u));
+        using (var tablePayload = new MemoryStream())
+        {
+            Span<byte> word = stackalloc byte[4];
+            foreach (uint value in new uint[] { 0, (uint)columnId, (uint)tableId })
+            {
+                BinaryPrimitives.WriteUInt32LittleEndian(word, value);
+                tablePayload.Write(word);
+            }
+            tablePayload.WriteByte(0x15);
+            WriteRecord(output, 0x81D, tablePayload.ToArray());
+        }
+        WriteRecord(output, 0x81E, Array.Empty<byte>());
+        WriteRecord(output, 0x24, Array.Empty<byte>());
+        WriteRecord(output, 0x436, Array.Empty<byte>());
+        WriteRecord(output, 0x434, Array.Empty<byte>());
+        return output.ToArray();
+    }
+
+    internal static byte[] BuildPivotSlicerCacheBin(PivotSlicer slicer, string pivotName, int tabId, uint pivotCacheId, int itemCount)
+    {
+        using var output = new MemoryStream();
+        WriteRecord(output, 0x433, Array.Empty<byte>());
+        using (var defPayload = new MemoryStream())
+        {
+            byte[] cacheWide = XlsbFormulaContext.WideString(slicer.CacheName);
+            defPayload.Write(cacheWide, 0, cacheWide.Length);
+            byte[] fieldWide = XlsbFormulaContext.WideString(slicer.Field);
+            defPayload.Write(fieldWide, 0, fieldWide.Length);
+            WriteRecord(output, 0x435, defPayload.ToArray());
+        }
+        using (var pivotTablesPayload = new MemoryStream())
+        {
+            pivotTablesPayload.Write(BitConverter.GetBytes(1u), 0, 4);
+            pivotTablesPayload.Write(BitConverter.GetBytes((uint)tabId), 0, 4);
+            byte[] nameWide = XlsbFormulaContext.WideString(pivotName);
+            pivotTablesPayload.Write(nameWide, 0, nameWide.Length);
+            WriteRecord(output, 0x43D, pivotTablesPayload.ToArray());
+        }
+        using (var pcdPayload = new MemoryStream())
+        {
+            pcdPayload.Write(BitConverter.GetBytes(0u), 0, 4);
+            pcdPayload.Write(BitConverter.GetBytes(pivotCacheId), 0, 4);
+            pcdPayload.WriteByte(0x35);
+            WriteRecord(output, 0x44C, pcdPayload.ToArray());
+        }
+        using (var itemsPayload = new MemoryStream())
+        {
+            itemsPayload.Write(BitConverter.GetBytes((uint)itemCount), 0, 4);
+            for (int i = 0; i < itemCount; i++)
+            {
+                itemsPayload.Write(BitConverter.GetBytes((uint)i), 0, 4);
+                itemsPayload.WriteByte(1);
+            }
+            WriteRecord(output, 0x44E, itemsPayload.ToArray());
+        }
+        WriteRecord(output, 0x44D, Array.Empty<byte>());
+        WriteRecord(output, 0x436, Array.Empty<byte>());
+        WriteRecord(output, 0x434, Array.Empty<byte>());
+        return output.ToArray();
+    }
+
+    internal static byte[] BuildSheetSlicersBin(string relId)
+    {
+        using var output = new MemoryStream();
+        WriteRecord(output, 0x23, BitConverter.GetBytes(0x0F03u));
+        WriteRecord(output, 0x437, Array.Empty<byte>());
+        WriteRecord(output, 0x439, RelIdPayload(relId));
+        WriteRecord(output, 0x43A, Array.Empty<byte>());
+        WriteRecord(output, 0x438, Array.Empty<byte>());
+        WriteRecord(output, 0x24, Array.Empty<byte>());
+        return output.ToArray();
+    }
+
+    internal static byte[] BuildSheetTimelinesBin(string relId)
+    {
+        using var output = new MemoryStream();
+        WriteRecord(output, 0x23, BitConverter.GetBytes(0x0F03u));
+        WriteRecord(output, 0x827, Array.Empty<byte>());
+        WriteRecord(output, 0x829, RelIdPayload(relId));
+        WriteRecord(output, 0x82A, Array.Empty<byte>());
+        WriteRecord(output, 0x828, Array.Empty<byte>());
+        WriteRecord(output, 0x24, Array.Empty<byte>());
+        return output.ToArray();
+    }
+
+    internal static byte[] BuildWorkbookSlicerCachesBin(IReadOnlyList<string> relIds)
+    {
+        if (relIds.Count == 0)
+            return Array.Empty<byte>();
+        using var output = new MemoryStream();
+        WriteRecord(output, 0x23, BitConverter.GetBytes(0x0F03u));
+        WriteRecord(output, 0x81B, Array.Empty<byte>());
+        foreach (string relId in relIds)
+            WriteRecord(output, 0x81C, RelIdPayload(relId));
+        WriteRecord(output, 0x24, Array.Empty<byte>());
+        return output.ToArray();
+    }
+
+    internal static byte[] BuildWorkbookTimelinesBin(IReadOnlyList<string> relIds)
+    {
+        if (relIds.Count == 0)
+            return Array.Empty<byte>();
+        using var output = new MemoryStream();
+        WriteRecord(output, 0x23, BitConverter.GetBytes(0x0F03u));
+        WriteRecord(output, 0x823, Array.Empty<byte>());
+        foreach (string relId in relIds)
+        {
+            WriteRecord(output, 0x825, RelIdPayload(relId));
+            WriteRecord(output, 0x826, Array.Empty<byte>());
+        }
+        WriteRecord(output, 0x824, Array.Empty<byte>());
+        WriteRecord(output, 0x24, Array.Empty<byte>());
+        return output.ToArray();
+    }
+
     internal static byte[] BuildWorkbookCachesBin(IReadOnlyList<(int CacheId, string RelId)> cacheIds)
     {
         if (cacheIds.Count == 0)
