@@ -663,7 +663,9 @@ public sealed partial class XlsxOrXlsbReadOrEdit
                     return false; // wider than a worksheet allows (no r attribute to check)
                 }
             }
-            cellIndex++;
+            // The next cell without an r attribute continues after this column,
+            // even when this cell jumped ahead via an explicit reference.
+            cellIndex = col + 1;
 
             _colNum = col;
             EnsureColumnBase(col);

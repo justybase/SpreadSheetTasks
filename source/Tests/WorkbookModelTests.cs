@@ -1107,6 +1107,92 @@ public class WorkbookModelTests
         }
     }
 
+    [Theory]
+    [InlineData(".xlsx")]
+    [InlineData(".xlsb")]
+    public void Writers_MultiColumnFieldPivot_RendersOutlineLayout(string extension)
+    {
+        string path = SylvanInteropTestHelpers.CreateTempExcelPath(extension);
+        try
+        {
+            var table = new ExcelTable("SalesTable", "A1:D6");
+            using (var writer = ExcelWriter.CreateWriter(path))
+            {
+                writer.AddSheet("Data");
+                writer.WriteSheet(new object?[][]
+                {
+                    ["Region", "Category", "Quarter", "Sales"],
+                    ["North", "Apples", "Q1", 10],
+                    ["North", "Pears", "Q2", 20],
+                    ["South", "Apples", "Q2", 5],
+                    ["South", "Pears", "Q1", 7],
+                    ["North", "Apples", "Q2", 3],
+                }, new SheetOptions
+                {
+                    Tables = [table],
+                    Pivots =
+                    [
+                        new PivotTable(table, rows: "Region",
+                            columns: new[] { "Category", "Quarter" },
+                            values: [new PivotValue("Sales")], location: "A1", sheet: "Summary", name: "ByCatQuarter"),
+                    ],
+                }, headers: false);
+                writer.AddSheet("Summary");
+                writer.WriteSheet(new object?[][] { [null] }, headers: false);
+            }
+
+            using var workbook = Workbook.Load(path);
+            Worksheet summary = workbook["Summary"];
+            Assert.Equal("Apples", summary["B2"]);
+            Assert.Equal("Apples Total", summary["D2"]);
+            Assert.Equal("Grand Total", summary["H2"]);
+            Assert.Equal("Q1", summary["B3"]);
+            Assert.Equal("North", summary["A4"]);
+            Assert.Equal(10L, summary["B4"]);
+            Assert.Equal(13L, summary["D4"]);
+            Assert.Equal(33L, summary["H4"]);
+            Assert.Equal(45L, summary["H6"]);
+            Assert.Equal("Grand Total", summary["A6"]);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Theory]
+    [InlineData(".xlsx")]
+    [InlineData(".xlsb")]
+    public void Workbook_EditMultiColumnLayout_Rerenders(string extension)
+    {
+        string fixture = FixturePath("multicol-pivot" + extension);
+        string output = SylvanInteropTestHelpers.CreateTempExcelPath(extension);
+        try
+        {
+            using (var workbook = Workbook.Load(fixture))
+            {
+                PivotInfo pivot = workbook["Data"].Pivots[0];
+                Assert.Equal([1, 2], pivot.ColumnFieldIndexes);
+                pivot.ColumnFieldIndexes = [2, 1];
+                workbook.Save(output);
+            }
+
+            using var reloaded = Workbook.Load(output);
+            PivotInfo edited = Assert.Single(reloaded["Data"].Pivots);
+            Assert.Equal([2, 1], edited.ColumnFieldIndexes);
+            // Anchor F1: North row is sheet row 4; Q1 group first (Apples 10, Pears blank, Total 10),
+            // Q2 group (Apples 3, Pears 20, Total 23), Grand 33 in column M.
+            Assert.Equal(10L, reloaded["Data"]["G4"]);
+            Assert.Equal(10L, reloaded["Data"]["I4"]);
+            Assert.Equal(23L, reloaded["Data"]["L4"]);
+            Assert.Equal(33L, reloaded["Data"]["M4"]);
+        }
+        finally
+        {
+            File.Delete(output);
+        }
+    }
+
     [Fact]
     public void Workbook_SaveInPlace_OverwritesSource()
     {

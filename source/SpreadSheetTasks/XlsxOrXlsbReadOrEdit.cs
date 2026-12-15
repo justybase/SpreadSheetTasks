@@ -1166,7 +1166,9 @@ public sealed partial class XlsxOrXlsbReadOrEdit : ExcelReaderAbstract, IDisposa
                 // If no "r" attribute, use sequential position
                 _colNum = cellIndex;
             }
-            cellIndex++;
+            // The next cell without an r attribute continues after this column,
+            // even when this cell jumped ahead via an explicit reference.
+            cellIndex = _colNum + 1;
 
             EnsureColumnBase(_colNum);
             if (_isFirstRow && _numberOfLastColumnWithData < _colNum)

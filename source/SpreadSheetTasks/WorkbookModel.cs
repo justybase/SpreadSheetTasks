@@ -2289,10 +2289,10 @@ public sealed class Workbook : IDisposable
 
     private PivotRender BuildPivotRender(Worksheet hostSheet, PivotInfo pivot)
     {
-        if (pivot.ColumnFieldIndexes.Count > 1)
+        if (pivot.ColumnFieldIndexes.Count > 1 && pivot.Values.Count > 1)
         {
             throw new UnsupportedFeatureException(
-                $"editing pivot '{pivot.Name}' with {pivot.ColumnFieldIndexes.Count} column fields is not supported yet (at most one column field)");
+                $"editing pivot '{pivot.Name}' with {pivot.ColumnFieldIndexes.Count} column fields and {pivot.Values.Count} values is not supported yet (value-only edits on an unchanged layout still patch surgically)");
         }
         if (pivot.FieldNames.Count == 0)
             throw new UnsupportedFeatureException($"editing pivot '{pivot.Name}' is not supported: its cache field names are unavailable");
@@ -2313,7 +2313,9 @@ public sealed class Workbook : IDisposable
             values: pivot.Values.Select(v => new PivotValue(
                 pivot.FieldNames[v.FieldIndex], v.Function, v.Caption, v.NumberFormat)).ToArray(),
             location: anchor,
-            columns: pivot.ColumnFieldIndexes.Count == 1 ? pivot.FieldNames[pivot.ColumnFieldIndexes[0]] : null,
+            columns: pivot.ColumnFieldIndexes.Count == 0
+                ? null
+                : pivot.ColumnFieldIndexes.Select(i => pivot.FieldNames[i]).ToArray(),
             filters: pivot.PageFieldIndexes.Count == 0 ? null : pivot.PageFieldIndexes.Select(i => pivot.FieldNames[i]).ToArray(),
             sheet: hostSheet.Name,
             name: pivot.Name);

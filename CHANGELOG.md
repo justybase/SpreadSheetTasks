@@ -36,10 +36,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Loaded slicer/timeline definitions on the Workbook model:
   `Worksheet.Slicers`/`Timelines` (`SlicerInfo`/`TimelineInfo`) parsed from
   slicer/timeline/cache parts in both formats, anchors from the drawing.
-- Multi-row-field pivots: the feeder, renderers and both formats' layout
-  builders now handle any number of row fields (outline subtotal lines,
-  repeat-encoded items), so layout edits on multi-field pivots re-render
-  fully and multi-field pivots can be created through the writers.
+- Multi-field pivots: the feeder, renderers and both formats' layout
+  builders now handle any number of row fields and (with a single value
+  field) any number of column fields — outline subtotal lines/columns,
+  repeat-encoded items — so layout edits on multi-field pivots re-render
+  fully and multi-field pivots can be created through the writers. Also
+  fixes implicit cell references after explicit gaps in the XLSX readers
+  (sparse rows from pivot overlays were compressed).
 - Surgical value edits on multi-field pivots: with the layout unchanged,
   data-field changes are patched into the existing definition and the
   rendered cells recomputed from the loaded item lines and cache shared
