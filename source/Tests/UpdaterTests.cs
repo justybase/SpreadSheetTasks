@@ -697,6 +697,217 @@ public class UpdaterTests
     }
 
     [Fact]
+    public void XlsxUpdater_Setters_CreateReplaceRemoveAcrossFeatures()
+    {
+        string source = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsx");
+        string output = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsx");
+        string output2 = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsx");
+        try
+        {
+            using (var writer = new XlsxWriter(source))
+            {
+                writer.AddSheet("Data");
+                writer.WriteSheet(new object?[][] { [10, 20], [5, null] }, headers: false);
+                writer.AddSheet("Lists");
+                writer.WriteSheet(new object?[][] { ["one"], ["two"] }, headers: false);
+            }
+
+            using (var updater = new XlsxUpdater(source))
+            {
+                Assert.Throws<KeyNotFoundException>(() => updater.SetMergedCells("Nope", ["A1:B1"]));
+                updater.SetMergedCells("Data", ["A3:B3"]);
+                Assert.Throws<ArgumentException>(() => updater.SetMergedCells("Data", ["A3:B3", "B3:C3"]));
+                Assert.Throws<ArgumentException>(() => updater.SetComments("Data",
+                    new Dictionary<string, Comment?> { ["B3"] = new Comment("inside merge", "Jan") }));
+                updater.SetDataValidations("Data", [new DataValidation("whole", "A1:A2", 1, 10)]);
+                updater.SetHyperlinks("Data", new Dictionary<string, Hyperlink?>
+                {
+                    ["B1"] = new Hyperlink("https://example.com/report", tooltip: "tip"),
+                    ["A2"] = new Hyperlink("#Lists!A1"),
+                });
+                updater.SetComments("Data", new Dictionary<string, Comment?>
+                {
+                    ["A1"] = new Comment("first", "Jan"),
+                    ["B2"] = new Comment("second", "Bob", 200, 100),
+                });
+                updater.SetSheetProtection("Data", new SheetProtection(password: "secret"));
+                updater.SetWorkbookProtection(new WorkbookProtection(lockStructure: true, password: "secret"));
+                updater.SetDefinedName(new DefinedName("Rate", "Data!$A$1"));
+                updater.SetDefinedNames([
+                    new DefinedName("Alpha", "Data!$A$1"),
+                    new DefinedName("LocalRate", "Data!$B$1", scope: "Data"),
+                ]);
+                updater.Save(output);
+            }
+
+            string sheetXml = System.Text.Encoding.UTF8.GetString(ReadPart(output, "xl/worksheets/sheet1.xml"));
+            Assert.Contains("<mergeCell ref=\"A3:B3\"/>", sheetXml);
+            Assert.Contains("<dataValidation", sheetXml);
+            Assert.Contains("<sheetProtection", sheetXml);
+            Assert.Contains("<legacyDrawing", sheetXml);
+            Assert.Equal(2, System.Text.RegularExpressions.Regex.Matches(sheetXml, "<hyperlink[ >]").Count);
+            string workbookXml = System.Text.Encoding.UTF8.GetString(ReadPart(output, "xl/workbook.xml"));
+            Assert.Contains("<workbookProtection", workbookXml);
+            Assert.Contains("name=\"Rate\"", workbookXml);
+            Assert.Contains("name=\"Alpha\"", workbookXml);
+            Assert.Contains("fullCalcOnLoad=\"1\"", workbookXml);
+            string sheetRels = System.Text.Encoding.UTF8.GetString(ReadPart(output, "xl/worksheets/_rels/sheet1.xml.rels"));
+            Assert.Contains("https://example.com/report", sheetRels);
+            string vml = System.Text.Encoding.UTF8.GetString(ReadPart(output, "xl/drawings/commentsDrawing1.vml"));
+            Assert.Contains("width:150pt", vml);
+
+            using (var updater = new XlsxUpdater(output))
+            {
+                var comments = updater.GetComments("Data");
+                Assert.Equal(2, comments.Count);
+                Assert.Equal("first", comments["A1"].Text);
+                Assert.Equal("Jan", comments["A1"].Author);
+                Assert.Equal("second", comments["B2"].Text);
+                Assert.Equal(3, updater.GetDefinedNames().Count);
+
+                updater.SetComments("Data", new Dictionary<string, Comment?>
+                {
+                    ["B2"] = null,
+                    ["A1"] = new Comment("changed", "Jan"),
+                });
+                updater.SetHyperlinks("Data", new Dictionary<string, Hyperlink?> { ["B1"] = null });
+                updater.SetMergedCells("Data", []);
+                updater.SetDataValidations("Data", []);
+                updater.SetSheetProtection("Data", new SheetProtection(enabled: false));
+                updater.SetWorkbookProtection(new WorkbookProtection(lockStructure: false));
+                updater.RemoveDefinedName("Rate");
+                updater.RemoveDefinedNames([("Alpha", null)]);
+                updater.Save(output2);
+            }
+
+            using (var updater = new XlsxUpdater(output2))
+            {
+                var comments = updater.GetComments("Data");
+                Assert.Single(comments);
+                Assert.Equal("changed", comments["A1"].Text);
+                var names = updater.GetDefinedNames();
+                Assert.Single(names);
+                Assert.Equal("LocalRate", names[0].Name);
+                Assert.Equal("Data", names[0].Scope);
+            }
+
+            string sheetXml2 = System.Text.Encoding.UTF8.GetString(ReadPart(output2, "xl/worksheets/sheet1.xml"));
+            Assert.DoesNotContain("<mergeCell", sheetXml2);
+            Assert.DoesNotContain("<dataValidation", sheetXml2);
+            Assert.DoesNotContain("<sheetProtection", sheetXml2);
+            Assert.Single(System.Text.RegularExpressions.Regex.Matches(sheetXml2, "<hyperlink[ >]"));
+            string workbookXml2 = System.Text.Encoding.UTF8.GetString(ReadPart(output2, "xl/workbook.xml"));
+            Assert.DoesNotContain("<workbookProtection", workbookXml2);
+            Assert.DoesNotContain("name=\"Rate\"", workbookXml2);
+            string sheetRels2 = System.Text.Encoding.UTF8.GetString(ReadPart(output2, "xl/worksheets/_rels/sheet1.xml.rels"));
+            Assert.DoesNotContain("example.com", sheetRels2);
+            Assert.DoesNotContain("/hyperlink\"", sheetRels2);
+        }
+        finally
+        {
+            DeleteIfExists(source);
+            DeleteIfExists(output);
+            DeleteIfExists(output2);
+        }
+    }
+
+    [Fact]
+    public void XlsbUpdater_Setters_CreateReplaceRemoveAcrossFeatures()
+    {
+        string source = CreateXlsbBaseWithRate();
+        string output = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsb");
+        string output2 = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsb");
+        try
+        {
+            using (var updater = new XlsbUpdater(source))
+            {
+                Assert.Throws<KeyNotFoundException>(() => updater.SetMergedCells("Nope", ["A1:B1"]));
+                updater.SetMergedCells("Data", ["A3:B3"]);
+                Assert.Throws<ArgumentException>(() => updater.SetMergedCells("Data", ["A3:B3", "B3:C3"]));
+                Assert.Throws<ArgumentException>(() => updater.SetComments("Data",
+                    new Dictionary<string, Comment?> { ["B3"] = new Comment("inside merge", "Jan") }));
+                updater.SetDataValidations("Data", [new DataValidation("whole", "A1:A2", 1, 10)]);
+                updater.SetHyperlinks("Data", new Dictionary<string, Hyperlink?>
+                {
+                    ["B1"] = new Hyperlink("https://example.com/report", tooltip: "tip"),
+                    ["A2"] = new Hyperlink("#Lists!A1"),
+                });
+                updater.SetComments("Data", new Dictionary<string, Comment?>
+                {
+                    ["A1"] = new Comment("first", "Jan"),
+                    ["B2"] = new Comment("second", "Bob", 200, 100),
+                });
+                updater.SetSheetProtection("Data", new SheetProtection(password: "secret"));
+                updater.SetWorkbookProtection(new WorkbookProtection(lockStructure: true, password: "secret"));
+                updater.SetDefinedNames([
+                    new DefinedName("Alpha", "Data!$A$1"),
+                    new DefinedName("Beta", "Lists!$A$1", scope: "Lists"),
+                ]);
+                updater.Save(output);
+            }
+
+            Assert.Equal(1, CountBiffRecords(output, "xl/worksheets/sheet1.bin", 0xB1));
+            Assert.Equal(1, CountBiffRecords(output, "xl/worksheets/sheet1.bin", 0xB0));
+            Assert.Equal(1, CountBiffRecords(output, "xl/worksheets/sheet1.bin", 0x23D));
+            Assert.Equal(1, CountBiffRecords(output, "xl/worksheets/sheet1.bin", 0x40));
+            Assert.Equal(2, CountBiffRecords(output, "xl/worksheets/sheet1.bin", 0x1EE));
+            Assert.Equal(1, CountBiffRecords(output, "xl/worksheets/sheet1.bin", 0x217));
+            Assert.Equal(1, CountBiffRecords(output, "xl/worksheets/sheet1.bin", 0x227));
+            Assert.Equal(1, CountBiffRecords(output, "xl/workbook.bin", 0x216));
+            string vml = System.Text.Encoding.UTF8.GetString(ReadPart(output, "xl/drawings/commentsDrawing1.vml"));
+            Assert.Contains("width:150pt", vml);
+            _ = ReadPart(output, "xl/comments/comment1.bin");
+
+            using (var updater = new XlsbUpdater(output))
+            {
+                var comments = updater.GetComments("Data");
+                Assert.Equal(2, comments.Count);
+                Assert.Equal("first", comments["A1"].Text);
+                Assert.Equal("Jan", comments["A1"].Author);
+                Assert.Equal("second", comments["B2"].Text);
+                Assert.Equal(3, updater.GetDefinedNames().Count);
+
+                updater.SetComments("Data", new Dictionary<string, Comment?>
+                {
+                    ["B2"] = null,
+                    ["A1"] = new Comment("changed", "Jan"),
+                });
+                updater.SetHyperlinks("Data", new Dictionary<string, Hyperlink?> { ["B1"] = null });
+                updater.SetMergedCells("Data", []);
+                updater.SetDataValidations("Data", []);
+                updater.SetSheetProtection("Data", new SheetProtection(enabled: false));
+                updater.SetWorkbookProtection(new WorkbookProtection(lockStructure: false));
+                updater.RemoveDefinedNames([("Alpha", null)]);
+                updater.Save(output2);
+            }
+
+            Assert.Equal(0, CountBiffRecords(output2, "xl/worksheets/sheet1.bin", 0xB0));
+            Assert.Equal(0, CountBiffRecords(output2, "xl/worksheets/sheet1.bin", 0xB1));
+            Assert.Equal(0, CountBiffRecords(output2, "xl/worksheets/sheet1.bin", 0x40));
+            Assert.Equal(1, CountBiffRecords(output2, "xl/worksheets/sheet1.bin", 0x1EE));
+            Assert.Equal(0, CountBiffRecords(output2, "xl/worksheets/sheet1.bin", 0x217));
+            Assert.Equal(0, CountBiffRecords(output2, "xl/workbook.bin", 0x216));
+
+            using (var updater = new XlsbUpdater(output2))
+            {
+                var comments = updater.GetComments("Data");
+                Assert.Single(comments);
+                Assert.Equal("changed", comments["A1"].Text);
+                var names = updater.GetDefinedNames();
+                Assert.Equal(2, names.Count);
+                Assert.DoesNotContain(names, name => name.Name == "Alpha");
+                Assert.Contains(names, name => name.Name == "Beta" && name.Scope == "Lists");
+            }
+        }
+        finally
+        {
+            DeleteIfExists(source);
+            DeleteIfExists(output);
+            DeleteIfExists(output2);
+        }
+    }
+
+    [Fact]
     public void XlsbUpdater_FormulaFailures_AreAtomicAndUpdaterStaysUsable()
     {
         string source = CreateXlsbBaseWithRate();

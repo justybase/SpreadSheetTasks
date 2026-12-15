@@ -8,6 +8,18 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Sheet-feature setters in both updaters: `SetMergedCells` (whole-list
+  replace, overlap refused, empty clears), `SetDataValidations` (whole-list
+  replace; XLSB operands compile through the BIFF12 context seeded from the
+  workbook), `SetHyperlinks` and `SetComments` (per-cell patches — null
+  removes, untouched links/notes/VML shapes are preserved, unused
+  relationships and emptied comment parts are dropped, classic notes cannot
+  replace threaded comments), plus `GetComments`, sheet/workbook protection
+  setters, and XLSX defined-name CRUD (`GetDefinedNames`, `SetDefinedNames`,
+  `RemoveDefinedNames`; XLSB gains the plural forms and protection setters).
+  XLSB record payloads are byte-identical to xlspy; XLSX semantics match
+  xlspy (Excel COM confirms merges, validations, hyperlinks, notes and
+  protection state in both formats).
 - Sparse point edits in both updaters (`UpdateCells`): set individual cells by
   A1 reference on `XlsxUpdater` and `XlsbUpdater`, preserving untouched rows
   and cells byte-for-byte, with optional per-cell XF style indexes (style-only

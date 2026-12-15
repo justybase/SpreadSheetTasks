@@ -418,6 +418,582 @@ public sealed class XlsxUpdater : IDisposable
         }
     }
 
+    private static readonly string[] AfterHyperlinks =
+    [
+        "printOptions", "pageMargins", "pageSetup", "headerFooter", "rowBreaks", "colBreaks",
+        "customProperties", "cellWatches", "ignoredErrors", "smartTags", "drawing", "legacyDrawing",
+        "legacyDrawingHF", "drawingHF", "picture", "oleObjects", "controls", "webPublishItems",
+        "tableParts", "extLst",
+    ];
+
+    private string ResolveSheetPath(string sheetName)
+    {
+        ArgumentNullException.ThrowIfNull(sheetName);
+        ArgumentException.ThrowIfNullOrWhiteSpace(sheetName);
+        if (!_sheetNameToPath.TryGetValue(sheetName, out string? sheetPath))
+            throw new KeyNotFoundException($"XlsxUpdater: worksheet '{sheetName}' was not found.");
+        return sheetPath;
+    }
+
+    /// <summary>Replaces the worksheet's merged ranges; an empty sequence clears them.</summary>
+    public void SetMergedCells(string sheetName, IEnumerable<string> ranges)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(ranges);
+        var rangeList = ranges.ToList();
+        if (rangeList.Any(range => range is null))
+            throw new ArgumentException("Merged ranges cannot contain null entries.", nameof(ranges));
+        string[] refs = A1Reference.NormalizeMergeRanges(rangeList);
+        string sheetPath = ResolveSheetPath(sheetName);
+        string xml = Encoding.UTF8.GetString(_package.GetPart(sheetPath));
+        string fragment = refs.Length == 0
+            ? string.Empty
+            : $"<mergeCells xmlns=\"{UpdaterXmlUtils.SpreadsheetNamespace}\" count=\"{refs.Length}\">"
+                + string.Concat(refs.Select(reference =>
+                    $"<mergeCell ref=\"{EscapeXmlAttributeValue(reference)}\"/>"))
+                + "</mergeCells>";
+        string[] before = ["phoneticPr", "conditionalFormatting", "dataValidations", "hyperlinks", .. AfterHyperlinks];
+        string updated = UpdaterXmlUtils.ReplaceElement(xml, "mergeCells", fragment, before);
+        if (!string.Equals(updated, xml, StringComparison.Ordinal))
+            _package.SetPart(sheetPath, Encoding.UTF8.GetBytes(updated));
+    }
+
+    /// <summary>Replaces the worksheet's data validation rules; an empty sequence clears them.</summary>
+    public void SetDataValidations(string sheetName, IEnumerable<DataValidation> rules)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(rules);
+        DataValidation[] ruleArray = rules.ToArray();
+        if (ruleArray.Any(rule => rule is null))
+            throw new ArgumentException("Data validation rules cannot contain null entries.", nameof(rules));
+        string sheetPath = ResolveSheetPath(sheetName);
+        string xml = Encoding.UTF8.GetString(_package.GetPart(sheetPath));
+        string fragment = string.Empty;
+        if (ruleArray.Length > 0)
+        {
+            string body = DataValidationXml.BuildDataValidationsXml(ruleArray);
+            fragment = body.Replace("<dataValidations ",
+                $"<dataValidations xmlns=\"{UpdaterXmlUtils.SpreadsheetNamespace}\" ", StringComparison.Ordinal);
+        }
+        string[] before = ["hyperlinks", .. AfterHyperlinks];
+        string updated = UpdaterXmlUtils.ReplaceElement(xml, "dataValidations", fragment, before);
+        if (!string.Equals(updated, xml, StringComparison.Ordinal))
+            _package.SetPart(sheetPath, Encoding.UTF8.GetBytes(updated));
+    }
+
+    /// <summary>Sets or replaces the worksheet's protection.</summary>
+    public void SetSheetProtection(string sheetName, SheetProtection protection)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(protection);
+        string sheetPath = ResolveSheetPath(sheetName);
+        string xml = Encoding.UTF8.GetString(_package.GetPart(sheetPath));
+        string[] before =
+        [
+            "protectedRanges", "scenarios", "autoFilter", "sortState", "dataConsolidate",
+            "customSheetViews", "mergeCells", "phoneticPr", "conditionalFormatting",
+            "dataValidations", "hyperlinks", "printOptions", "pageMargins", "pageSetup",
+            "headerFooter", "rowBreaks", "colBreaks", "drawing", "legacyDrawing", "tableParts", "extLst",
+        ];
+        string updated = UpdaterXmlUtils.ReplaceElement(xml, "sheetProtection", protection.ToXml(), before);
+        if (!string.Equals(updated, xml, StringComparison.Ordinal))
+            _package.SetPart(sheetPath, Encoding.UTF8.GetBytes(updated));
+    }
+
+    /// <summary>Sets or replaces the workbook's structure protection.</summary>
+    public void SetWorkbookProtection(WorkbookProtection protection)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(protection);
+        const string workbookPath = "xl/workbook.xml";
+        string xml = Encoding.UTF8.GetString(_package.GetPart(workbookPath));
+        string updated = UpdaterXmlUtils.ReplaceElement(
+            xml, "workbookProtection", protection.ToXml(), "bookViews", "sheets");
+        if (!string.Equals(updated, xml, StringComparison.Ordinal))
+            _package.SetPart(workbookPath, Encoding.UTF8.GetBytes(updated));
+    }
+
+    /// <summary>The workbook's user defined names (built-in filter/print names excluded).</summary>
+    public IReadOnlyList<DefinedName> GetDefinedNames()
+    {
+        ThrowIfDisposed();
+        byte[] bytes = _package.GetPart("xl/workbook.xml");
+        using var stream = new MemoryStream(bytes, writable: false);
+        XDocument document = XDocument.Load(stream);
+        XElement root = document.Root!;
+        XNamespace ns = root.Name.Namespace;
+        var result = new List<DefinedName>();
+        XElement? names = root.Element(ns + "definedNames");
+        if (names is null)
+            return result;
+        foreach (XElement node in names.Elements(ns + "definedName"))
+        {
+            string name = node.Attribute("name")?.Value
+                ?? throw new InvalidDataException("workbook.xml: a <definedName> has no name.");
+            if (name.StartsWith("_xlnm.", StringComparison.OrdinalIgnoreCase))
+                continue;
+            string? rawScope = node.Attribute("localSheetId")?.Value;
+            int? localSheetId = null;
+            string? scope = null;
+            if (rawScope is not null)
+            {
+                if (!int.TryParse(rawScope, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed)
+                    || parsed < 0 || parsed >= _sheetNames.Count)
+                {
+                    throw new InvalidDataException($"workbook.xml: defined name '{name}' has an invalid localSheetId.");
+                }
+                localSheetId = parsed;
+                scope = _sheetNames[parsed];
+            }
+            string? hiddenRaw = node.Attribute("hidden")?.Value;
+            bool? hidden = hiddenRaw is null
+                ? null
+                : string.Equals(hiddenRaw, "1", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(hiddenRaw, "true", StringComparison.OrdinalIgnoreCase);
+            string? comment = node.Attribute("comment")?.Value;
+            if (string.IsNullOrEmpty(comment))
+                comment = null;
+            result.Add(new DefinedName(name, node.Value, scope, localSheetId, hidden, comment));
+        }
+        return result;
+    }
+
+    /// <summary>Adds a defined name, replacing one with the same name (ignoring case) and scope.</summary>
+    public void SetDefinedName(DefinedName definition)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(definition);
+        SetDefinedNames([definition]);
+    }
+
+    /// <summary>Adds many defined names in one workbook rewrite; the last definition of a name+scope wins.</summary>
+    public void SetDefinedNames(IEnumerable<DefinedName> definitions)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(definitions);
+        List<DefinedName> list = definitions.ToList();
+        if (list.Any(definition => definition is null))
+            throw new ArgumentException("Defined name definitions cannot contain null entries.", nameof(definitions));
+        if (list.Count == 0)
+            return;
+        foreach (DefinedName definition in list)
+            _ = ScopeIdOf(definition);
+        var deduped = new Dictionary<(string Name, string? ScopeId), DefinedName>();
+        foreach (DefinedName definition in list)
+        {
+            var key = (definition.Name.ToLowerInvariant(), ScopeIdOf(definition));
+            deduped.Remove(key);
+            deduped[key] = definition;
+        }
+        List<DefinedName> resolved = deduped.Values.ToList();
+        string combined = string.Concat(resolved.Select(definition => definition.ToXml(_sheetNames)));
+        const string workbookPath = "xl/workbook.xml";
+        string xml = Encoding.UTF8.GetString(_package.GetPart(workbookPath));
+        foreach (DefinedName definition in resolved)
+            xml = RemoveDefinedNameElement(xml, definition.Name, ScopeIdOf(definition));
+        xml = UpdaterXmlUtils.ElementPattern("definedNames").IsMatch(xml)
+            ? UpdaterXmlUtils.AppendChild(xml, "definedNames", combined)
+            : UpdaterXmlUtils.ReplaceElement(
+                xml,
+                "definedNames",
+                $"<definedNames xmlns=\"{UpdaterXmlUtils.SpreadsheetNamespace}\">{combined}</definedNames>",
+                "calcPr", "oleSize", "customWorkbookViews", "pivotCaches", "smartTagPr",
+                "smartTagTypes", "webPublishing", "fileRecoveryPr", "webPublishObjects", "extLst");
+        var updates = new Dictionary<string, byte[]> { [workbookPath] = Encoding.UTF8.GetBytes(xml) };
+        var removed = new List<string>();
+        RecalculateXlsx(updates, removed);
+        ApplyParts(updates, removed);
+    }
+
+    /// <summary>Removes a defined name; with <paramref name="scope"/>, only the one local to that worksheet.</summary>
+    public void RemoveDefinedName(string name, string? scope = null)
+    {
+        ThrowIfDisposed();
+        RemoveDefinedNames([(name, scope)]);
+    }
+
+    /// <summary>Removes many defined names in one workbook rewrite.</summary>
+    public void RemoveDefinedNames(IEnumerable<(string Name, string? Scope)> names)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(names);
+        List<(string Name, string? Scope)> list = names.ToList();
+        if (list.Count == 0)
+            return;
+        var scopeIds = new List<string?>(list.Count);
+        foreach ((string name, string? scope) in list)
+        {
+            var probe = new DefinedName(name, "0", scope);
+            scopeIds.Add(ScopeIdOf(probe));
+        }
+        const string workbookPath = "xl/workbook.xml";
+        string xml = Encoding.UTF8.GetString(_package.GetPart(workbookPath));
+        string updated = xml;
+        for (int i = 0; i < list.Count; i++)
+            updated = RemoveDefinedNameElement(updated, list[i].Name, scopeIds[i]);
+        if (string.Equals(updated, xml, StringComparison.Ordinal))
+            return;
+        var updates = new Dictionary<string, byte[]> { [workbookPath] = Encoding.UTF8.GetBytes(updated) };
+        var removed = new List<string>();
+        RecalculateXlsx(updates, removed);
+        ApplyParts(updates, removed);
+    }
+
+    private string? ScopeIdOf(DefinedName definition)
+    {
+        if (definition.Scope is not null)
+        {
+            int index = _sheetNames.IndexOf(definition.Scope);
+            if (index < 0)
+                throw new KeyNotFoundException($"Worksheet not found: {definition.Scope}");
+            return index.ToString(CultureInfo.InvariantCulture);
+        }
+        if (definition.LocalSheetId is int localSheetId)
+        {
+            if (localSheetId >= _sheetNames.Count)
+                throw new ArgumentOutOfRangeException(nameof(definition), "localSheetId is out of range.");
+            return localSheetId.ToString(CultureInfo.InvariantCulture);
+        }
+        return null;
+    }
+
+    private static string RemoveDefinedNameElement(string xml, string name, string? scopeId)
+    {
+        string updated = UpdaterXmlUtils.ElementPattern("definedName").Replace(xml, match =>
+        {
+            string? nodeName = GetTagAttribute(match.Value, "name");
+            string? nodeScope = GetTagAttribute(match.Value, "localSheetId");
+            bool matches = string.Equals(nodeName, name, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(nodeScope, scopeId, StringComparison.Ordinal);
+            return matches ? string.Empty : match.Value;
+        });
+        if (!UpdaterXmlUtils.ElementPattern("definedName").IsMatch(updated))
+            updated = UpdaterXmlUtils.ReplaceElement(updated, "definedNames", string.Empty);
+        return updated;
+    }
+
+    private void ApplyParts(Dictionary<string, byte[]> updates, List<string> removed)
+    {
+        foreach (var (path, data) in updates)
+            _package.SetPart(path, data);
+        foreach (string path in removed)
+        {
+            if (_package.Contains(path))
+                _package.RemovePart(path);
+        }
+    }
+
+    /// <summary>
+    /// Sets selected cells' hyperlinks; <c>null</c> removes one, other links
+    /// are kept. Only the link changes: the cell's value and style stay as
+    /// they are. A link whose range starts at a given cell is replaced whole.
+    /// </summary>
+    public void SetHyperlinks(string sheetName, IReadOnlyDictionary<string, Hyperlink?> links)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(links);
+        string sheetPath = ResolveSheetPath(sheetName);
+        var changes = new Dictionary<string, Hyperlink?>(StringComparer.Ordinal);
+        foreach (var (reference, link) in links)
+        {
+            if (link is not null)
+            {
+                XmlTextRules.CheckXmlText(link.Target, "hyperlink target");
+                XmlTextRules.CheckXmlText(link.Text, "hyperlink text");
+                if (link.Tooltip is not null)
+                    XmlTextRules.CheckXmlText(link.Tooltip, "hyperlink tooltip");
+            }
+            changes[CommentParts.NormalizeReference(reference)] = link;
+        }
+        if (changes.Count == 0)
+            return;
+
+        string xml = Encoding.UTF8.GetString(_package.GetPart(sheetPath));
+        string relationshipsPath = CommentPartEditing.RelationshipsPathFor(sheetPath);
+        XDocument relationships = CommentPartEditing.LoadRelationships(_package.TryGetPart(relationshipsPath));
+        XElement relationshipsRoot = relationships.Root!;
+        XNamespace relationshipsNs = relationshipsRoot.Name.Namespace;
+        Match rootMatch = UpdaterXmlUtils.FindStartTag(xml, "worksheet");
+        string prefix = UpdaterXmlUtils.PrefixFromTag(rootMatch);
+
+        var kept = new List<string>();
+        var dropped = new HashSet<string>(StringComparer.Ordinal);
+        Match container = UpdaterXmlUtils.ElementPattern("hyperlinks").Match(xml);
+        if (container.Success)
+        {
+            foreach (Match match in UpdaterXmlUtils.ElementPattern("hyperlink").Matches(container.Value))
+            {
+                string? start = null;
+                string reference = GetTagAttribute(match.Value, "ref") ?? string.Empty;
+                string firstToken = reference.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
+                    .FirstOrDefault() ?? string.Empty;
+                try
+                {
+                    var bounds = A1Reference.ParseRangeBounds(firstToken);
+                    start = UpdaterXmlUtils.ColumnToLetters(bounds.FirstColumn)
+                        + (bounds.FirstRow + 1).ToString(CultureInfo.InvariantCulture);
+                }
+                catch (ArgumentException)
+                {
+                    start = null;
+                }
+                if (start is not null && changes.ContainsKey(start))
+                {
+                    foreach (var (attrName, attrValue) in ParseTagAttributes(match.Value))
+                    {
+                        if (attrName.EndsWith(":id", StringComparison.Ordinal))
+                            dropped.Add(attrValue);
+                    }
+                }
+                else
+                {
+                    kept.Add(match.Value);
+                }
+            }
+        }
+
+        var usedIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (XElement relationship in relationshipsRoot.Elements(relationshipsNs + "Relationship"))
+        {
+            string? id = relationship.Attribute("Id")?.Value;
+            if (id is not null)
+                usedIds.Add(id);
+        }
+
+        var added = new List<string>();
+        int index = 1;
+        foreach (var (reference, link) in changes)
+        {
+            if (link is null)
+                continue;
+            var text = new StringBuilder();
+            text.Append(" ref=\"").Append(EscapeXmlAttributeValue(reference)).Append('"');
+            if (link.IsInternal)
+            {
+                text.Append(" location=\"").Append(EscapeXmlAttributeValue(link.Location!)).Append('"');
+            }
+            else
+            {
+                string rid;
+                do
+                {
+                    rid = $"rId{index}";
+                    index++;
+                }
+                while (usedIds.Contains(rid));
+                usedIds.Add(rid);
+                relationshipsRoot.Add(new XElement(relationshipsNs + "Relationship",
+                    new XAttribute("Id", rid),
+                    new XAttribute("Type", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink"),
+                    new XAttribute("Target", link.Target),
+                    new XAttribute("TargetMode", "External")));
+                text.Append(" xmlns:r=\"").Append(CommentPartEditing.OfficeRelationshipsNamespaceUri)
+                    .Append("\" r:id=\"").Append(rid).Append('"');
+            }
+            string defaultText = link.IsInternal ? link.Location! : link.Target;
+            if (!string.Equals(link.Text, defaultText, StringComparison.Ordinal))
+                text.Append(" display=\"").Append(EscapeXmlAttributeValue(link.Text)).Append('"');
+            if (link.Tooltip is not null)
+                text.Append(" tooltip=\"").Append(EscapeXmlAttributeValue(link.Tooltip)).Append('"');
+            added.Add($"<{prefix}hyperlink{text}/>");
+        }
+
+        List<string> items = [.. kept, .. added];
+        string fragment = items.Count == 0
+            ? string.Empty
+            : $"<{prefix}hyperlinks>{string.Concat(items)}</{prefix}hyperlinks>";
+        string updatedSheet = UpdaterXmlUtils.ReplaceElement(xml, "hyperlinks", fragment, AfterHyperlinks);
+
+        if (dropped.Count > 0)
+        {
+            var stillUsed = new HashSet<string>(StringComparer.Ordinal);
+            foreach (Match match in Regex.Matches(updatedSheet, "[\\w.-]+:id=[\"']([^\"']*)[\"']",
+                RegexOptions.CultureInvariant))
+            {
+                stillUsed.Add(match.Groups[1].Value);
+            }
+            foreach (XElement relationship in relationshipsRoot.Elements(relationshipsNs + "Relationship").ToList())
+            {
+                string? id = relationship.Attribute("Id")?.Value;
+                if (id is not null && dropped.Contains(id) && !stillUsed.Contains(id)
+                    && string.Equals(
+                        relationship.Attribute("Type")?.Value,
+                        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink",
+                        StringComparison.Ordinal))
+                {
+                    relationship.Remove();
+                }
+            }
+        }
+
+        var updates = new Dictionary<string, byte[]> { [sheetPath] = Encoding.UTF8.GetBytes(updatedSheet) };
+        var removedParts = new List<string>();
+        if (relationshipsRoot.HasElements)
+        {
+            updates[relationshipsPath] = UpdaterXmlUtils.SaveXDocument(relationships);
+        }
+        else if (_package.Contains(relationshipsPath))
+        {
+            removedParts.Add(relationshipsPath);
+        }
+        ApplyParts(updates, removedParts);
+    }
+
+    /// <summary>The sheet's classic notes, keyed by cell reference (threaded companions excluded).</summary>
+    public IReadOnlyDictionary<string, Comment> GetComments(string sheetName)
+    {
+        ThrowIfDisposed();
+        string sheetPath = ResolveSheetPath(sheetName);
+        _ = Encoding.UTF8.GetString(_package.GetPart(sheetPath));
+        CommentPartsLayout layout = CommentPartEditing.FindCommentParts(
+            part => _package.TryGetPart(part), sheetPath, legacyRelationshipId: null, anyVml: true);
+        if (!layout.Parts.TryGetValue("comments", out CommentPartInfo? comments))
+            return new Dictionary<string, Comment>();
+        string xml = Encoding.UTF8.GetString(
+            _package.TryGetPart(comments.Part)
+            ?? throw new InvalidDataException("The comments part is missing."));
+        return CommentParts.ParseCommentsXml(xml)
+            .Where(pair => !CommentParts.IsThreadedCompanionAuthor(pair.Value.Author))
+            .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
+    }
+
+    /// <summary>Sets selected classic notes; <c>null</c> removes a note, other notes are kept.</summary>
+    public void SetComments(string sheetName, IReadOnlyDictionary<string, Comment?> comments)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(comments);
+        string sheetPath = ResolveSheetPath(sheetName);
+        string xml = Encoding.UTF8.GetString(_package.GetPart(sheetPath));
+
+        var merges = new List<(int FirstRow, int LastRow, int FirstColumn, int LastColumn)>();
+        foreach (Match match in Regex.Matches(xml, "<(?:[A-Za-z_][A-Za-z0-9_.-]*:)?mergeCell\\b[^>]*>",
+            RegexOptions.CultureInvariant | RegexOptions.Singleline))
+        {
+            string? reference = GetTagAttribute(match.Value, "ref");
+            if (reference is not null)
+            {
+                var bounds = A1Reference.ParseRangeBounds(reference);
+                merges.Add((bounds.FirstRow, bounds.LastRow, bounds.FirstColumn, bounds.LastColumn));
+            }
+        }
+
+        Dictionary<string, Comment?> changes = CommentParts.NormalizeCommentChanges(comments, merges);
+        if (changes.Count == 0)
+            return;
+
+        string relationshipsPath = CommentPartEditing.RelationshipsPathFor(sheetPath);
+        Match? legacyMatch = FindOptionalStartTag(xml, "legacyDrawing");
+        string? legacyRid = null;
+        if (legacyMatch is not null)
+        {
+            foreach (var (attrName, attrValue) in ParseTagAttributes(legacyMatch.Value))
+            {
+                if (attrName.EndsWith(":id", StringComparison.Ordinal))
+                    legacyRid = attrValue;
+            }
+        }
+
+        CommentPartsLayout layout = CommentPartEditing.FindCommentParts(
+            part => _package.TryGetPart(part), sheetPath, legacyRid, anyVml: false);
+
+        HashSet<string> occupied = CommentPartEditing.ThreadedOccupiedReferences(
+            part => _package.TryGetPart(part), sheetPath, layout.Relationships);
+        if (changes.Any(pair => pair.Value is not null && occupied.Contains(pair.Key)))
+            throw new ArgumentException("a classic note cannot replace a threaded comment");
+
+        Dictionary<string, Comment> current = layout.Parts.TryGetValue("comments", out CommentPartInfo? currentInfo)
+            ? CommentParts.ParseCommentsXml(Encoding.UTF8.GetString(
+                _package.TryGetPart(currentInfo.Part)
+                ?? throw new InvalidDataException("The comments part is missing.")))
+            : [];
+        changes = changes
+            .Where(pair => pair.Value is not null || current.ContainsKey(pair.Key))
+            .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
+        if (changes.Count == 0)
+            return;
+
+        CommentPartEditing.EnsureCommentPartsNotShared(
+            part => _package.TryGetPart(part),
+            _sheetNameToPath.Values,
+            sheetPath,
+            layout,
+            "editing comment/VML parts shared by worksheets is unsupported");
+        if (legacyRid is not null && !layout.Parts.ContainsKey("vmlDrawing"))
+            throw new InvalidDataException("unsupported legacy drawing relationship");
+
+        var edit = new NotePartsEdit(sheetPath, layout, _package.PartNames);
+        string commentsPart = edit.Ensure("comments", "xl/comments", "comment", "xml");
+        string vmlPart = edit.Ensure("vmlDrawing", "xl/drawings", "commentsDrawing", "vml");
+
+        string commentsXml = CommentParts.PatchCommentsXml(
+            _package.TryGetPart(commentsPart) is { } existingComments
+                ? Encoding.UTF8.GetString(existingComments)
+                : null,
+            changes);
+        string vmlXml = CommentParts.PatchVmlXml(
+            _package.TryGetPart(vmlPart) is { } existingVml
+                ? Encoding.UTF8.GetString(existingVml)
+                : null,
+            changes);
+        int remaining = CommentParts.ParseCommentsXml(commentsXml).Count;
+        bool hasShapes = CommentParts.VmlHasShapes(vmlXml);
+
+        XDocument types = CommentPartEditing.LoadContentTypes(_package.GetPart("[Content_Types].xml"));
+        bool typesChanged = false;
+        var updates = new Dictionary<string, byte[]>();
+        var removedParts = new List<string>();
+
+        if (remaining > 0)
+        {
+            updates[commentsPart] = Encoding.UTF8.GetBytes(commentsXml);
+            typesChanged |= CommentPartEditing.AddContentTypeOverride(
+                types, commentsPart, CommentPartEditing.CommentsContentType);
+        }
+        else
+        {
+            typesChanged |= edit.Drop(commentsPart, "comments", types, updates, removedParts);
+        }
+
+        if (hasShapes)
+        {
+            updates[vmlPart] = Encoding.UTF8.GetBytes(vmlXml);
+            if (!CommentPartEditing.HasContentTypeOverride(types, vmlPart)
+                && !CommentPartEditing.HasDefaultForExtension(types, "vml"))
+            {
+                typesChanged |= CommentPartEditing.AddContentTypeOverride(
+                    types, vmlPart, CommentPartEditing.VmlContentType);
+            }
+            if (legacyRid is null)
+            {
+                string legacyDrawingRid = EscapeXmlAttributeValue(layout.Parts["vmlDrawing"].RelationshipId);
+                string fragment = $"<legacyDrawing xmlns=\"{UpdaterXmlUtils.SpreadsheetNamespace}\""
+                    + $" xmlns:r=\"{CommentPartEditing.OfficeRelationshipsNamespaceUri}\""
+                    + $" r:id=\"{legacyDrawingRid}\"/>";
+                xml = UpdaterXmlUtils.ReplaceElement(
+                    xml, "legacyDrawing", fragment,
+                    "legacyDrawingHF", "picture", "oleObjects", "controls", "webPublishItems", "tableParts", "extLst");
+            }
+        }
+        else
+        {
+            typesChanged |= edit.Drop(vmlPart, "vmlDrawing", types, updates, removedParts);
+            xml = UpdaterXmlUtils.ReplaceElement(xml, "legacyDrawing", string.Empty);
+        }
+
+        updates[sheetPath] = Encoding.UTF8.GetBytes(xml);
+        if (layout.Relationships.Root!.HasElements)
+        {
+            updates[relationshipsPath] = UpdaterXmlUtils.SaveXDocument(layout.Relationships);
+        }
+        else if (_package.Contains(relationshipsPath))
+        {
+            removedParts.Add(relationshipsPath);
+        }
+        if (typesChanged)
+            updates["[Content_Types].xml"] = UpdaterXmlUtils.SaveXDocument(types);
+        ApplyParts(updates, removedParts);
+    }
+
     private void RecalculateXlsx(Dictionary<string, byte[]> updates, List<string> removed)
     {
         const string workbookPath = "xl/workbook.xml";

@@ -1675,7 +1675,7 @@ namespace SpreadSheetTasks
             WriteString(link.Text, column, bolded: false, styleOverride: styleXf);
         }
 
-        private static byte[] BuildHLinkPayload(int row, int column, Hyperlink link, string? rid)
+        internal static byte[] BuildHLinkPayload(int row, int column, Hyperlink link, string? rid)
         {
             string relationship;
             string location;

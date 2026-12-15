@@ -102,9 +102,22 @@ public sealed class XlsbUpdater : IDisposable
     {
         ThrowIfDisposed();
         ArgumentNullException.ThrowIfNull(definition);
+        SetDefinedNames([definition]);
+    }
+
+    /// <summary>Adds many defined names in one workbook rewrite.</summary>
+    public void SetDefinedNames(IEnumerable<DefinedName> definitions)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(definitions);
+        List<DefinedName> list = definitions.ToList();
+        if (list.Any(definition => definition is null))
+            throw new ArgumentException("Defined name definitions cannot contain null entries.", nameof(definitions));
+        if (list.Count == 0)
+            return;
         XlsbFormulaContext context = CreateFormulaContext();
-        DefinedName resolved = context.ResolveDefinition(definition);
-        context.SetName(resolved);
+        foreach (DefinedName definition in list)
+            context.SetName(context.ResolveDefinition(definition));
         ApplyWorkbookContext(context);
     }
 
@@ -115,13 +128,431 @@ public sealed class XlsbUpdater : IDisposable
     public void RemoveDefinedName(string name, string? scope = null)
     {
         ThrowIfDisposed();
-        _ = new DefinedName(name, "0", scope);
-        if (scope is not null && !_sheetNames.Contains(scope))
-            throw new KeyNotFoundException($"Worksheet not found: {scope}");
+        RemoveDefinedNames([(name, scope)]);
+    }
+
+    /// <summary>Removes many defined names in one workbook rewrite.</summary>
+    public void RemoveDefinedNames(IEnumerable<(string Name, string? Scope)> names)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(names);
+        List<(string Name, string? Scope)> list = names.ToList();
+        if (list.Count == 0)
+            return;
+        foreach ((string name, string? scope) in list)
+        {
+            _ = new DefinedName(name, "0", scope);
+            if (scope is not null && !_sheetNames.Contains(scope))
+                throw new KeyNotFoundException($"Worksheet not found: {scope}");
+        }
         XlsbFormulaContext context = CreateFormulaContext();
-        if (!context.RemoveName(name, scope))
+        bool changed = false;
+        foreach ((string name, string? scope) in list)
+        {
+            if (context.RemoveName(name, scope))
+                changed = true;
+        }
+        if (!changed)
             return;
         ApplyWorkbookContext(context);
+    }
+
+    private string ResolveBinSheetPath(string sheetName)
+    {
+        ArgumentNullException.ThrowIfNull(sheetName);
+        ArgumentException.ThrowIfNullOrWhiteSpace(sheetName);
+        if (!_sheetNameToPath.TryGetValue(sheetName, out string? sheetPath))
+            throw new KeyNotFoundException($"XlsbUpdater: worksheet '{sheetName}' was not found.");
+        return sheetPath;
+    }
+
+    private static readonly int[] AfterHyperlinkRecords =
+        [0x1DD, 0x1DC, 0x1DE, 0x1DF, 0x188, 0x18A, 0x226, 0x227, 0x294, 0x82];
+
+    /// <summary>Replaces the worksheet's merged ranges; an empty sequence clears them.</summary>
+    public void SetMergedCells(string sheetName, IEnumerable<string> ranges)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(ranges);
+        var rangeList = ranges.ToList();
+        if (rangeList.Any(range => range is null))
+            throw new ArgumentException("Merged ranges cannot contain null entries.", nameof(ranges));
+        string[] refs = A1Reference.NormalizeMergeRanges(rangeList);
+        string sheetPath = ResolveBinSheetPath(sheetName);
+        byte[] data = _package.GetPart(sheetPath);
+        byte[] block = Array.Empty<byte>();
+        if (refs.Length > 0)
+        {
+            using var output = new MemoryStream();
+            byte[] countPayload = new byte[4];
+            BinaryPrimitives.WriteUInt32LittleEndian(countPayload, (uint)refs.Length);
+            TableRules.WriteBrtRecord(output, 0xB1, countPayload);
+            foreach (string reference in refs)
+            {
+                var bounds = A1Reference.ParseRangeBounds(reference);
+                byte[] payload = new byte[16];
+                BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(0, 4), (uint)bounds.FirstRow);
+                BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(4, 4), (uint)bounds.LastRow);
+                BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(8, 4), (uint)bounds.FirstColumn);
+                BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(12, 4), (uint)bounds.LastColumn);
+                TableRules.WriteBrtRecord(output, 0xB0, payload);
+            }
+            TableRules.WriteBrtRecord(output, 0xB2, Array.Empty<byte>());
+            block = output.ToArray();
+        }
+        bool hasMerges = XlsbFormulaContext.ReadRecords(data)
+            .Any(record => record.Id is 0xB0 or 0xB1 or 0xB2);
+        if (block.Length == 0 && !hasMerges)
+            return;
+        int[] before = [0x1CD, 0x23D, 0x1EE, .. AfterHyperlinkRecords];
+        byte[] updated = XlsbFormulaContext.ReplaceRecords(data, [0xB0, 0xB1, 0xB2], block, before);
+        _package.SetPart(sheetPath, updated);
+    }
+
+    /// <summary>Sets or replaces the worksheet's protection.</summary>
+    public void SetSheetProtection(string sheetName, SheetProtection protection)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(protection);
+        string sheetPath = ResolveBinSheetPath(sheetName);
+        byte[] data = _package.GetPart(sheetPath);
+        byte[] record = ProtectionBinary.BuildSheetProtectionRecord(protection);
+        byte[] updated = XlsbFormulaContext.ReplaceRecords(
+            data,
+            [(int)ProtectionBinary.SheetProtectionRecordId, 0x2A6],
+            record,
+            [0xA1, 0xB1, 0x1CD, 0x1EE, 0x1DC, 0x226, 0x227, 0x294, 0x82]);
+        _package.SetPart(sheetPath, updated);
+    }
+
+    /// <summary>Sets or replaces the workbook's structure protection.</summary>
+    public void SetWorkbookProtection(WorkbookProtection protection)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(protection);
+        byte[] data = _package.GetPart("xl/workbook.bin");
+        byte[] record = ProtectionBinary.BuildWorkbookProtectionRecord(protection);
+        byte[] updated = XlsbFormulaContext.ReplaceRecords(
+            data, [(int)ProtectionBinary.WorkbookProtectionRecordId, 0x2A5], record, [0x87, 0x8F]);
+        _package.SetPart("xl/workbook.bin", updated);
+    }
+
+    /// <summary>Replaces the worksheet's data validation rules; an empty sequence clears them.</summary>
+    public void SetDataValidations(string sheetName, IEnumerable<DataValidation> rules)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(rules);
+        DataValidation[] ruleArray = rules.ToArray();
+        if (ruleArray.Any(rule => rule is null))
+            throw new ArgumentException("Data validation rules cannot contain null entries.", nameof(rules));
+        string sheetPath = ResolveBinSheetPath(sheetName);
+        byte[] data = _package.GetPart(sheetPath);
+        int[] targets = [0x23D, 0x40, 0x23E];
+        if (ruleArray.Length == 0
+            && !XlsbFormulaContext.ReadRecords(data).Any(record => targets.Contains(record.Id)))
+        {
+            return;
+        }
+        byte[] originalWorkbook = _package.GetPart("xl/workbook.bin");
+        XlsbFormulaContext context = CreateFormulaContext();
+        byte[] block = DataValidationBinary.BuildValidationsBin(ruleArray, context);
+        int[] before = [0x1EE, .. AfterHyperlinkRecords];
+        var updates = new Dictionary<string, byte[]>
+        {
+            [sheetPath] = XlsbFormulaContext.ReplaceRecords(data, targets, block, before),
+            ["xl/workbook.bin"] = context.WriteWorkbook(originalWorkbook),
+        };
+        ApplyParts(updates, []);
+    }
+
+    /// <summary>
+    /// Sets selected cells' hyperlinks; <c>null</c> removes one, other links
+    /// are kept. Only the link changes: the cell's value and style stay as
+    /// they are. A link whose range starts at a given cell is replaced whole.
+    /// </summary>
+    public void SetHyperlinks(string sheetName, IReadOnlyDictionary<string, Hyperlink?> links)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(links);
+        string sheetPath = ResolveBinSheetPath(sheetName);
+        var changes = new Dictionary<string, Hyperlink?>(StringComparer.Ordinal);
+        foreach (var (reference, link) in links)
+        {
+            if (link is not null)
+            {
+                XmlTextRules.CheckXmlText(link.Target, "hyperlink target");
+                XmlTextRules.CheckXmlText(link.Text, "hyperlink text");
+                if (link.Tooltip is not null)
+                    XmlTextRules.CheckXmlText(link.Tooltip, "hyperlink tooltip");
+            }
+            changes[CommentParts.NormalizeReference(reference)] = link;
+        }
+        if (changes.Count == 0)
+            return;
+
+        byte[] data = _package.GetPart(sheetPath);
+        var kept = new List<(int Row, int Column, byte[] Payload)>();
+        var dropped = new HashSet<string>(StringComparer.Ordinal);
+        var used = new HashSet<string>(StringComparer.Ordinal);
+        bool hadLinks = false;
+        foreach (var record in XlsbFormulaContext.ReadRecords(data))
+        {
+            if (record.Id != 0x1EE)
+                continue;
+            hadLinks = true;
+            int length = record.DataEnd - record.DataStart;
+            if (length < 16)
+                throw new InvalidFileException("XLSB hyperlink record is cut short");
+            int firstRow = (int)BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(record.DataStart, 4));
+            int firstColumn = (int)BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(record.DataStart + 8, 4));
+            string relationship = length >= 20
+                ? XlsbFormulaContext.ReadWideString(data, record.DataStart + 16, out _) ?? string.Empty
+                : string.Empty;
+            string reference = UpdaterXmlUtils.ColumnToLetters(firstColumn)
+                + (firstRow + 1).ToString(CultureInfo.InvariantCulture);
+            if (changes.ContainsKey(reference))
+            {
+                dropped.Add(relationship);
+            }
+            else
+            {
+                used.Add(relationship);
+                kept.Add((firstRow, firstColumn, data[record.DataStart..record.DataEnd]));
+            }
+        }
+
+        var entries = new List<(int Row, int Column, Hyperlink Link)>();
+        foreach (var (reference, link) in changes)
+        {
+            if (link is null)
+                continue;
+            var bounds = A1Reference.ParseRangeBounds(reference);
+            entries.Add((bounds.FirstRow, bounds.FirstColumn, link));
+        }
+        if (entries.Count == 0 && dropped.Count == 0)
+            return;
+
+        string relationshipsPath = CommentPartEditing.RelationshipsPathFor(sheetPath);
+        bool hasRelationships = _package.Contains(relationshipsPath);
+        XDocument relationships = CommentPartEditing.LoadRelationships(_package.TryGetPart(relationshipsPath));
+        XElement relationshipsRoot = relationships.Root!;
+        XNamespace relationshipsNs = relationshipsRoot.Name.Namespace;
+        const string hyperlinkType = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink";
+        var byTarget = new Dictionary<string, string>(StringComparer.Ordinal);
+        var taken = new HashSet<string>(StringComparer.Ordinal);
+        foreach (XElement relationship in relationshipsRoot.Elements(relationshipsNs + "Relationship"))
+        {
+            string? id = relationship.Attribute("Id")?.Value;
+            if (id is not null)
+                taken.Add(id);
+            string? target = relationship.Attribute("Target")?.Value;
+            if (target is not null
+                && string.Equals(relationship.Attribute("Type")?.Value, hyperlinkType, StringComparison.Ordinal)
+                && string.Equals(relationship.Attribute("TargetMode")?.Value, "External", StringComparison.Ordinal)
+                && id is not null)
+            {
+                byTarget[target] = id;
+            }
+        }
+
+        bool relationshipsChanged = false;
+        var block = new List<(int Row, int Column, byte[] Payload)>(kept);
+        int number = 1;
+        foreach ((int row, int column, Hyperlink link) in entries)
+        {
+            string? rid = null;
+            if (!link.IsInternal)
+            {
+                if (!byTarget.TryGetValue(link.Target, out rid))
+                {
+                    do
+                    {
+                        rid = $"rId{number}";
+                        number++;
+                    }
+                    while (taken.Contains(rid));
+                    taken.Add(rid);
+                    relationshipsRoot.Add(new XElement(relationshipsNs + "Relationship",
+                        new XAttribute("Id", rid),
+                        new XAttribute("Type", hyperlinkType),
+                        new XAttribute("Target", link.Target),
+                        new XAttribute("TargetMode", "External")));
+                    byTarget[link.Target] = rid;
+                    relationshipsChanged = true;
+                }
+                used.Add(rid);
+            }
+            block.Add((row, column, XlsbWriter.BuildHLinkPayload(row, column, link, rid)));
+        }
+        foreach (XElement relationship in relationshipsRoot.Elements(relationshipsNs + "Relationship").ToList())
+        {
+            string? id = relationship.Attribute("Id")?.Value;
+            if (id is not null && dropped.Contains(id) && !used.Contains(id)
+                && string.Equals(relationship.Attribute("Type")?.Value, hyperlinkType, StringComparison.Ordinal))
+            {
+                relationship.Remove();
+                relationshipsChanged = true;
+            }
+        }
+        block.Sort((left, right) => left.Row != right.Row
+            ? left.Row.CompareTo(right.Row)
+            : left.Column.CompareTo(right.Column));
+
+        using var blockStream = new MemoryStream();
+        foreach ((_, _, byte[] payload) in block)
+            TableRules.WriteBrtRecord(blockStream, 0x1EE, payload);
+        byte[] updated = XlsbFormulaContext.ReplaceRecords(
+            data, hadLinks ? [0x1EE] : [], blockStream.ToArray(), AfterHyperlinkRecords);
+
+        var updates = new Dictionary<string, byte[]> { [sheetPath] = updated };
+        var removedParts = new List<string>();
+        if (relationshipsChanged && !relationshipsRoot.HasElements)
+        {
+            if (hasRelationships)
+                removedParts.Add(relationshipsPath);
+        }
+        else if (relationshipsChanged)
+        {
+            updates[relationshipsPath] = UpdaterXmlUtils.SaveXDocument(relationships);
+        }
+        ApplyParts(updates, removedParts);
+    }
+
+    /// <summary>The sheet's classic notes, keyed by cell reference (threaded companions excluded).</summary>
+    public IReadOnlyDictionary<string, Comment> GetComments(string sheetName)
+    {
+        ThrowIfDisposed();
+        string sheetPath = ResolveBinSheetPath(sheetName);
+        _ = _package.GetPart(sheetPath);
+        CommentPartsLayout layout = CommentPartEditing.FindCommentParts(
+            part => _package.TryGetPart(part), sheetPath, legacyRelationshipId: null, anyVml: true);
+        if (!layout.Parts.TryGetValue("comments", out CommentPartInfo? comments))
+            return new Dictionary<string, Comment>();
+        byte[] bytes = _package.TryGetPart(comments.Part)
+            ?? throw new InvalidDataException("The comments part is missing.");
+        return CommentParts.ParseXlsbComments(bytes)
+            .Where(entry => !CommentParts.IsThreadedCompanionAuthor(entry.Comment.Author))
+            .ToDictionary(entry => entry.Reference, entry => entry.Comment, StringComparer.Ordinal);
+    }
+
+    /// <summary>Adds or replaces notes on a sheet, keyed by cell reference; <c>null</c> removes one.</summary>
+    public void SetComments(string sheetName, IReadOnlyDictionary<string, Comment?> comments)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(comments);
+        string sheetPath = ResolveBinSheetPath(sheetName);
+        byte[] data = _package.GetPart(sheetPath);
+        var scan = ScanBinSheet(data);
+        Dictionary<string, Comment?> changes = CommentParts.NormalizeCommentChanges(comments, scan.Merges);
+        if (changes.Count == 0)
+            return;
+
+        var legacy = new List<string>();
+        foreach (var record in XlsbFormulaContext.ReadRecords(data))
+        {
+            if (record.Id == 0x227)
+                legacy.Add(XlsbFormulaContext.ReadWideString(data, record.DataStart, out _) ?? string.Empty);
+        }
+        if (legacy.Count > 1)
+            throw new InvalidDataException("unsupported legacy drawing relationship");
+
+        CommentPartsLayout layout = CommentPartEditing.FindCommentParts(
+            part => _package.TryGetPart(part), sheetPath, legacy.Count > 0 ? legacy[0] : null, anyVml: false);
+
+        HashSet<string> occupied = CommentPartEditing.ThreadedOccupiedReferences(
+            part => _package.TryGetPart(part), sheetPath, layout.Relationships);
+        if (changes.Any(pair => pair.Value is not null && occupied.Contains(pair.Key)))
+            throw new ArgumentException("a classic note cannot replace a threaded comment");
+
+        var currentReferences = new HashSet<string>(StringComparer.Ordinal);
+        if (layout.Parts.TryGetValue("comments", out CommentPartInfo? currentInfo))
+        {
+            byte[] currentBytes = _package.TryGetPart(currentInfo.Part)
+                ?? throw new InvalidDataException("The comments part is missing.");
+            foreach (SheetComment entry in CommentParts.ParseXlsbComments(currentBytes))
+                currentReferences.Add(entry.Reference);
+        }
+        changes = changes
+            .Where(pair => pair.Value is not null || currentReferences.Contains(pair.Key))
+            .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
+        if (changes.Count == 0)
+            return;
+
+        CommentPartEditing.EnsureCommentPartsNotShared(
+            part => _package.TryGetPart(part),
+            _sheetNameToPath.Values,
+            sheetPath,
+            layout,
+            "comment/VML parts shared by sheets cannot be edited");
+        if (legacy.Count > 0 && !layout.Parts.ContainsKey("vmlDrawing"))
+            throw new InvalidDataException("unsupported legacy drawing relationship");
+
+        var edit = new NotePartsEdit(sheetPath, layout, _package.PartNames);
+        string commentsPart = edit.Ensure("comments", "xl/comments", "comment", "bin");
+        string vmlPart = edit.Ensure("vmlDrawing", "xl/drawings", "commentsDrawing", "vml");
+
+        byte[] noteData = CommentParts.BuildXlsbCommentsBinChanges(
+            commentsPart, _package.TryGetPart(commentsPart), changes);
+        string drawing = CommentParts.PatchVmlXml(
+            _package.TryGetPart(vmlPart) is { } existingVml ? Encoding.UTF8.GetString(existingVml) : null,
+            changes);
+        int remaining = CommentParts.ParseXlsbComments(noteData).Count;
+        bool hasShapes = CommentParts.VmlHasShapes(drawing);
+
+        XDocument types = CommentPartEditing.LoadContentTypes(_package.GetPart("[Content_Types].xml"));
+        bool typesChanged = false;
+        var updates = new Dictionary<string, byte[]>
+        {
+            [commentsPart] = noteData,
+            [vmlPart] = Encoding.UTF8.GetBytes(drawing),
+        };
+        var removedParts = new List<string>();
+
+        if (remaining > 0)
+        {
+            typesChanged |= CommentPartEditing.AddContentTypeOverride(
+                types, commentsPart, CommentPartEditing.XlsbCommentsContentType);
+        }
+        else
+        {
+            typesChanged |= edit.Drop(commentsPart, "comments", types, updates, removedParts);
+        }
+
+        if (hasShapes)
+        {
+            if (!CommentPartEditing.HasContentTypeOverride(types, vmlPart)
+                && !CommentPartEditing.HasDefaultForExtension(types, "vml"))
+            {
+                typesChanged |= CommentPartEditing.AddContentTypeOverride(
+                    types, vmlPart, CommentPartEditing.VmlContentType);
+            }
+            if (legacy.Count == 0)
+            {
+                byte[] legacyRecord = CommentParts.BuildXlsbLegacyDrawingRecord(
+                    layout.Parts["vmlDrawing"].RelationshipId);
+                data = XlsbFormulaContext.ReplaceRecords(
+                    data, [0x227], legacyRecord, [0x228, 0x229, 0x27F, 0x294, 0x82]);
+            }
+        }
+        else
+        {
+            typesChanged |= edit.Drop(vmlPart, "vmlDrawing", types, updates, removedParts);
+            data = XlsbFormulaContext.ReplaceRecords(data, [0x227], Array.Empty<byte>(), [0x82]);
+        }
+
+        updates[sheetPath] = data;
+        if (layout.Relationships.Root!.HasElements)
+        {
+            updates[CommentPartEditing.RelationshipsPathFor(sheetPath)] =
+                UpdaterXmlUtils.SaveXDocument(layout.Relationships);
+        }
+        else if (_package.Contains(CommentPartEditing.RelationshipsPathFor(sheetPath)))
+        {
+            removedParts.Add(CommentPartEditing.RelationshipsPathFor(sheetPath));
+        }
+        if (typesChanged)
+            updates["[Content_Types].xml"] = UpdaterXmlUtils.SaveXDocument(types);
+        ApplyParts(updates, removedParts);
     }
 
     /// <summary>

@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Xml;
+using System.Xml.Linq;
 
 namespace SpreadSheetTasks;
 
@@ -302,6 +303,90 @@ internal static class UpdaterXmlUtils
     internal static string PrefixFromTag(Match match)
     {
         return match.Groups["prefix"].Value;
+    }
+
+    /// <summary>Matches one whole element (self-closing or with content), any namespace prefix.</summary>
+    internal static Regex ElementPattern(string tag)
+    {
+        // The closing tag must repeat the opening prefix when there is one;
+        // an unmatched prefix group backreferences as empty in .NET regex.
+        return new Regex(
+            $"<(?<prefix>[A-Za-z_][\\w.-]*:)?{Regex.Escape(tag)}\\b[^>]*?"
+            + $"(?:/>|>.*?</(?:\\k<prefix>)?{Regex.Escape(tag)}\\s*>)",
+            RegexOptions.CultureInvariant | RegexOptions.Singleline);
+    }
+
+    /// <summary>
+    /// Replaces a top-level element, preserving all other XML bytes; when the
+    /// element is absent and <paramref name="fragment"/> is non-empty, the
+    /// fragment is inserted before the first of <paramref name="before"/>
+    /// present, else before the root's closing tag.
+    /// </summary>
+    internal static string ReplaceElement(string xml, string tag, string fragment, params string[] before)
+    {
+        Match match = ElementPattern(tag).Match(xml);
+        if (match.Success)
+            return xml[..match.Index] + fragment + xml[(match.Index + match.Length)..];
+        if (fragment.Length == 0)
+            return xml;
+        foreach (string successor in before)
+        {
+            match = Regex.Match(xml, $"<(?:[A-Za-z_][A-Za-z0-9_.-]*:)?{Regex.Escape(successor)}\\b",
+                RegexOptions.CultureInvariant);
+            if (match.Success)
+                return xml[..match.Index] + fragment + xml[match.Index..];
+        }
+        var closings = Regex.Matches(xml, "</(?:[A-Za-z_][A-Za-z0-9_.-]*:)?[\\w.-]+\\s*>",
+            RegexOptions.CultureInvariant);
+        if (closings.Count == 0)
+        {
+            match = Regex.Match(xml, "<([\\w:.-]+)\\b([^>]*)/>", RegexOptions.CultureInvariant);
+            if (!match.Success)
+                throw new InvalidDataException("XML root element was not found.");
+            return xml[..match.Index]
+                + $"<{match.Groups[1].Value}{match.Groups[2].Value}>" + fragment + $"</{match.Groups[1].Value}>"
+                + xml[(match.Index + match.Length)..];
+        }
+        Match last = closings[^1];
+        return xml[..last.Index] + fragment + xml[last.Index..];
+    }
+
+    /// <summary>Appends <paramref name="fragment"/> as the last child of the named container element.</summary>
+    internal static string AppendChild(string xml, string container, string fragment)
+    {
+        Match match = ElementPattern(container).Match(xml);
+        if (!match.Success)
+            throw new InvalidDataException($"XML element '{container}' was not found.");
+        string body = match.Value;
+        if (body.EndsWith("/>", StringComparison.Ordinal))
+        {
+            Match nameMatch = Regex.Match(body, "<([\\w:.-]+)", RegexOptions.CultureInvariant);
+            if (!nameMatch.Success)
+                throw new InvalidDataException($"XML element '{container}' has no name.");
+            string name = nameMatch.Groups[1].Value;
+            body = body[..^2] + ">" + fragment + $"</{name}>";
+        }
+        else
+        {
+            int pos = body.LastIndexOf("</", StringComparison.Ordinal);
+            body = body[..pos] + fragment + body[pos..];
+        }
+        return xml[..match.Index] + body + xml[(match.Index + match.Length)..];
+    }
+
+    internal static byte[] SaveXDocument(XDocument document)
+    {
+        var settings = new XmlWriterSettings
+        {
+            Encoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false),
+            OmitXmlDeclaration = false,
+            Indent = false,
+            NewLineHandling = NewLineHandling.None
+        };
+        using var stream = new MemoryStream();
+        using (var writer = XmlWriter.Create(stream, settings))
+            document.Save(writer);
+        return stream.ToArray();
     }
 
     internal static string FindClosingTag(string xml, string localName, string prefix, int startAt)

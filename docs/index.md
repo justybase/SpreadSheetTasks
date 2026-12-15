@@ -1426,9 +1426,14 @@ workbook's existing defined names, external-sheet references and tables, and
 the workbook's name/external records are rewritten with a recalculation
 request (the calculation chain is dropped). A formula referencing an undefined
 name or unknown worksheet fails the replacement without changing the package.
-`XlsbUpdater` also exposes defined-name CRUD over the existing workbook —
-`GetDefinedNames()`, `SetDefinedName(...)` and `RemoveDefinedName(name, scope)`
-— where removal tombstones the name slot so stored formula indexes stay valid.
+Both updaters expose defined-name CRUD over the existing workbook —
+`GetDefinedNames()`, `SetDefinedName(...)`/`SetDefinedNames(...)` and
+`RemoveDefinedName(name, scope)`/`RemoveDefinedNames(...)`. On XLSB, removal
+tombstones the name slot so stored formula indexes stay valid; on XLSX the
+names are edited in `workbook.xml` directly and recalculation is requested on
+load. Both updaters also set protection with
+`SetSheetProtection(sheet, protection)` and
+`SetWorkbookProtection(protection)`.
 
 Both updaters also offer sparse point edits through
 `UpdateCells(sheet, cells, styles)`:
@@ -1447,6 +1452,30 @@ order, and edits into merged ranges (other than the top-left cell) or into
 array/shared/data-table formula groups are refused before anything is staged.
 A failed edit leaves the package unchanged; editing or writing formulas
 requests recalculation on load (and drops the calculation chain).
+
+Both updaters also patch sheet features in place, mirroring xlspy:
+
+```csharp
+updater.SetMergedCells("Data", ["A3:B3"]); // replaces the list; [] clears
+updater.SetDataValidations("Data", [new DataValidation("whole", "A1:A2", 1, 10)]);
+updater.SetHyperlinks("Data", new Dictionary<string, Hyperlink?>
+{
+    ["B1"] = new Hyperlink("https://example.com/report", tooltip: "tip"),
+    ["A2"] = null, // removes that cell's link; other links are kept
+});
+updater.SetComments("Data", new Dictionary<string, Comment?>
+{
+    ["A1"] = new Comment("first", "Jan"),
+    ["B2"] = null, // removes that note; untouched notes and shapes are preserved
+});
+var notes = updater.GetComments("Data"); // classic notes, keyed by cell reference
+```
+
+Hyperlink and comment edits touch only the targeted cells' links/notes
+(relationships no longer used are dropped; a comment edit that leaves no
+notes removes the comments/VML parts and the legacy-drawing link). Comments
+on merged cells must use the top-left cell, and a classic note cannot replace
+a threaded comment's cell.
 
 When a pivot cache uses the replaced worksheet as its source, the updater also
 changes the source range and record count and marks the cache and dependent
