@@ -1408,6 +1408,16 @@ row 1. Trailing completely empty rows are omitted, while empty rows in the
 middle are retained. Existing column styles are reused where possible;
 `ReplaceSheetDataStyleFallback.General` selects the workbook's General style.
 
+With `XlsbUpdater`, replacement rows may also contain `Formula` and
+`ArrayFormula` values: they are compiled with the BIFF12 compiler against the
+workbook's existing defined names, external-sheet references and tables, and
+the workbook's name/external records are rewritten with a recalculation
+request (the calculation chain is dropped). A formula referencing an undefined
+name or unknown worksheet fails the replacement without changing the package.
+`XlsbUpdater` also exposes defined-name CRUD over the existing workbook —
+`GetDefinedNames()`, `SetDefinedName(...)` and `RemoveDefinedName(name, scope)`
+— where removal tombstones the name slot so stored formula indexes stay valid.
+
 When a pivot cache uses the replaced worksheet as its source, the updater also
 changes the source range and record count and marks the cache and dependent
 pivot table for refresh on opening in Excel. It does not require Excel or COM

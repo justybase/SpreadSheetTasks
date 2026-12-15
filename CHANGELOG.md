@@ -8,6 +8,16 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Formulas and defined-name CRUD in the XLSB updater (`XlsbUpdater`): replacement
+  rows may contain scalar and legacy array `Formula` values, compiled against a
+  BIFF12 formula context seeded from the existing workbook (defined names,
+  externals, table catalog); the workbook's name/external records are then
+  rewritten with a recalculation request and calc-chain invalidation, and
+  failures (undefined names, unknown worksheets, unsupported functions) leave
+  the package unchanged. `GetDefinedNames`/`SetDefinedName`/`RemoveDefinedName`
+  edit an existing workbook's names (tombstone deletes keep formula indexes
+  stable), with existing names decoded from their `BrtName` payloads. Verified
+  record-for-record against xlspy's updater and with Excel COM recalculation.
 - Formulas, defined names and custom table totals in the XLSB writer (Faza 3):
   a BIFF12 formula compiler ported from xlspy compiles scalar and legacy array
   formulas (including `IF`/`IFERROR`/`CHOOSE` jumps, volatile functions, string/

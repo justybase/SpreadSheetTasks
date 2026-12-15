@@ -197,6 +197,18 @@ internal sealed class UpdaterPackage : IDisposable
         _lookup[name] = part;
     }
 
+    internal void RemovePart(string name)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(name);
+        if (_lookup.TryGetValue(name, out var part))
+        {
+            _parts.Remove(part);
+            _lookup.Remove(name);
+            part.Dispose();
+        }
+    }
+
     internal byte[] ToArray()
     {
         ThrowIfDisposed();

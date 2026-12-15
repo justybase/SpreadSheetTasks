@@ -85,11 +85,11 @@ Status levels:
 
 | Feature | XLSX | XLSB | Notes |
 |---|---|---|---|
-| `ReplaceSheetData` (+ pivot-cache retarget, `refreshOnLoad`) | L4 | L4 | Existing behaviour; large inputs staged to disk. |
+| `ReplaceSheetData` (+ pivot-cache retarget, `refreshOnLoad`) | L4 | L4 | Existing behaviour; large inputs staged to disk. XLSB replace also writes scalar/array `Formula` cells through a BIFF12 context seeded from the existing workbook (names, externals, table catalog) and rewrites the workbook name/external records with recalculation invalidation (calc chain dropped); failures leave the package unchanged. |
 | Streaming replace from one-pass rows | L2 | L2 | `IDataReader` path stages internally above 4 096 rows; public `IEnumerable` streaming planned (Faza 3). |
 | `UpdateCells` (sparse edits) | L0 | L0 | Planned (Faza 3). |
 | Set merges / validations / hyperlinks / comments | L0 | L0 | Planned (Faza 3). |
-| Defined names CRUD, protection setters | L0 | L0 | Planned (Faza 3). |
+| Defined names CRUD, protection setters | L0 | L1 | XLSB updater: `GetDefinedNames`/`SetDefinedName`/`RemoveDefinedName` over a seeded BIFF12 formula context (existing names decoded, tombstone deletes, scope resolved at call time, recalculation + calc-chain invalidation on change). XLSX updater CRUD and protection setters planned (Faza 3). |
 | Sheet management (add/remove/rename/reorder/states/active) | L0 | L0 | Planned (Faza 3), incl. reference rewrites and orphan cleanup. |
 | Atomic publish on save | L4 | L4 | Staged temp file + move; failed save leaves the target intact. |
 

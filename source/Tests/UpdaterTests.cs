@@ -404,6 +404,217 @@ public class UpdaterTests
         }
     }
 
+    private static string CreateXlsbBaseWithRate()
+    {
+        string source = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsb");
+        using (var writer = new XlsbWriter(source))
+        {
+            writer.AddSheet("Data");
+            writer.SetDefinedName(new DefinedName("Rate", "Data!$A$1"));
+            writer.WriteSheet(new object?[][] { [10, 20], [5, null] }, headers: false);
+            writer.AddSheet("Lists");
+            writer.WriteSheet(new object?[][] { ["one"], ["two"] }, headers: false);
+            writer.AddSheet("Arr");
+            writer.WriteSheet(new object?[][] { [0] }, headers: false);
+        }
+        return source;
+    }
+
+    private static int CountBiffRecords(string path, string partName, uint soughtId)
+    {
+        byte[] data = ReadPart(path, partName);
+        int count = 0;
+        int position = 0;
+        while (position < data.Length)
+        {
+            uint id = ReadBiffVlq(data, ref position);
+            uint length = ReadBiffVlq(data, ref position);
+            if (id == soughtId)
+                count++;
+            position += checked((int)length);
+        }
+        return count;
+    }
+
+    [Fact]
+    public void XlsbUpdater_ReplaceSheetData_WithFormulasAndArray()
+    {
+        string source = CreateXlsbBaseWithRate();
+        string output = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsb");
+        try
+        {
+            using (var updater = new XlsbUpdater(source))
+            {
+                var seeded = Assert.Single(updater.GetDefinedNames());
+                Assert.Equal("Rate", seeded.Name);
+                Assert.Equal("'Data'!$A$1", seeded.Formula);
+                Assert.Null(seeded.Scope);
+
+                updater.ReplaceSheetData("Data", new object?[][]
+                {
+                    [10, 20],
+                    [new Formula("A1+B1", value: 30), new Formula("Rate*2", value: 20)],
+                    [new Formula("SUM(A1:A2)", value: 35), new Formula("SUM(Lists!A1:A2)", value: 0)],
+                });
+                updater.ReplaceSheetData("Arr", new object?[][]
+                {
+                    [2],
+                    [3],
+                    [new ArrayFormula("A3:B4", "A1:A2*10", value: 20), 20],
+                    [30, 30],
+                });
+                updater.Save(output);
+            }
+
+            using var reader = new XlsxOrXlsbReadOrEdit();
+            reader.Open(output);
+            var dataRows = reader.GetRowsOfSheet("Data").ToList();
+            Assert.Equal(30L, dataRows[1][0]);
+            Assert.Equal(20L, dataRows[1][1]);
+            Assert.Equal(35L, dataRows[2][0]);
+            Assert.Equal(0L, dataRows[2][1]);
+
+            var arrRows = reader.GetRowsOfSheet("Arr").ToList();
+            Assert.Equal(20L, arrRows[2][0]);
+            Assert.Equal(20L, arrRows[2][1]);
+            Assert.Equal(30L, arrRows[3][0]);
+            Assert.Equal(30L, arrRows[3][1]);
+
+            // The workbook asks Excel to recalculate (BrtCalcProp patched).
+            byte[] workbook = ReadPart(output, "xl/workbook.bin");
+            int calcOffset = FindBiffRecordDataOffset(workbook, 0x009D);
+            Assert.Equal(0u, BitConverter.ToUInt32(workbook, calcOffset));
+            Assert.Equal(1u, BitConverter.ToUInt32(workbook, calcOffset + 4));
+            Assert.Equal((ushort)0x7B, BitConverter.ToUInt16(workbook, calcOffset + 24));
+        }
+        finally
+        {
+            DeleteIfExists(source);
+            DeleteIfExists(output);
+        }
+    }
+
+    [Fact]
+    public void XlsbUpdater_DefinedNameCrud_RoundTripsThroughSave()
+    {
+        string source = CreateXlsbBaseWithRate();
+        string output = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsb");
+        try
+        {
+            using (var updater = new XlsbUpdater(source))
+            {
+                Assert.Throws<KeyNotFoundException>(() => updater.RemoveDefinedName("Rate", "Nope"));
+                Assert.Throws<ArgumentException>(() => updater.RemoveDefinedName("A1"));
+
+                updater.SetDefinedName(new DefinedName("Total", "SUM(Data!A1:A2)"));
+                updater.SetDefinedName(new DefinedName("LocalRate", "Data!$B$1", scope: "Data", hidden: true, comment: "local rate"));
+                updater.SetDefinedName(new DefinedName("Rate", "42"));
+
+                var names = updater.GetDefinedNames();
+                Assert.Equal(["Rate", "Total", "LocalRate"], names.Select(name => name.Name).ToArray());
+                Assert.Equal("42", names[0].Formula);
+                Assert.Null(names[0].Scope);
+                Assert.Equal("SUM('Data'!A1:A2)", names[1].Formula);
+                Assert.Equal("Data", names[2].Scope);
+                Assert.Equal(0, names[2].LocalSheetId);
+                Assert.Equal(true, names[2].Hidden);
+                Assert.Equal("local rate", names[2].Comment);
+
+                updater.RemoveDefinedName("Rate");
+                updater.RemoveDefinedName("Missing");
+                Assert.Equal(["Total", "LocalRate"], updater.GetDefinedNames().Select(name => name.Name).ToArray());
+
+                updater.Save(output);
+            }
+
+            // Seeded slot (Rate), Total and LocalRate: three BrtName records,
+            // the first a tombstone keeping name indexes stable.
+            Assert.Equal(3, CountBiffRecords(output, "xl/workbook.bin", 0x27));
+
+            using var reopened = new XlsbUpdater(output);
+            var persisted = reopened.GetDefinedNames();
+            Assert.Equal(["Total", "LocalRate"], persisted.Select(name => name.Name).ToArray());
+            Assert.Equal("SUM('Data'!A1:A2)", persisted[0].Formula);
+            Assert.Equal("Data", persisted[1].Scope);
+            Assert.Equal(0, persisted[1].LocalSheetId);
+            Assert.Equal("local rate", persisted[1].Comment);
+        }
+        finally
+        {
+            DeleteIfExists(source);
+            DeleteIfExists(output);
+        }
+    }
+
+    [Fact]
+    public void XlsbUpdater_FormulaFailures_AreAtomicAndUpdaterStaysUsable()
+    {
+        string source = CreateXlsbBaseWithRate();
+        string output = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsb");
+        try
+        {
+            byte[] originalSheet = ReadPart(source, "xl/worksheets/sheet1.bin");
+            byte[] originalWorkbook = ReadPart(source, "xl/workbook.bin");
+            using (var updater = new XlsbUpdater(source))
+            {
+                Assert.Throws<ArgumentException>(() => updater.ReplaceSheetData("Data",
+                    new object?[][] { [new Formula("Nope*2")] }));
+                Assert.Throws<UnsupportedFeatureException>(() => updater.ReplaceSheetData("Data",
+                    new object?[][] { [new Formula("NoSuchFunc(1)")] }));
+                Assert.Throws<ArgumentException>(() => updater.ReplaceSheetData("Data",
+                    new object?[][] { [1, new ArrayFormula("A2:B2", "A1*2")] }));
+                Assert.Throws<UnsupportedFeatureException>(() => updater.ReplaceSheetData("Data",
+                    new object?[][] { [new DataTableFormula("A1:B2")] }));
+
+                updater.Save(output);
+            }
+            Assert.Equal(originalSheet, ReadPart(output, "xl/worksheets/sheet1.bin"));
+            Assert.Equal(originalWorkbook, ReadPart(output, "xl/workbook.bin"));
+        }
+        finally
+        {
+            DeleteIfExists(source);
+            DeleteIfExists(output);
+        }
+    }
+
+    [Fact]
+    public void XlsbUpdater_StreamedReplace_WithLateFormula()
+    {
+        string source = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsb");
+        string output = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsb");
+        try
+        {
+            using (var writer = new XlsbWriter(source))
+            {
+                writer.AddSheet("Data");
+                writer.WriteSheet(new object?[][] { [0] }, headers: false);
+            }
+
+            var table = new DataTable();
+            table.Columns.Add("Value", typeof(object));
+            for (int i = 0; i < 16400; i++)
+                table.Rows.Add(i == 16399 ? new Formula("A16400*2", value: 32798) : i);
+
+            using (var updater = new XlsbUpdater(source))
+            {
+                updater.ReplaceSheetData("Data", table);
+                updater.Save(output);
+            }
+
+            using var reader = new XlsxOrXlsbReadOrEdit();
+            reader.Open(output);
+            var rows = reader.GetRowsOfSheet("Data").ToList();
+            Assert.Equal(16400, rows.Count);
+            Assert.Equal(32798L, rows[16399][0]);
+        }
+        finally
+        {
+            DeleteIfExists(source);
+            DeleteIfExists(output);
+        }
+    }
+
     private static byte[] ReadPart(string path, string partName)
     {
         using var archive = ZipFile.OpenRead(path);

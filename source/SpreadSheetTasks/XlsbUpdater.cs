@@ -3,6 +3,7 @@ using System.Data;
 using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Xml.Linq;
 
 namespace SpreadSheetTasks;
 
@@ -41,6 +42,11 @@ public sealed class XlsbUpdater : IDisposable
     private Biff12UpdaterUtils.SharedStringsState? _sharedStrings;
     private bool _uses1904DateSystem;
     private bool _disposed;
+    private XlsbFormulaContext? _replaceContext;
+    private string _replaceSheetName = string.Empty;
+    private readonly List<(int FirstRow, int FirstColumn, int LastRow, int LastColumn)> _arrayRanges = [];
+    private readonly HashSet<int> _followerColumnsThisRow = [];
+    private bool _wroteFormula;
 
     /// <summary>Opens an existing XLSB file for in-memory updates.</summary>
     public XlsbUpdater(string inputPath)
@@ -78,6 +84,239 @@ public sealed class XlsbUpdater : IDisposable
     {
         ThrowIfDisposed();
         return _sheetNames.ToArray();
+    }
+
+    /// <summary>The workbook's user defined names (built-in filter/print names excluded).</summary>
+    public IReadOnlyList<DefinedName> GetDefinedNames()
+    {
+        ThrowIfDisposed();
+        return CreateFormulaContext().DefinedNames();
+    }
+
+    /// <summary>
+    /// Adds a global or sheet-scoped defined name, replacing one with the same
+    /// name (ignoring case) and scope. A scope naming a missing worksheet is
+    /// refused immediately, before anything is written.
+    /// </summary>
+    public void SetDefinedName(DefinedName definition)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(definition);
+        XlsbFormulaContext context = CreateFormulaContext();
+        DefinedName resolved = context.ResolveDefinition(definition);
+        context.SetName(resolved);
+        ApplyWorkbookContext(context);
+    }
+
+    /// <summary>
+    /// Removes a defined name; with <paramref name="scope"/>, only the name local
+    /// to that worksheet. Does nothing when no matching name is present.
+    /// </summary>
+    public void RemoveDefinedName(string name, string? scope = null)
+    {
+        ThrowIfDisposed();
+        _ = new DefinedName(name, "0", scope);
+        if (scope is not null && !_sheetNames.Contains(scope))
+            throw new KeyNotFoundException($"Worksheet not found: {scope}");
+        XlsbFormulaContext context = CreateFormulaContext();
+        if (!context.RemoveName(name, scope))
+            return;
+        ApplyWorkbookContext(context);
+    }
+
+    private XlsbFormulaContext CreateFormulaContext()
+    {
+        byte[] workbook = _package.GetPart("xl/workbook.bin");
+        return XlsbFormulaContext.FromWorkbook(
+            workbook,
+            () => _sheetNames.ToArray(),
+            BuildTableCatalog,
+            partName => _package.TryGetPart(partName));
+    }
+
+    private void ApplyWorkbookContext(XlsbFormulaContext context)
+    {
+        byte[] original = _package.GetPart("xl/workbook.bin");
+        byte[] updated = XlsbFormulaContext.PatchRecalculation(context.WriteWorkbook(original));
+        _package.SetPart("xl/workbook.bin", updated);
+        RemoveCalcChainIfPresent();
+    }
+
+    private void RemoveCalcChainIfPresent()
+    {
+        byte[]? relsBytes = _package.TryGetPart("xl/_rels/workbook.bin.rels");
+        if (relsBytes is null)
+            return;
+        XDocument rels;
+        using (var relsStream = new MemoryStream(relsBytes))
+            rels = XDocument.Load(relsStream);
+        XElement root = rels.Root ?? throw new InvalidDataException("The workbook relationships part has no root element.");
+        XNamespace ns = root.Name.Namespace;
+        var calcChainRels = root.Elements(ns + "Relationship")
+            .Where(element => (element.Attribute("Type")?.Value ?? string.Empty)
+                .EndsWith("/calcChain", StringComparison.Ordinal))
+            .ToList();
+        if (calcChainRels.Count == 0)
+            return;
+
+        string? partPath = null;
+        foreach (XElement element in calcChainRels)
+        {
+            string? target = element.Attribute("Target")?.Value;
+            if (target is not null)
+                partPath = ResolveWorkbookTarget(target);
+            element.Remove();
+        }
+        _package.SetPart("xl/_rels/workbook.bin.rels", Encoding.UTF8.GetBytes(rels.ToString()));
+
+        if (partPath is not null)
+        {
+            byte[]? contentTypes = _package.TryGetPart("[Content_Types].xml");
+            if (contentTypes is not null)
+            {
+                using var typesStream = new MemoryStream(contentTypes);
+                XDocument types = XDocument.Load(typesStream);
+                XElement? typesRoot = types.Root;
+                if (typesRoot is not null)
+                {
+                    XNamespace typesNs = typesRoot.Name.Namespace;
+                    var overrides = typesRoot.Elements(typesNs + "Override")
+                        .Where(element => string.Equals(
+                            element.Attribute("PartName")?.Value, "/" + partPath, StringComparison.Ordinal))
+                        .ToList();
+                    if (overrides.Count > 0)
+                    {
+                        foreach (XElement element in overrides)
+                            element.Remove();
+                        _package.SetPart("[Content_Types].xml", Encoding.UTF8.GetBytes(types.ToString()));
+                    }
+                }
+            }
+            if (_package.Contains(partPath))
+                _package.RemovePart(partPath);
+        }
+    }
+
+    private static string ResolveWorkbookTarget(string target)
+    {
+        string joined = target.StartsWith('/') ? target[1..] : "xl/" + target;
+        return NormalizeZipPath(joined);
+    }
+
+    private static string NormalizeZipPath(string path)
+    {
+        var segments = new List<string>();
+        foreach (string segment in path.Replace('\\', '/').Split('/'))
+        {
+            if (segment is "" or ".")
+                continue;
+            if (segment == "..")
+            {
+                if (segments.Count > 0)
+                    segments.RemoveAt(segments.Count - 1);
+                continue;
+            }
+            segments.Add(segment);
+        }
+        return string.Join("/", segments);
+    }
+
+    private IReadOnlyList<XlsbTableInfo> BuildTableCatalog()
+    {
+        var owners = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (title, sheetPath) in _sheetNameToPath)
+        {
+            byte[]? rels = _package.TryGetPart(SheetRelsPath(sheetPath));
+            if (rels is null)
+                continue;
+            foreach (var (_, type, target) in ParseRelationships(rels))
+            {
+                if (type.EndsWith("/table", StringComparison.Ordinal))
+                    owners[ResolveSheetTarget(sheetPath, target)] = title;
+            }
+        }
+
+        var result = new List<XlsbTableInfo>();
+        foreach (string partName in _package.PartNames)
+        {
+            if (!partName.StartsWith("xl/tables/", StringComparison.OrdinalIgnoreCase)
+                || !partName.EndsWith(".bin", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            byte[]? data = _package.TryGetPart(partName);
+            var parsed = data is null ? null : ParseTablePart(data);
+            if (parsed is { } table && table.Name.Length > 0)
+            {
+                result.Add(new XlsbTableInfo(
+                    table.Id,
+                    table.Name,
+                    table.Columns,
+                    owners.TryGetValue(partName, out string? owner) ? owner : null));
+            }
+        }
+        return result;
+    }
+
+    private static string SheetRelsPath(string sheetPath)
+    {
+        int slash = sheetPath.LastIndexOf('/');
+        return slash < 0
+            ? "_rels/" + sheetPath + ".rels"
+            : sheetPath[..slash] + "/_rels/" + sheetPath[(slash + 1)..] + ".rels";
+    }
+
+    private static string ResolveSheetTarget(string sheetPath, string target)
+    {
+        if (target.StartsWith('/'))
+            return NormalizeZipPath(target[1..]);
+        int slash = sheetPath.LastIndexOf('/');
+        string directory = slash < 0 ? string.Empty : sheetPath[..slash];
+        return NormalizeZipPath(directory.Length == 0 ? target : directory + "/" + target);
+    }
+
+    private static List<(string Id, string Type, string Target)> ParseRelationships(byte[] relsBytes)
+    {
+        var result = new List<(string, string, string)>();
+        using var stream = new MemoryStream(relsBytes);
+        XDocument rels = XDocument.Load(stream);
+        foreach (XElement element in rels.Descendants()
+            .Where(node => node.Name.LocalName == "Relationship"))
+        {
+            result.Add((
+                element.Attribute("Id")?.Value ?? string.Empty,
+                element.Attribute("Type")?.Value ?? string.Empty,
+                element.Attribute("Target")?.Value ?? string.Empty));
+        }
+        return result;
+    }
+
+    private static (int Id, string Name, string[] Columns)? ParseTablePart(byte[] data)
+    {
+        int tableId = 0;
+        string? tableName = null;
+        var columns = new List<(int Index, string Name)>();
+        foreach (var record in XlsbFormulaContext.ReadRecords(data))
+        {
+            int length = record.DataEnd - record.DataStart;
+            if (record.Id == 0x157 && length >= 68)
+            {
+                tableId = (int)BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(record.DataStart + 20, 4));
+                tableName = XlsbFormulaContext.ReadWideString(data, record.DataStart + 64, out _);
+            }
+            else if (record.Id == 0x15B && length >= 28)
+            {
+                int index = (int)BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(record.DataStart, 4));
+                _ = XlsbFormulaContext.ReadWideString(data, record.DataStart + 24, out int next);
+                string columnName = next + 4 <= record.DataEnd
+                    ? XlsbFormulaContext.ReadWideString(data, next, out _)
+                    : string.Empty;
+                columns.Add((index, columnName));
+            }
+        }
+        if (tableName is null)
+            return null;
+        return (tableId, tableName, columns.OrderBy(column => column.Index).Select(column => column.Name).ToArray());
     }
 
     /// <summary>
@@ -156,45 +395,94 @@ public sealed class XlsbUpdater : IDisposable
 
         byte[] originalSheet = _package.GetPart(sheetPath);
         EnsureSharedStringsLoaded();
-        if (_sharedStrings is not null)
-            _sharedStrings.TotalCount = (uint)Math.Max(0, (long)_sharedStrings.TotalCount - CountSharedStringReferences(originalSheet));
-
-        Dictionary<int, int> dataStyles = [];
-        Dictionary<int, int> headerStyles = [];
-        int? dateStyle = null;
-        if (options?.StyleFallback != ReplaceSheetDataStyleFallback.General)
+        SharedStringsCheckpoint checkpoint = CaptureSharedStringsCheckpoint();
+        try
         {
-            (dataStyles, headerStyles) = CollectExistingStyles(originalSheet);
-            dateStyle = FindDateStyleIndex();
+            if (_sharedStrings is not null)
+                _sharedStrings.TotalCount = (uint)Math.Max(0, (long)_sharedStrings.TotalCount - CountSharedStringReferences(originalSheet));
+
+            Dictionary<int, int> dataStyles = [];
+            Dictionary<int, int> headerStyles = [];
+            int? dateStyle = null;
+            if (options?.StyleFallback != ReplaceSheetDataStyleFallback.General)
+            {
+                (dataStyles, headerStyles) = CollectExistingStyles(originalSheet);
+                dateStyle = FindDateStyleIndex();
+            }
+
+            BeginReplaceFormulas(sheetName);
+            byte[] replacementRows = BuildRows(data, dataStyles, headerStyles, dateStyle);
+            RowRegion region = FindRowsRegion(originalSheet);
+            int delta = replacementRows.Length - (region.RowsEnd - region.RowsStart);
+            var updatedSheet = new byte[originalSheet.Length + delta];
+
+            Buffer.BlockCopy(originalSheet, 0, updatedSheet, 0, region.RowsStart);
+            Buffer.BlockCopy(replacementRows, 0, updatedSheet, region.RowsStart, replacementRows.Length);
+            Buffer.BlockCopy(originalSheet, region.RowsEnd, updatedSheet, region.RowsStart + replacementRows.Length,
+                originalSheet.Length - region.RowsEnd);
+
+            int totalRows = data.TotalRowCount;
+            int lastRow = totalRows == 0 ? 0 : totalRows - 1;
+            int lastColumn = Math.Max(0, data.LastColumnIndex);
+            if (_arrayRanges.Count > 0)
+            {
+                lastRow = Math.Max(lastRow, _arrayRanges.Max(range => range.LastRow));
+                lastColumn = Math.Max(lastColumn, _arrayRanges.Max(range => range.LastColumn));
+            }
+            foreach (int originalOffset in region.AutoFilterPayloadOffsets)
+            {
+                int offset = originalOffset >= region.RowsEnd ? originalOffset + delta : originalOffset;
+                if (offset < 0 || offset > updatedSheet.Length - 16)
+                    continue;
+                Biff12UpdaterUtils.WriteInt32(updatedSheet, offset + 4, lastRow);
+                Biff12UpdaterUtils.WriteInt32(updatedSheet, offset + 12, lastColumn);
+            }
+
+            PatchDimension(updatedSheet, lastRow, lastColumn);
+
+            byte[]? newWorkbook = null;
+            if (_wroteFormula)
+            {
+                newWorkbook = XlsbFormulaContext.PatchRecalculation(
+                    _replaceContext!.WriteWorkbook(_package.GetPart("xl/workbook.bin")));
+            }
+            _package.SetPart(sheetPath, updatedSheet);
+            if (newWorkbook is not null)
+            {
+                _package.SetPart("xl/workbook.bin", newWorkbook);
+                RemoveCalcChainIfPresent();
+            }
+
+            CommitSharedStrings();
+            PatchPivotCaches(sheetName, lastRow, lastColumn);
         }
-
-        byte[] replacementRows = BuildRows(data, dataStyles, headerStyles, dateStyle);
-        RowRegion region = FindRowsRegion(originalSheet);
-        int delta = replacementRows.Length - (region.RowsEnd - region.RowsStart);
-        var updatedSheet = new byte[originalSheet.Length + delta];
-
-        Buffer.BlockCopy(originalSheet, 0, updatedSheet, 0, region.RowsStart);
-        Buffer.BlockCopy(replacementRows, 0, updatedSheet, region.RowsStart, replacementRows.Length);
-        Buffer.BlockCopy(originalSheet, region.RowsEnd, updatedSheet, region.RowsStart + replacementRows.Length,
-            originalSheet.Length - region.RowsEnd);
-
-        int totalRows = data.TotalRowCount;
-        int lastRow = totalRows == 0 ? 0 : totalRows - 1;
-        int lastColumn = Math.Max(0, data.LastColumnIndex);
-        foreach (int originalOffset in region.AutoFilterPayloadOffsets)
+        catch
         {
-            int offset = originalOffset >= region.RowsEnd ? originalOffset + delta : originalOffset;
-            if (offset < 0 || offset > updatedSheet.Length - 16)
-                continue;
-            Biff12UpdaterUtils.WriteInt32(updatedSheet, offset + 4, lastRow);
-            Biff12UpdaterUtils.WriteInt32(updatedSheet, offset + 12, lastColumn);
+            RestoreSharedStringsCheckpoint(checkpoint);
+            throw;
         }
+        finally
+        {
+            EndReplaceFormulas();
+        }
+    }
 
-        PatchDimension(updatedSheet, lastRow, lastColumn);
-        _package.SetPart(sheetPath, updatedSheet);
+    private void BeginReplaceFormulas(string sheetName)
+    {
+        _replaceContext = CreateFormulaContext();
+        _replaceSheetName = sheetName;
+        _arrayRanges.Clear();
+        _followerColumnsThisRow.Clear();
+        _wroteFormula = false;
+    }
 
-        CommitSharedStrings();
-        PatchPivotCaches(sheetName, lastRow, lastColumn);
+    private void EndReplaceFormulas()
+    {
+        _replaceContext = null;
+        _replaceSheetName = string.Empty;
+        _arrayRanges.Clear();
+        _followerColumnsThisRow.Clear();
+        _wroteFormula = false;
     }
 
     private void ReplaceSheetDataFromReaderCore(string sheetName, IDataReader reader, ReplaceSheetDataOptions? options)
@@ -249,6 +537,7 @@ public sealed class XlsbUpdater : IDisposable
                 dateStyle = FindDateStyleIndex();
             }
 
+            BeginReplaceFormulas(sheetName);
             data = WriteRowsFile(reader, initialRows, options?.Headers, dataStyles, headerStyles, dateStyle, rowsPath);
             RowRegion region = FindRowsRegion(originalSheet);
             PatchDimension(originalSheet, data.TotalRowCount == 0 ? 0 : data.TotalRowCount - 1,
@@ -258,9 +547,21 @@ public sealed class XlsbUpdater : IDisposable
                 region.RowsEnd - region.RowsStart, data.TotalRowCount == 0 ? 0 : data.TotalRowCount - 1,
                 Math.Max(0, data.LastColumnIndex));
 
+            byte[]? newWorkbook = null;
+            if (_wroteFormula)
+            {
+                newWorkbook = XlsbFormulaContext.PatchRecalculation(
+                    _replaceContext!.WriteWorkbook(_package.GetPart("xl/workbook.bin")));
+            }
+
             _package.SetPartFromFile(sheetPath, updatedSheetPath);
             worksheetStaged = true;
             updatedSheetPath = null;
+            if (newWorkbook is not null)
+            {
+                _package.SetPart("xl/workbook.bin", newWorkbook);
+                RemoveCalcChainIfPresent();
+            }
         }
         catch
         {
@@ -273,6 +574,7 @@ public sealed class XlsbUpdater : IDisposable
             DeleteTemporaryFile(rowsPath);
             if (updatedSheetPath is not null)
                 DeleteTemporaryFile(updatedSheetPath);
+            EndReplaceFormulas();
         }
 
         int lastRow = data.TotalRowCount == 0 ? 0 : data.TotalRowCount - 1;
@@ -347,6 +649,18 @@ public sealed class XlsbUpdater : IDisposable
                 row[column] = value == DBNull.Value ? null : value;
             }
             WriteDataRow(row);
+        }
+
+        if (_arrayRanges.Count > 0)
+        {
+            int finalRow = _arrayRanges.Max(range => range.LastRow);
+            for (int extraRow = rowNumber; extraRow <= finalRow; extraRow++)
+            {
+                WriteRow(output, extraRow, Array.Empty<object?>(), Math.Max(0, fieldCount - 1),
+                    dataStyles, dateStyle, isHeader: false);
+                totalRowCount = Math.Max(totalRowCount, extraRow + 1);
+            }
+            lastColumnIndex = Math.Max(lastColumnIndex, _arrayRanges.Max(range => range.LastColumn));
         }
 
         return new StreamedSheetData(dataRowCount, totalRowCount, lastColumnIndex);
@@ -706,24 +1020,91 @@ public sealed class XlsbUpdater : IDisposable
         byte[] rowRecord = Biff12UpdaterUtils.BuildRecord(0x0000, rowPayload);
         output.Write(rowRecord, 0, rowRecord.Length);
 
+        _followerColumnsThisRow.Clear();
         for (int column = 0; column < values.Count; column++)
         {
-            object? value = UpdaterRows.Unwrap(values[column]);
+            object? raw = values[column];
+            object? value = UpdaterRows.Unwrap(raw);
+            if (_followerColumnsThisRow.Contains(column))
+                continue;
+            var prior = FindPriorArrayRange(rowNumber, column);
+            if (prior is { } priorRange)
+            {
+                byte[] follower = BuildArrayFollowerRecord(
+                    priorRange.FirstRow, priorRange.FirstColumn, column,
+                    styles.GetValueOrDefault(column), UnwrapArrayCache(raw));
+                output.Write(follower, 0, follower.Length);
+                continue;
+            }
             if (UpdaterRows.IsEmpty(value))
                 continue;
             byte[] bytes = isHeader
                 ? BuildStringCell(column, styles.GetValueOrDefault(column), Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty)
-                : BuildValueCell(value!, column, styles, dateStyle);
+                : BuildValueCell(value!, column, styles, dateStyle, rowNumber, values);
             output.Write(bytes, 0, bytes.Length);
+        }
+
+        int maxPriorLastColumn = -1;
+        foreach (var range in _arrayRanges)
+        {
+            if (range.FirstRow < rowNumber && rowNumber <= range.LastRow)
+                maxPriorLastColumn = Math.Max(maxPriorLastColumn, range.LastColumn);
+        }
+        for (int column = values.Count; column <= maxPriorLastColumn; column++)
+        {
+            if (FindPriorArrayRange(rowNumber, column) is not { } range)
+                continue;
+            byte[] follower = BuildArrayFollowerRecord(
+                range.FirstRow, range.FirstColumn, column, styles.GetValueOrDefault(column), null);
+            output.Write(follower, 0, follower.Length);
         }
     }
 
-    private byte[] BuildValueCell(object value, int column, IReadOnlyDictionary<int, int> styles, int? dateStyle)
+    private (int FirstRow, int FirstColumn, int LastRow, int LastColumn)? FindPriorArrayRange(int row, int column)
+    {
+        foreach (var range in _arrayRanges)
+        {
+            if (range.FirstRow < row && row <= range.LastRow
+                && column >= range.FirstColumn && column <= range.LastColumn)
+            {
+                return range;
+            }
+        }
+        return null;
+    }
+
+    private static object? UnwrapArrayCache(object? raw)
+    {
+        object? value = TableRules.UnwrapCell(raw);
+        if (value is Formula or DataTableFormula)
+            throw new ArgumentException("overlapping array formulas");
+        return value;
+    }
+
+    private byte[] BuildArrayFollowerRecord(int sourceRow, int sourceColumn, int column, int style, object? cache)
+    {
+        byte[] tokens = new byte[5];
+        tokens[0] = 0x01;
+        BinaryPrimitives.WriteUInt32LittleEndian(tokens.AsSpan(1, 4), (uint)sourceRow);
+        byte[] extra = new byte[4];
+        BinaryPrimitives.WriteUInt32LittleEndian(extra, (uint)sourceColumn);
+        using var output = new MemoryStream();
+        WriteFormulaRecord(output, column, style, cache, XlsbFormulaContext.ParsedFormula(tokens, extra));
+        return output.ToArray();
+    }
+
+    private byte[] BuildValueCell(
+        object value, int column, IReadOnlyDictionary<int, int> styles, int? dateStyle,
+        int rowNumber, IReadOnlyList<object?> rowValues)
     {
         value = UpdaterRows.Unwrap(value)!;
-        if (value is Formula or DataTableFormula or Hyperlink)
-            throw new UnsupportedFeatureException("Writing formulas or hyperlinks through the updater is not supported yet (planned with UpdateCells); pass the cached value only.");
+        if (value is DataTableFormula)
+            throw new UnsupportedFeatureException("an XLSB workbook cannot store a data-table formula; write it to XLSX");
+        if (value is Hyperlink)
+            throw new UnsupportedFeatureException("Writing hyperlinks through the updater is not supported yet; pass the link text only.");
         int style = styles.GetValueOrDefault(column);
+        if (value is Formula formula)
+            return BuildFormulaValue(formula, column, style, rowNumber, rowValues, styles);
 
         if (value is DateTime dateTime)
         {
@@ -740,7 +1121,7 @@ public sealed class XlsbUpdater : IDisposable
             return BuildStringCell(column, style, dateTime.ToString(CultureInfo.InvariantCulture));
         }
         if (value is DateTimeOffset dateTimeOffset)
-            return BuildValueCell(dateTimeOffset.DateTime, column, styles, dateStyle);
+            return BuildValueCell(dateTimeOffset.DateTime, column, styles, dateStyle, rowNumber, rowValues);
         if (value is bool boolean)
         {
             var payload = new byte[9];
@@ -776,6 +1157,138 @@ public sealed class XlsbUpdater : IDisposable
             _ => Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty
         };
         return BuildStringCell(column, style, text);
+    }
+
+    private byte[] BuildFormulaValue(
+        Formula formula, int column, int style, int rowNumber,
+        IReadOnlyList<object?> rowValues, IReadOnlyDictionary<int, int> styles)
+    {
+        _wroteFormula = true;
+        XlsbFormulaContext context = _replaceContext
+            ?? throw new InvalidOperationException("The XLSB formula context is not initialized.");
+        string normalized = FormulaTextEncoder.Encode(formula.Text);
+        using var output = new MemoryStream();
+
+        if (formula.ArrayRef is { } arrayRef)
+        {
+            var bounds = A1Reference.ParseRangeBounds(arrayRef);
+            if (bounds.FirstColumn != column || bounds.FirstRow != rowNumber)
+                throw new ArgumentException("array formula must be written in its top-left cell");
+            var range = (bounds.FirstRow, bounds.FirstColumn, bounds.LastRow, bounds.LastColumn);
+            foreach (var existing in _arrayRanges)
+            {
+                if (existing.FirstRow <= range.Item3 && range.Item1 <= existing.LastRow
+                    && existing.FirstColumn <= range.Item4 && range.Item2 <= existing.LastColumn)
+                {
+                    throw new ArgumentException("overlapping array formulas");
+                }
+            }
+
+            byte[] group = XlsbFormulaCompiler.Compile(
+                normalized, context, sheet: _replaceSheetName,
+                originColumn: bounds.FirstColumn, originRow: bounds.FirstRow);
+            byte[] anchorTokens = new byte[5];
+            anchorTokens[0] = 0x01;
+            BinaryPrimitives.WriteUInt32LittleEndian(anchorTokens.AsSpan(1, 4), (uint)rowNumber);
+            byte[] anchorExtra = new byte[4];
+            BinaryPrimitives.WriteUInt32LittleEndian(anchorExtra, (uint)column);
+            WriteFormulaRecord(output, column, style, formula.Value,
+                XlsbFormulaContext.ParsedFormula(anchorTokens, anchorExtra));
+
+            using (var groupPayload = new MemoryStream())
+            {
+                Span<byte> header = stackalloc byte[16];
+                BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(0, 4), (uint)bounds.FirstRow);
+                BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(4, 4), (uint)bounds.LastRow);
+                BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(8, 4), (uint)bounds.FirstColumn);
+                BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(12, 4), (uint)bounds.LastColumn);
+                groupPayload.Write(header);
+                groupPayload.WriteByte(0x01);
+                groupPayload.Write(group, 0, group.Length);
+                TableRules.WriteBrtRecord(output, 0x1AA, groupPayload.ToArray());
+            }
+            _arrayRanges.Add(range);
+
+            for (int followerColumn = bounds.FirstColumn + 1; followerColumn <= bounds.LastColumn; followerColumn++)
+            {
+                object? cache = followerColumn < rowValues.Count
+                    ? UnwrapArrayCache(rowValues[followerColumn])
+                    : null;
+                byte[] follower = BuildArrayFollowerRecord(
+                    bounds.FirstRow, bounds.FirstColumn, followerColumn,
+                    styles.GetValueOrDefault(followerColumn), cache);
+                output.Write(follower, 0, follower.Length);
+                _followerColumnsThisRow.Add(followerColumn);
+            }
+            return output.ToArray();
+        }
+
+        byte[] parsed = XlsbFormulaCompiler.Compile(
+            normalized, context, sheet: _replaceSheetName,
+            originColumn: column, originRow: rowNumber);
+        WriteFormulaRecord(output, column, style, formula.Value, parsed);
+        return output.ToArray();
+    }
+
+    private void WriteFormulaRecord(Stream output, int column, int style, object? rawValue, byte[] parsed)
+    {
+        if (rawValue is null or DBNull)
+        {
+            byte[] zero = new byte[8];
+            WriteFormulaRecordWithCache(output, 0x0009, column, style, zero, parsed);
+            return;
+        }
+        if (rawValue is DateTime dateTime)
+        {
+            rawValue = ToExcelDateSerial(dateTime);
+        }
+        else if (rawValue is DateTimeOffset dateTimeOffset)
+        {
+            rawValue = ToExcelDateSerial(dateTimeOffset.DateTime);
+        }
+        else if (rawValue is DateOnly dateOnly)
+        {
+            rawValue = ToExcelDateSerial(dateOnly.ToDateTime(TimeOnly.MinValue));
+        }
+        if (rawValue is string text)
+        {
+            WriteFormulaRecordWithCache(output, 0x0008, column, style, XlsbFormulaContext.WideString(text), parsed);
+            return;
+        }
+        if (rawValue is bool boolean)
+        {
+            WriteFormulaRecordWithCache(output, 0x000A, column, style,
+                new byte[] { (byte)(boolean ? 1 : 0) }, parsed);
+            return;
+        }
+        if (rawValue is sbyte or byte or short or ushort or int or uint or long or ulong
+            or float or double or decimal)
+        {
+            double number = Convert.ToDouble(rawValue, CultureInfo.InvariantCulture);
+            if (!double.IsFinite(number))
+                throw new ArgumentException("XLSB formula cached values must be finite");
+            byte[] numberBytes = new byte[8];
+            BinaryPrimitives.WriteDoubleLittleEndian(numberBytes, number);
+            WriteFormulaRecordWithCache(output, 0x0009, column, style, numberBytes, parsed);
+            return;
+        }
+        throw new ArgumentException(
+            $"unsupported XLSB formula cached value '{rawValue.GetType().Name}'");
+    }
+
+    private static void WriteFormulaRecordWithCache(
+        Stream output, int recordId, int column, int style, byte[] cache, byte[] parsed)
+    {
+        using var payload = new MemoryStream();
+        Span<byte> header = stackalloc byte[8];
+        BinaryPrimitives.WriteInt32LittleEndian(header.Slice(0, 4), column);
+        BinaryPrimitives.WriteInt32LittleEndian(header.Slice(4, 4), style);
+        payload.Write(header);
+        payload.Write(cache, 0, cache.Length);
+        payload.WriteByte(0x01);
+        payload.WriteByte(0x00);
+        payload.Write(parsed, 0, parsed.Length);
+        TableRules.WriteBrtRecord(output, (uint)recordId, payload.ToArray());
     }
 
     private double ToExcelDateSerial(DateTime value)

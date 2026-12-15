@@ -6,6 +6,7 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Xml.Linq;
 
 namespace SpreadSheetTasks;
 
@@ -38,12 +39,223 @@ internal sealed class XlsbFormulaContext
     private readonly Func<IReadOnlyList<string>> _sheets;
     private readonly Func<IReadOnlyList<XlsbTableInfo>>? _tables;
     private readonly List<NameEntry> _names = new();
-    private readonly List<string> _xti = new();
+    private readonly List<object> _xti = new();
+    private readonly List<int> _links = new();
+    private byte[]? _externalBlock;
+    private readonly List<string> _externalRids = new();
+    private readonly List<List<string>> _externalNames = new();
+
+    internal readonly record struct XtiTuple(int Link, int First, int Last);
 
     public XlsbFormulaContext(Func<IReadOnlyList<string>> sheets, Func<IReadOnlyList<XlsbTableInfo>>? tables = null)
     {
         _sheets = sheets;
         _tables = tables;
+    }
+
+    /// <summary>
+    /// Creates a context seeded from an existing workbook part: defined names
+    /// keep their raw payloads, the externals block (links and sheet table)
+    /// is preserved and extended by new references.
+    /// </summary>
+    public static XlsbFormulaContext FromWorkbook(
+        byte[] workbook,
+        Func<IReadOnlyList<string>> sheets,
+        Func<IReadOnlyList<XlsbTableInfo>>? tables = null,
+        Func<string, byte[]?>? parts = null)
+    {
+        var context = new XlsbFormulaContext(sheets, tables);
+        context.Seed(workbook, parts);
+        return context;
+    }
+
+    private void Seed(byte[] workbook, Func<string, byte[]?>? parts)
+    {
+        int externalStart = -1;
+        IReadOnlyList<string> sheetTitles = Sheets;
+        foreach (var record in ReadRecords(workbook))
+        {
+            byte[] payload = workbook.AsSpan(record.DataStart, record.DataEnd - record.DataStart).ToArray();
+            switch (record.Id)
+            {
+                case 0x27:
+                    {
+                        if (payload.Length < 9)
+                            break;
+                        uint flags = BinaryPrimitives.ReadUInt32LittleEndian(payload.AsSpan(0, 4));
+                        uint scopeValue = BinaryPrimitives.ReadUInt32LittleEndian(payload.AsSpan(5, 4));
+                        string name = ReadWideString(payload, 9, out _);
+                        string? scope = null;
+                        if (scopeValue != 0xFFFFFFFFu && (int)scopeValue < sheetTitles.Count)
+                            scope = sheetTitles[(int)scopeValue];
+                        _names.Add(new NameEntry { Name = name, Scope = scope, Flags = flags, Raw = payload });
+                    }
+                    break;
+                case 0x161:
+                    externalStart = record.HeaderStart;
+                    break;
+                case 0x162:
+                    if (externalStart >= 0)
+                    {
+                        _externalBlock = workbook.AsSpan(externalStart, record.DataEnd - externalStart).ToArray();
+                        externalStart = -1;
+                    }
+                    break;
+                case 0x163:
+                case 0x165:
+                case 0x166:
+                    _links.Add(record.Id);
+                    if (record.Id == 0x163 && payload.Length >= 4)
+                        _externalRids.Add(ReadWideString(payload, 0, out _));
+                    break;
+                case 0x16A:
+                    {
+                        if (payload.Length < 4)
+                            throw new ArgumentException("invalid XLSB external sheet table");
+                        uint count = BinaryPrimitives.ReadUInt32LittleEndian(payload.AsSpan(0, 4));
+                        if (payload.Length != 4 + count * 12)
+                            throw new ArgumentException("invalid XLSB external sheet table");
+                        _xti.Clear();
+                        for (uint i = 0; i < count; i++)
+                        {
+                            int offset = 4 + (int)i * 12;
+                            int link = (int)BinaryPrimitives.ReadUInt32LittleEndian(payload.AsSpan(offset, 4));
+                            int first = BinaryPrimitives.ReadInt32LittleEndian(payload.AsSpan(offset + 4, 4));
+                            int last = BinaryPrimitives.ReadInt32LittleEndian(payload.AsSpan(offset + 8, 4));
+                            _xti.Add(new XtiTuple(link, first, last));
+                        }
+                    }
+                    break;
+            }
+        }
+        if (parts is not null && _externalRids.Count > 0)
+            LoadExternalNames(parts);
+    }
+
+    private void LoadExternalNames(Func<string, byte[]?> parts)
+    {
+        byte[]? relsBytes = parts("xl/_rels/workbook.bin.rels");
+        var targets = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (relsBytes is not null)
+        {
+            try
+            {
+                using var relsStream = new MemoryStream(relsBytes);
+                XDocument rels = XDocument.Load(relsStream);
+                foreach (XElement element in rels.Descendants()
+                    .Where(node => node.Name.LocalName == "Relationship"))
+                {
+                    string? id = element.Attribute("Id")?.Value;
+                    string? target = element.Attribute("Target")?.Value;
+                    if (id is not null && target is not null)
+                        targets[id] = target;
+                }
+            }
+            catch (System.Xml.XmlException)
+            {
+                // Unreadable relationships: external names fall back to SheetN.
+            }
+        }
+        foreach (string rid in _externalRids)
+        {
+            string? path = null;
+            if (targets.TryGetValue(rid, out string? target) && target.Length > 0)
+            {
+                string joined = target.StartsWith('/')
+                    ? target[1..]
+                    : "xl/" + target;
+                path = NormalizePartPath(joined);
+            }
+            _externalNames.Add(path is null ? new List<string>() : ExternalSheetNames(parts(path)));
+        }
+    }
+
+    private static string NormalizePartPath(string path)
+    {
+        var segments = new List<string>();
+        foreach (string segment in path.Replace('\\', '/').Split('/'))
+        {
+            if (segment is "" or ".")
+                continue;
+            if (segment == "..")
+            {
+                if (segments.Count > 0)
+                    segments.RemoveAt(segments.Count - 1);
+                continue;
+            }
+            segments.Add(segment);
+        }
+        return string.Join("/", segments);
+    }
+
+    private static List<string> ExternalSheetNames(byte[]? part)
+    {
+        var names = new List<string>();
+        if (part is null)
+            return names;
+        foreach (var record in ReadRecords(part))
+        {
+            if (record.Id != 0x167)
+                continue;
+            int offset = record.DataStart;
+            int end = record.DataEnd;
+            if (end - offset < 4)
+                return names;
+            uint count = BinaryPrimitives.ReadUInt32LittleEndian(part.AsSpan(offset, 4));
+            offset += 4;
+            for (uint i = 0; i < count && offset + 4 <= end; i++)
+            {
+                names.Add(ReadWideString(part, offset, out int next));
+                offset = next;
+            }
+            return names;
+        }
+        return names;
+    }
+
+    internal static string ReadWideString(byte[] data, int offset, out int nextOffset)
+    {
+        uint length = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(offset, 4));
+        if (length == 0xFFFFFFFFu)
+        {
+            nextOffset = offset + 4;
+            return null!;
+        }
+        string value = Encoding.Unicode.GetString(data, offset + 4, (int)length * 2);
+        nextOffset = offset + 4 + (int)length * 2;
+        return value;
+    }
+
+    internal static List<(int Id, int HeaderStart, int DataStart, int DataEnd)> ReadRecords(byte[] data)
+    {
+        var records = new List<(int, int, int, int)>();
+        int offset = 0;
+        while (offset < data.Length)
+        {
+            int headerStart = offset;
+            int id = ReadVarint(data, ref offset);
+            int length = ReadVarint(data, ref offset);
+            int dataStart = offset;
+            int dataEnd = Math.Min(data.Length, dataStart + length);
+            records.Add((id, headerStart, dataStart, dataEnd));
+            offset = dataEnd;
+        }
+        return records;
+    }
+
+    private static int ReadVarint(byte[] data, ref int offset)
+    {
+        int value = 0;
+        int shift = 0;
+        while (offset < data.Length)
+        {
+            byte b = data[offset++];
+            value |= (b & 0x7F) << shift;
+            if ((b & 0x80) == 0)
+                return value;
+            shift += 7;
+        }
+        return value;
     }
 
     public IReadOnlyList<string> Sheets => _sheets();
@@ -58,10 +270,22 @@ internal sealed class XlsbFormulaContext
     {
         string? actual = ResolveSheetTitle(title);
         string canonical = actual ?? title;
+        IReadOnlyList<string> sheets = Sheets;
         for (int i = 0; i < _xti.Count; i++)
         {
-            if (string.Equals(_xti[i], canonical, StringComparison.Ordinal))
+            object entry = _xti[i];
+            if (entry is string existing && string.Equals(existing, canonical, StringComparison.Ordinal))
                 return i;
+            if (entry is XtiTuple tuple
+                && tuple.Link < _links.Count
+                && _links[tuple.Link] == 0x165
+                && tuple.First == tuple.Last
+                && tuple.First >= 0
+                && tuple.First < sheets.Count
+                && string.Equals(sheets[tuple.First], canonical, StringComparison.Ordinal))
+            {
+                return i;
+            }
         }
         _xti.Add(canonical);
         return _xti.Count - 1;
@@ -252,36 +476,389 @@ internal sealed class XlsbFormulaContext
 
     public byte[] BuildExternalsRecords()
     {
-        if (_xti.Count == 0)
+        if (_xti.Count == 0 && _externalBlock is null)
             return Array.Empty<byte>();
         IReadOnlyList<string> sheets = Sheets;
-        using var stream = new MemoryStream();
-        TableRules.WriteBrtRecord(stream, 0x161, Array.Empty<byte>());
-        TableRules.WriteBrtRecord(stream, 0x165, Array.Empty<byte>());
-        byte[] payload = new byte[4 + _xti.Count * 12];
-        BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(0, 4), (uint)_xti.Count);
-        for (int i = 0; i < _xti.Count; i++)
+        var links = new List<int>(_links);
+        if (_xti.Any(entry => entry is string) && !links.Contains(0x165))
+            links.Add(0x165);
+
+        using var tableStream = new MemoryStream();
+        WriteUInt32(tableStream, (uint)_xti.Count);
+        foreach (object entry in _xti)
         {
-            string title = _xti[i];
-            int sheetIndex = -1;
-            for (int s = 0; s < sheets.Count; s++)
+            int link;
+            int first;
+            int last;
+            if (entry is string title)
             {
-                if (string.Equals(sheets[s], title, StringComparison.OrdinalIgnoreCase))
+                int sheetIndex = -1;
+                for (int s = 0; s < sheets.Count; s++)
                 {
-                    sheetIndex = s;
-                    break;
+                    if (string.Equals(sheets[s], title, StringComparison.OrdinalIgnoreCase))
+                    {
+                        sheetIndex = s;
+                        break;
+                    }
+                }
+                if (sheetIndex < 0)
+                    throw new ArgumentException($"formula references unknown worksheet '{title}'");
+                link = links.IndexOf(0x165);
+                first = sheetIndex;
+                last = sheetIndex;
+            }
+            else
+            {
+                var tuple = (XtiTuple)entry;
+                link = tuple.Link;
+                first = tuple.First;
+                last = tuple.Last;
+            }
+            WriteUInt32(tableStream, (uint)link);
+            WriteInt32(tableStream, first);
+            WriteInt32(tableStream, last);
+        }
+        byte[] tableRecord = RecordBytes(0x16A, tableStream.ToArray());
+
+        if (_externalBlock is null)
+        {
+            using var stream = new MemoryStream();
+            TableRules.WriteBrtRecord(stream, 0x161, Array.Empty<byte>());
+            foreach (int linkKind in links)
+                TableRules.WriteBrtRecord(stream, (uint)linkKind, Array.Empty<byte>());
+            stream.Write(tableRecord, 0, tableRecord.Length);
+            TableRules.WriteBrtRecord(stream, 0x162, Array.Empty<byte>());
+            return stream.ToArray();
+        }
+
+        byte[] block = _externalBlock;
+        if (links.Count > _links.Count)
+            block = ReplaceRecords(block, Array.Empty<int>(), RecordBytes(0x165, Array.Empty<byte>()), new[] { 0x16A, 0x162 });
+        return ReplaceRecords(block, new[] { 0x16A }, tableRecord, new[] { 0x162 });
+    }
+
+    /// <summary>
+    /// Rewrites the externals block and defined-name records of an existing
+    /// workbook part, preserving every other record byte-for-byte.
+    /// </summary>
+    public byte[] WriteWorkbook(byte[] original)
+    {
+        List<byte[]> payloads = BuildNamePayloads();
+        byte[] externals = BuildExternalsRecords();
+        using var output = new MemoryStream();
+        bool externalStart = false;
+        bool wroteExternal = false;
+        bool wroteNames = false;
+        int nameIndex = 0;
+        foreach (var record in ReadRecords(original))
+        {
+            if (record.Id == 0x161)
+            {
+                output.Write(externals, 0, externals.Length);
+                externalStart = true;
+                wroteExternal = true;
+            }
+            else if (externalStart)
+            {
+                if (record.Id == 0x162)
+                    externalStart = false;
+            }
+            else if (record.Id == 0x27)
+            {
+                if (!wroteExternal)
+                {
+                    output.Write(externals, 0, externals.Length);
+                    wroteExternal = true;
+                }
+                if (nameIndex < payloads.Count)
+                {
+                    byte[] recordBytes = RecordBytes(0x27, payloads[nameIndex++]);
+                    output.Write(recordBytes, 0, recordBytes.Length);
+                }
+                else
+                {
+                    output.Write(original, record.HeaderStart, record.DataEnd - record.HeaderStart);
                 }
             }
-            if (sheetIndex < 0)
-                throw new ArgumentException($"formula references unknown worksheet '{title}'");
-            int offset = 4 + i * 12;
-            BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(offset, 4), 0u);
-            BinaryPrimitives.WriteInt32LittleEndian(payload.AsSpan(offset + 4, 4), sheetIndex);
-            BinaryPrimitives.WriteInt32LittleEndian(payload.AsSpan(offset + 8, 4), sheetIndex);
+            else
+            {
+                if ((record.Id == 0x9D || record.Id == 0x84) && !wroteNames)
+                {
+                    if (!wroteExternal)
+                    {
+                        output.Write(externals, 0, externals.Length);
+                        wroteExternal = true;
+                    }
+                    while (nameIndex < payloads.Count)
+                    {
+                        byte[] recordBytes = RecordBytes(0x27, payloads[nameIndex++]);
+                        output.Write(recordBytes, 0, recordBytes.Length);
+                    }
+                    wroteNames = true;
+                }
+                output.Write(original, record.HeaderStart, record.DataEnd - record.HeaderStart);
+            }
         }
-        TableRules.WriteBrtRecord(stream, 0x16A, payload);
-        TableRules.WriteBrtRecord(stream, 0x162, Array.Empty<byte>());
+        return output.ToArray();
+    }
+
+    /// <summary>Sets `BrtCalcProp` so Excel recalculates every formula on open.</summary>
+    public static byte[] PatchRecalculation(byte[] workbook)
+    {
+        byte[] result = workbook.ToArray();
+        foreach (var record in ReadRecords(result))
+        {
+            if (record.Id != 0x9D)
+                continue;
+            int length = record.DataEnd - record.DataStart;
+            if (length != 26)
+                throw new ArgumentException("invalid XLSB calculation properties");
+            BinaryPrimitives.WriteUInt32LittleEndian(result.AsSpan(record.DataStart, 4), 0u);
+            BinaryPrimitives.WriteUInt32LittleEndian(result.AsSpan(record.DataStart + 4, 4), 1u);
+            ushort flags = BinaryPrimitives.ReadUInt16LittleEndian(result.AsSpan(record.DataStart + 24, 2));
+            BinaryPrimitives.WriteUInt16LittleEndian(
+                result.AsSpan(record.DataStart + 24, 2), (ushort)(flags | 0x0001 | 0x0010));
+            break;
+        }
+        return result;
+    }
+
+    /// <summary>The workbook's user defined names (built-ins and deleted slots excluded).</summary>
+    public List<DefinedName> DefinedNames()
+    {
+        var result = new List<DefinedName>();
+        IReadOnlyList<string> sheets = Sheets;
+        foreach (NameEntry entry in _names)
+        {
+            if ((entry.Flags & (0x20u | 0x20000u)) != 0
+                || entry.Name.StartsWith("_xlspy_deleted_", StringComparison.Ordinal))
+            {
+                continue;
+            }
+            if (entry.Definition is not null)
+            {
+                result.Add(ResolveDefinition(entry.Definition));
+            }
+            else if (entry.Raw is not null)
+            {
+                string rawName = ReadWideString(entry.Raw, 9, out int offset);
+                string formula = XlsbFormulaDecoder.Decode(
+                    entry.Raw.AsSpan(offset), this, sheet: entry.Scope, nameFormula: true);
+                int? localSheetId = null;
+                if (entry.Scope is not null)
+                {
+                    int index = -1;
+                    for (int i = 0; i < sheets.Count; i++)
+                    {
+                        if (string.Equals(sheets[i], entry.Scope, StringComparison.Ordinal))
+                        {
+                            index = i;
+                            break;
+                        }
+                    }
+                    if (index < 0)
+                        throw new ArgumentException($"Worksheet not found: {entry.Scope}");
+                    localSheetId = index;
+                }
+                result.Add(new DefinedName(
+                    rawName,
+                    formula,
+                    entry.Scope,
+                    localSheetId: localSheetId,
+                    hidden: (entry.Flags & NameHiddenFlag) != 0 ? true : null,
+                    comment: NameComment(entry.Raw, offset)));
+            }
+        }
+        return result;
+    }
+
+    private static string? NameComment(byte[] raw, int formulaOffset)
+    {
+        try
+        {
+            var (_, _, end) = XlsbFormulaDecoder.ReadParsed(raw, formulaOffset);
+            if (end + 4 > raw.Length)
+                return null;
+            uint length = BinaryPrimitives.ReadUInt32LittleEndian(raw.AsSpan(end, 4));
+            if (length == 0xFFFFFFFFu)
+                return null;
+            string comment = ReadWideString(raw, end, out _);
+            return comment.Length == 0 ? null : comment;
+        }
+        catch (Exception ex) when (ex is ArgumentException or IndexOutOfRangeException or OverflowException)
+        {
+            return null;
+        }
+    }
+
+    internal string NameLabel(int index, string? sheet)
+    {
+        if (index < 0 || index >= _names.Count)
+            throw new ArgumentException("invalid XLSB name reference index");
+        NameEntry entry = _names[index];
+        return entry.Scope is not null && entry.Scope != sheet
+            ? QuoteSheetName(entry.Scope) + "!" + entry.Name
+            : entry.Name;
+    }
+
+    internal string SheetLabel(int index)
+    {
+        if (index < 0 || index >= _xti.Count)
+            throw new ArgumentException("invalid XLSB sheet reference index");
+        object entry = _xti[index];
+        if (entry is string title)
+            return QuoteSheetName(title) + "!";
+        var tuple = (XtiTuple)entry;
+        if (tuple.Link < _links.Count && _links[tuple.Link] == 0x163)
+            return ExternalLabel(tuple.Link, tuple.First, tuple.Last);
+        if (tuple.Link >= _links.Count || _links[tuple.Link] != 0x165)
+            throw new UnsupportedFeatureException("this kind of external reference is not supported");
+        if (tuple.First < 0 || tuple.Last < 0)
+            return "#REF!";
+        IReadOnlyList<string> sheets = Sheets;
+        string label = tuple.First == tuple.Last
+            ? sheets[tuple.First]
+            : sheets[tuple.First] + ":" + sheets[tuple.Last];
+        return QuoteSheetName(label) + "!";
+    }
+
+    private string ExternalLabel(int link, int first, int last)
+    {
+        int number = 0;
+        for (int i = 0; i <= link && i < _links.Count; i++)
+        {
+            if (_links[i] == 0x163)
+                number++;
+        }
+        IReadOnlyList<string> names = number - 1 >= 0 && number - 1 < _externalNames.Count
+            ? _externalNames[number - 1]
+            : Array.Empty<string>();
+        string NameAt(int i) => i >= 0 && i < names.Count ? names[i] : $"Sheet{i + 1}";
+        if (first < 0 || last < 0)
+            return "#REF!";
+        string label = first == last ? NameAt(first) : NameAt(first) + ":" + NameAt(last);
+        return QuoteSheetName($"[{number}]{label}") + "!";
+    }
+
+    internal string TableReferenceText(int ident, int flags, int first, int last)
+    {
+        IReadOnlyList<XlsbTableInfo>? tables = _tables?.Invoke();
+        if (tables is not null)
+        {
+            foreach (XlsbTableInfo info in tables)
+            {
+                if (info.Id == ident)
+                    return StructuredReferenceText(info.Name, info.Columns, flags, first, last);
+            }
+        }
+        throw new UnsupportedFeatureException(
+            $"a formula refers to a table (id {ident}) that the workbook does not hold");
+    }
+
+    internal static string StructuredReferenceText(
+        string table, IReadOnlyList<string> columns, int flags, int first, int last)
+    {
+        int mode = flags & 0x3;
+        if (mode == 3)
+            throw new ArgumentException("invalid XLSB structured reference");
+        var parts = new List<string>();
+        foreach (var (bit, label) in new[]
+        {
+            (0x08, "#Headers"), (0x10, "#Data"), (0x20, "#Totals"), (0x04, "#All"), (0x40, "#This Row"),
+        })
+        {
+            if ((flags & bit) != 0)
+                parts.Add($"[{label}]");
+        }
+        if (mode != 0)
+        {
+            if (first < 0 || first > last || last >= columns.Count)
+                throw new ArgumentException("invalid XLSB structured reference column");
+            string EscapeColumn(string value)
+            {
+                var builder = new StringBuilder();
+                foreach (char ch in value)
+                {
+                    if (ch is '\'' or '#' or '[' or ']' or '@')
+                        builder.Append('\'');
+                    builder.Append(ch);
+                }
+                return builder.ToString();
+            }
+            if (mode == 1)
+            {
+                parts.Add($"[{EscapeColumn(columns[first])}]");
+            }
+            else
+            {
+                parts.Add($"[{EscapeColumn(columns[first])}]:[{EscapeColumn(columns[last])}]");
+            }
+        }
+        if (parts.Count == 0)
+            return table;
+        if (parts.Count == 1)
+        {
+            string text = parts[0];
+            if (mode == 1 && text[1..^1] != text[1..^1].Trim())
+                text = $"[{text}]";
+            else if (mode == 2)
+                text = $"[{text}]";
+            return table + text;
+        }
+        return table + "[" + string.Join(",", parts) + "]";
+    }
+
+    internal static string QuoteSheetName(string title)
+        => "'" + title.Replace("'", "''") + "'";
+
+    private static byte[] RecordBytes(int recordId, byte[] payload)
+    {
+        using var stream = new MemoryStream();
+        TableRules.WriteBrtRecord(stream, (uint)recordId, payload);
         return stream.ToArray();
+    }
+
+    private static byte[] ReplaceRecords(byte[] data, int[] targetIds, byte[] replacement, int[] beforeIds)
+    {
+        using var output = new MemoryStream();
+        bool inserted = false;
+        foreach (var record in ReadRecords(data))
+        {
+            if (targetIds.Contains(record.Id))
+            {
+                if (!inserted)
+                {
+                    output.Write(replacement, 0, replacement.Length);
+                    inserted = true;
+                }
+            }
+            else
+            {
+                if (!inserted && beforeIds.Contains(record.Id))
+                {
+                    output.Write(replacement, 0, replacement.Length);
+                    inserted = true;
+                }
+                output.Write(data, record.HeaderStart, record.DataEnd - record.HeaderStart);
+            }
+        }
+        if (!inserted)
+            throw new ArgumentException("BIFF12 insertion point was not found");
+        return output.ToArray();
+    }
+
+    private static void WriteUInt32(Stream stream, uint value)
+    {
+        Span<byte> bytes = stackalloc byte[4];
+        BinaryPrimitives.WriteUInt32LittleEndian(bytes, value);
+        stream.Write(bytes);
+    }
+
+    private static void WriteInt32(Stream stream, int value)
+    {
+        Span<byte> bytes = stackalloc byte[4];
+        BinaryPrimitives.WriteInt32LittleEndian(bytes, value);
+        stream.Write(bytes);
     }
 
     public List<byte[]> BuildNamePayloads()
@@ -1481,5 +2058,404 @@ internal static class XlsbFormulaCompiler
             index++;
         }
         throw new ArgumentException($"invalid structured reference [{text}]");
+    }
+}
+
+/// <summary>
+/// Decodes BIFF12 parsed-formula tokens back into formula text, ported from
+/// xlspy's `_Decoder`. Used to read defined names from existing workbooks.
+/// </summary>
+internal static class XlsbFormulaDecoder
+{
+    private static readonly Dictionary<byte, string> Ops = new()
+    {
+        [3] = "+", [4] = "-", [5] = "*", [6] = "/", [7] = "^", [8] = "&",
+        [9] = "<", [10] = "<=", [11] = "=", [12] = ">=", [13] = ">", [14] = "<>",
+        [15] = " ", [16] = ",", [17] = ":",
+    };
+
+    private static readonly Dictionary<string, int> Precedence = new(StringComparer.Ordinal)
+    {
+        [","] = 1,
+        ["="] = 2, ["<"] = 2, [">"] = 2, ["<="] = 2, [">="] = 2, ["<>"] = 2,
+        ["&"] = 3,
+        ["+"] = 4, ["-"] = 4,
+        ["*"] = 5, ["/"] = 5,
+        ["^"] = 6,
+        [" "] = 9,
+        [":"] = 10,
+    };
+
+    private static readonly Dictionary<byte, string> Errors = new()
+    {
+        [0] = "#NULL!",
+        [7] = "#DIV/0!",
+        [15] = "#VALUE!",
+        [23] = "#REF!",
+        [29] = "#NAME?",
+        [36] = "#NUM!",
+        [42] = "#N/A",
+        [43] = "#GETTING_DATA",
+    };
+
+    private static readonly Dictionary<int, (string Name, int? FixedArgs)> ById = BuildById();
+
+    private static Dictionary<int, (string, int?)> BuildById()
+    {
+        var result = new Dictionary<int, (string, int?)>();
+        foreach (var pair in XlsbFormulaFunctions.ByName)
+            result[pair.Value.Id] = (pair.Key, pair.Value.FixedArgs);
+        return result;
+    }
+
+    internal static (byte[] Tokens, byte[] Extra, int End) ReadParsed(ReadOnlySpan<byte> data, int offset)
+    {
+        if (offset + 4 > data.Length)
+            throw new ArgumentException("Truncated XLSB formula length");
+        uint length = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(offset, 4));
+        int end = offset + 4 + (int)length;
+        if (length == 0 || length > 16384 || end + 4 > data.Length)
+            throw new ArgumentException("Invalid XLSB formula token length");
+        uint extraLength = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(end, 4));
+        if (end + 4 + extraLength > data.Length)
+            throw new ArgumentException("Truncated XLSB formula extra data");
+        return (data.Slice(offset + 4, (int)length).ToArray(),
+            data.Slice(end + 4, (int)extraLength).ToArray(),
+            end + 4 + (int)extraLength);
+    }
+
+    public static string Decode(byte[] parsed, XlsbFormulaContext context, string? sheet = null,
+        (int Column, int Row) origin = default, bool nameFormula = false)
+        => Decode(parsed.AsSpan(), context, sheet, origin, nameFormula);
+
+    public static string Decode(ReadOnlySpan<byte> parsed, XlsbFormulaContext context, string? sheet = null,
+        (int Column, int Row) origin = default, bool nameFormula = false)
+    {
+        byte[] tokens = ReadParsed(parsed, 0).Tokens;
+        var decoder = new Decoder(tokens, context, sheet, origin, nameFormula);
+        return decoder.DecodeText();
+    }
+
+    private sealed class Decoder
+    {
+        private readonly byte[] _tokens;
+        private readonly XlsbFormulaContext _context;
+        private readonly string? _sheet;
+        private readonly (int Column, int Row) _origin;
+        private readonly bool _nameFormula;
+        private readonly List<(string Text, int Precedence)> _stack = new();
+        private int _position;
+
+        public Decoder(byte[] tokens, XlsbFormulaContext context, string? sheet,
+            (int Column, int Row) origin, bool nameFormula)
+        {
+            _tokens = tokens;
+            _context = context;
+            _sheet = sheet;
+            _origin = origin;
+            _nameFormula = nameFormula;
+        }
+
+        public string DecodeText()
+        {
+            while (_position < _tokens.Length)
+                Step();
+            if (_stack.Count != 1)
+                throw new ArgumentException("invalid XLSB formula stack result");
+            return _stack[0].Text;
+        }
+
+        private void Push(string text, int precedence = 100) => _stack.Add((text, precedence));
+
+        private (string Text, int Precedence) Pop()
+        {
+            if (_stack.Count == 0)
+                throw new ArgumentException("invalid XLSB formula operand stack");
+            var value = _stack[^1];
+            _stack.RemoveAt(_stack.Count - 1);
+            return value;
+        }
+
+        private ReadOnlySpan<byte> Take(int size)
+        {
+            int end = _position + size;
+            if (end > _tokens.Length)
+                throw new ArgumentException("truncated XLSB formula token");
+            var value = _tokens.AsSpan(_position, size);
+            _position = end;
+            return value;
+        }
+
+        private void Step()
+        {
+            byte token = Take(1)[0];
+            if (Ops.ContainsKey(token))
+                Binary(token);
+            else if (token < 0x18)
+                Small(token);
+            else if (token is 0x18 or 0x19)
+                Extended(token);
+            else if (token <= 0x1F)
+                Constant(token);
+            else
+                Reference(token);
+        }
+
+        private void Binary(byte token)
+        {
+            var (right, rightPrecedence) = Pop();
+            var (left, leftPrecedence) = Pop();
+            string op = Ops[token];
+            int precedence = Precedence[op];
+            if (leftPrecedence < precedence)
+                left = "(" + left + ")";
+            if (rightPrecedence < precedence
+                || (rightPrecedence == precedence && op is "-" or "/" or "^" or "<" or ">" or "=" or "<=" or ">=" or "<>"))
+            {
+                right = "(" + right + ")";
+            }
+            Push(left + op + right, precedence);
+        }
+
+        private void Small(byte token)
+        {
+            switch (token)
+            {
+                case 0x12:
+                case 0x13:
+                    {
+                        var (text, precedence) = Pop();
+                        string sign = token == 0x12 ? "+" : "-";
+                        Push(sign + (precedence < 7 ? "(" + text + ")" : text), 7);
+                    }
+                    break;
+                case 0x14:
+                    {
+                        var (text, precedence) = Pop();
+                        Push((precedence < 8 ? "(" + text + ")" : text) + "%", 8);
+                    }
+                    break;
+                case 0x15:
+                    Push("(" + Pop().Text + ")");
+                    break;
+                case 0x16:
+                    Push("");
+                    break;
+                case 0x17:
+                    {
+                        int length = BinaryPrimitives.ReadUInt16LittleEndian(Take(2));
+                        string text = Encoding.Unicode.GetString(Take(length * 2));
+                        Push("\"" + text.Replace("\"", "\"\"") + "\"");
+                    }
+                    break;
+                default:
+                    throw new UnsupportedFeatureException($"unsupported XLSB formula token 0x{token:x2}");
+            }
+        }
+
+        private void Constant(byte token)
+        {
+            switch (token)
+            {
+                case 0x1C:
+                    Push(Errors.GetValueOrDefault(Take(1)[0], "#VALUE!"));
+                    break;
+                case 0x1D:
+                    Push(Take(1)[0] != 0 ? "TRUE" : "FALSE");
+                    break;
+                case 0x1E:
+                    Push(BinaryPrimitives.ReadUInt16LittleEndian(Take(2)).ToString(CultureInfo.InvariantCulture));
+                    break;
+                case 0x1F:
+                    Push(FormatG15(BinaryPrimitives.ReadDoubleLittleEndian(Take(8))));
+                    break;
+                default:
+                    throw new UnsupportedFeatureException($"unsupported XLSB formula token 0x{token:x2}");
+            }
+        }
+
+        private static string FormatG15(double value)
+        {
+            string text = value.ToString("G15", CultureInfo.InvariantCulture);
+            int eIndex = text.IndexOf('E');
+            if (eIndex < 0)
+                return text;
+            string mantissa = text[..eIndex];
+            string exponent = text[(eIndex + 1)..];
+            string sign = exponent.StartsWith('-') ? "-" : "+";
+            string digits = exponent.TrimStart('+', '-').TrimStart('0');
+            if (digits.Length == 0)
+                digits = "0";
+            return mantissa + "e" + sign + digits.PadLeft(2, '0');
+        }
+
+        private void Extended(byte token)
+        {
+            if (token == 0x18)
+            {
+                if (Take(1)[0] != 0x19)
+                    throw new UnsupportedFeatureException("unsupported XLSB formula token 0x18");
+                ReadOnlySpan<byte> payload = Take(12);
+                int ident = BinaryPrimitives.ReadInt32LittleEndian(payload.Slice(4, 4));
+                ushort flags = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(2, 2));
+                ushort first = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(8, 2));
+                ushort last = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(10, 2));
+                Push(_context.TableReferenceText(ident, flags, first, last));
+                return;
+            }
+            byte flagsByte = Take(1)[0];
+            ushort value = BinaryPrimitives.ReadUInt16LittleEndian(Take(2));
+            if ((flagsByte & 0x04) != 0)
+            {
+                Take(2 * (value + 1));
+            }
+            else if ((flagsByte & 0x10) != 0)
+            {
+                Push("SUM(" + Pop().Text + ")");
+            }
+        }
+
+        private void Reference(byte token)
+        {
+            byte tokenBase = token >= 0x20 ? (byte)((token & 0x1F) | 0x20) : token;
+            switch (tokenBase)
+            {
+                case 0x24:
+                case 0x2C:
+                case 0x3A:
+                    Cell(tokenBase);
+                    break;
+                case 0x25:
+                case 0x2D:
+                case 0x3B:
+                    Area(tokenBase);
+                    break;
+                case 0x23:
+                    {
+                        uint index = BinaryPrimitives.ReadUInt32LittleEndian(Take(4));
+                        Push(_context.NameLabel((int)index - 1, _sheet));
+                    }
+                    break;
+                case 0x21:
+                case 0x22:
+                    Function(tokenBase);
+                    break;
+                case 0x2A:
+                case 0x2B:
+                case 0x3C:
+                case 0x3D:
+                    Take((tokenBase is 0x3C or 0x3D ? 2 : 0) + (tokenBase is 0x2A or 0x3C ? 6 : 12));
+                    Push("#REF!");
+                    break;
+                case 0x26:
+                case 0x27:
+                case 0x28:
+                    Take(6);
+                    break;
+                case 0x29:
+                    Take(2);
+                    break;
+                default:
+                    throw new UnsupportedFeatureException($"unsupported XLSB formula token 0x{token:x2}");
+            }
+        }
+
+        private void Cell(byte tokenBase)
+        {
+            string qualifier = tokenBase == 0x3A
+                ? _context.SheetLabel(BinaryPrimitives.ReadUInt16LittleEndian(Take(2)))
+                : string.Empty;
+            ReadOnlySpan<byte> payload = Take(6);
+            int row = BinaryPrimitives.ReadInt32LittleEndian(payload.Slice(0, 4));
+            ushort column = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(4, 2));
+            Push(qualifier + DecodeRef(row, column, _nameFormula || tokenBase == 0x2C));
+        }
+
+        private void Area(byte tokenBase)
+        {
+            string qualifier = tokenBase == 0x3B
+                ? _context.SheetLabel(BinaryPrimitives.ReadUInt16LittleEndian(Take(2)))
+                : string.Empty;
+            ReadOnlySpan<byte> payload = Take(12);
+            int r1 = BinaryPrimitives.ReadInt32LittleEndian(payload.Slice(0, 4));
+            int r2 = BinaryPrimitives.ReadInt32LittleEndian(payload.Slice(4, 4));
+            ushort c1 = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(8, 2));
+            ushort c2 = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(10, 2));
+            bool relative = _nameFormula || tokenBase == 0x2D;
+            string first = DecodeRef(r1, c1, relative);
+            string last = DecodeRef(r2, c2, relative);
+            if (r1 == 0 && r2 == 1048575 && (c1 & 0x8000) == 0 && (c2 & 0x8000) == 0)
+            {
+                first = Regex.Replace(first, @"\$?\d+$", string.Empty);
+                last = Regex.Replace(last, @"\$?\d+$", string.Empty);
+            }
+            else if ((c1 & 0x3FFF) == 0 && (c2 & 0x3FFF) == 16383 && (c1 & 0x4000) == 0 && (c2 & 0x4000) == 0)
+            {
+                first = Regex.Replace(first, @"^\$?[A-Za-z]+", string.Empty);
+                last = Regex.Replace(last, @"^\$?[A-Za-z]+", string.Empty);
+            }
+            Push(qualifier + first + ":" + last);
+        }
+
+        private string DecodeRef(int row, ushort column, bool relativeOffsets)
+        {
+            int col = column & 0x3FFF;
+            bool colRelative = (column & 0x4000) != 0;
+            bool rowRelative = (column & 0x8000) != 0;
+            if (relativeOffsets)
+            {
+                if (colRelative)
+                    col = Mod(_origin.Column + ((col & 0x2000) != 0 ? col - 0x4000 : col), 16384);
+                if (rowRelative)
+                    row = Mod(_origin.Row + ((row & 0x80000) != 0 ? row - 0x100000 : row), 1048576);
+            }
+            if (row > 1048575)
+                return "#REF!";
+            return (colRelative ? string.Empty : "$")
+                + UpdaterXmlUtils.ColumnToLetters(col)
+                + (rowRelative ? string.Empty : "$")
+                + (row + 1).ToString(CultureInfo.InvariantCulture);
+        }
+
+        private static int Mod(int value, int modulus)
+        {
+            int result = value % modulus;
+            return result < 0 ? result + modulus : result;
+        }
+
+        private void Function(byte tokenBase)
+        {
+            int? count = tokenBase == 0x22 ? Take(1)[0] & 0x7F : null;
+            int identifier = BinaryPrimitives.ReadUInt16LittleEndian(Take(2));
+            if (identifier != 255 && !ById.ContainsKey(identifier))
+                throw new UnsupportedFeatureException($"unsupported XLSB function ID {identifier}");
+            string function;
+            List<string> args;
+            if (identifier == 255)
+            {
+                if (count is null or < 1)
+                    throw new ArgumentException("invalid XLSB future function");
+                args = PopMany(count.Value);
+                function = args[0];
+                args = args.Skip(1).ToList();
+            }
+            else
+            {
+                var (name, fixedArgs) = ById[identifier];
+                function = name;
+                count ??= fixedArgs ?? throw new ArgumentException("variable-argument function used as fixed");
+                args = PopMany(count.Value);
+            }
+            Push(function + "(" + string.Join(",", args) + ")");
+        }
+
+        private List<string> PopMany(int count)
+        {
+            var values = new List<string>(count);
+            for (int i = 0; i < count; i++)
+                values.Add(Pop().Text);
+            values.Reverse();
+            return values;
+        }
     }
 }
