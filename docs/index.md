@@ -283,12 +283,40 @@ writer.WriteSheet(new object?[][]
 ```
 
 XLSX honours every option. XLSB currently honours `ColumnWidths`,
-`HeaderRows`, `AutoFilter` and styles, and refuses merges, freeze panes,
-tab colour, zoom and view flags with `UnsupportedFeatureException` instead
-of silently dropping them. Two path-based writers share one behaviour: the
-workbook is written to a staging file and published to the target path only
-when `Save()` succeeds, so a failed write leaves any existing file intact.
-See [the parity matrix](parity.md) for what is implemented per format.
+`HeaderRows`, `AutoFilter`, row/column layout options and styles, and refuses
+merges, freeze panes, tab colour, zoom and view flags with
+`UnsupportedFeatureException` instead of silently dropping them. Two
+path-based writers share one behaviour: the workbook is written to a staging
+file and published to the target path only when `Save()` succeeds, so a failed
+write leaves any existing file intact. See [the parity matrix](parity.md) for
+what is implemented per format.
+
+Hide rows or columns, set row heights in points and group rows/columns with
+Excel outline buttons. Group indexes are zero-based; columns can also be given
+as letters. A collapsed group hides its members and sets the collapsed flag on
+the summary row/column just after it (groups may nest up to seven levels).
+
+```csharp
+using SpreadSheetTasks;
+
+using var writer = new XlsxWriter("layout.xlsx"); // XlsbWriter supports the same options
+writer.AddSheet("Data");
+writer.WriteSheet(new object?[][]
+{
+    new object?[] { "Item", "Value" },
+    new object?[] { "a", 1 },
+    new object?[] { "b", 2 },
+    new object?[] { "c", 3 },
+    new object?[] { "Total", 6 },
+}, new SheetOptions
+{
+    HiddenRows = [0],
+    HiddenColumns = ["C"],
+    RowHeights = new Dictionary<int, double> { [2] = 30 },
+    RowGroups = [new Group(1, 3, collapsed: true)],
+    ColumnGroups = [new Group("D", "F")],
+});
+```
 
 ### Formulas
 

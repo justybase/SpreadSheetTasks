@@ -62,6 +62,38 @@ public sealed class SheetOptions
     /// starts at the last header row.
     /// </summary>
     public int HeaderRows { get; init; } = 1;
+
+    /// <summary>
+    /// Zero-based rows to hide. A hidden row still holds its values; Excel just
+    /// does not display it. Rows past the written data are only materialized when
+    /// an outline group reaches them.
+    /// </summary>
+    public IReadOnlyCollection<int>? HiddenRows { get; init; }
+
+    /// <summary>
+    /// Columns to hide, keyed by column letters (<c>"B"</c>, <c>"AB"</c>).
+    /// Hidden columns keep their values; Excel just does not display them.
+    /// </summary>
+    public IReadOnlyList<string>? HiddenColumns { get; init; }
+
+    /// <summary>
+    /// Explicit row heights in points, keyed by zero-based row index. Values
+    /// must be greater than 0 and at most 409.6 points (Excel's limit).
+    /// </summary>
+    public IReadOnlyDictionary<int, double>? RowHeights { get; init; }
+
+    /// <summary>
+    /// Row outline groups shown with Excel's +/- buttons. Groups may nest up to
+    /// seven levels; a collapsed group hides its rows and marks the summary row
+    /// after the group as collapsed.
+    /// </summary>
+    public IReadOnlyList<Group>? RowGroups { get; init; }
+
+    /// <summary>
+    /// Column outline groups shown with Excel's +/- buttons. Columns may be
+    /// given as zero-based indexes or letters (e.g. <c>new Group("D", "F")</c>).
+    /// </summary>
+    public IReadOnlyList<Group>? ColumnGroups { get; init; }
 }
 
 /// <summary>Validated, format-independent form of <see cref="SheetOptions"/>.</summary>
@@ -70,6 +102,11 @@ internal sealed class ResolvedSheetOptions
     public required SheetOptions Source { get; init; }
     public required string[] Merges { get; init; }
     public required Dictionary<int, double> ColumnWidths { get; init; }
+    public required HashSet<int> HiddenColumns { get; init; }
+    public required HashSet<int> HiddenRows { get; init; }
+    public required Dictionary<int, double> RowHeights { get; init; }
+    public OutlineIndex? RowOutline { get; init; }
+    public OutlineIndex? ColumnOutline { get; init; }
     public (int XSplit, int YSplit, string TopLeftCell, string ActivePane)? Freeze { get; init; }
     public string? TabColorRgb { get; init; }
 
@@ -148,17 +185,69 @@ internal sealed class ResolvedSheetOptions
             }
         }
 
+        var hiddenColumns = new HashSet<int>();
+        if (options.HiddenColumns is not null)
+        {
+            foreach (string key in options.HiddenColumns)
+            {
+                ArgumentException.ThrowIfNullOrWhiteSpace(key, nameof(options.HiddenColumns));
+                hiddenColumns.Add(ColumnLettersToIndex(key));
+            }
+        }
+
+        var hiddenRows = new HashSet<int>();
+        if (options.HiddenRows is not null)
+        {
+            foreach (int row in options.HiddenRows)
+            {
+                if (row < 0 || row >= 1_048_576)
+                {
+                    throw new ArgumentOutOfRangeException(nameof(options.HiddenRows), row, "Hidden row index must be between 0 and 1048575.");
+                }
+                hiddenRows.Add(row);
+            }
+        }
+
+        var rowHeights = new Dictionary<int, double>();
+        if (options.RowHeights is not null)
+        {
+            foreach (var (row, height) in options.RowHeights)
+            {
+                if (row < 0 || row >= 1_048_576)
+                {
+                    throw new ArgumentOutOfRangeException(nameof(options.RowHeights), row, "Row height key must be a zero-based row index between 0 and 1048575.");
+                }
+                if (double.IsNaN(height) || double.IsInfinity(height) || height <= 0 || height > 409.6)
+                {
+                    throw new ArgumentOutOfRangeException(nameof(options.RowHeights), height, "Row height must be greater than 0 and at most 409.6 points.");
+                }
+                rowHeights[row] = height;
+            }
+        }
+
+        OutlineIndex? rowOutline = OutlineBuilder.Build(options.RowGroups, isColumn: false);
+        OutlineIndex? columnOutline = OutlineBuilder.Build(options.ColumnGroups, isColumn: true);
+        if (columnOutline is not null)
+        {
+            hiddenColumns.UnionWith(columnOutline.HiddenIndices());
+        }
+
         return new ResolvedSheetOptions
         {
             Source = options,
             Merges = merges,
             ColumnWidths = widths,
+            HiddenColumns = hiddenColumns,
+            HiddenRows = hiddenRows,
+            RowHeights = rowHeights,
+            RowOutline = rowOutline,
+            ColumnOutline = columnOutline,
             Freeze = freeze,
             TabColorRgb = tabColor is null ? null : "FF" + tabColor,
         };
     }
 
-    private static int ColumnLettersToIndex(string letters)
+    internal static int ColumnLettersToIndex(string letters)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(letters);
         long column = 0;

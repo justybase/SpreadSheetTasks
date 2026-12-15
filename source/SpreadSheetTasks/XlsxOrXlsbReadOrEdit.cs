@@ -1013,8 +1013,8 @@ public sealed partial class XlsxOrXlsbReadOrEdit : ExcelReaderAbstract, IDisposa
             }
             else
             {
-                // If "r" attribute is missing, increment from previous row
-                _rowNum = _prevRowNum + 1;
+                // If "r" attribute is missing, increment from previous row (the first row is row 1)
+                _rowNum = _prevRowNum < 1 ? 1 : _prevRowNum + 1;
             }
         }
         _howManyEmptyRow = -1;

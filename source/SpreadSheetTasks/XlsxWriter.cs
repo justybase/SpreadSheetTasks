@@ -383,7 +383,176 @@ namespace SpreadSheetTasks
                 pane = string.Empty;
             }
 
-            return $"<sheetViews><sheetView{tabSelected} workbookViewId=\"0\"{viewAttributes}>{pane}</sheetView></sheetViews><sheetFormatPr defaultRowHeight=\"15\"/>";
+            string outlineAttributes = string.Empty;
+            if (_activeSheetOptions?.RowOutline is { MaxLevel: > 0 } rowOutline)
+                outlineAttributes += $" outlineLevelRow=\"{rowOutline.MaxLevel}\"";
+            if (_activeSheetOptions?.ColumnOutline is { MaxLevel: > 0 } columnOutline)
+                outlineAttributes += $" outlineLevelCol=\"{columnOutline.MaxLevel}\"";
+            return $"<sheetViews><sheetView{tabSelected} workbookViewId=\"0\"{viewAttributes}>{pane}</sheetView></sheetViews><sheetFormatPr defaultRowHeight=\"15\"{outlineAttributes}/>";
+        }
+
+        private bool HasOutline => _activeSheetOptions?.RowOutline is not null || _activeSheetOptions?.ColumnOutline is not null;
+
+        private string BuildRowAttributes(int absoluteRowIndex)
+        {
+            var options = _activeSheetOptions;
+            if (options is null)
+                return string.Empty;
+            var builder = new StringBuilder();
+            if (options.RowHeights.TryGetValue(absoluteRowIndex, out double height))
+            {
+                builder.Append(" ht=\"").Append(height.ToString(CultureInfo.InvariantCulture)).Append("\" customHeight=\"1\"");
+            }
+            bool outlineHidden = false;
+            if (options.RowOutline is { } outline)
+            {
+                (int level, outlineHidden) = outline.StateAt(absoluteRowIndex);
+                if (level > 0)
+                {
+                    builder.Append(" outlineLevel=\"").Append(level).Append('"');
+                }
+                if (outline.CollapsedAt(absoluteRowIndex))
+                {
+                    builder.Append(" collapsed=\"1\"");
+                }
+            }
+            if (options.HiddenRows.Contains(absoluteRowIndex) || outlineHidden)
+            {
+                builder.Append(" hidden=\"1\"");
+            }
+            return builder.ToString();
+        }
+
+        private void WriteColsXml(StreamWriter sheetWritter, int columnCount, int startingColumn, bool inMemoryMode)
+        {
+            var options = _activeSheetOptions;
+            var hiddenColumns = options?.HiddenColumns;
+            var outline = options?.ColumnOutline;
+            int dataLast = startingColumn + columnCount - 1;
+
+            bool inMemoryWidths = inMemoryMode && TryToSpecifyWidthForMemoryMode
+                && (_dataColReader._dataReader != null || _dataColReader._dataTable != null);
+            bool anyDataCols = false;
+            if (inMemoryMode)
+            {
+                anyDataCols = inMemoryWidths || HasFixedColumnWidths;
+            }
+            else if (_colWidthsArray is not null)
+            {
+                for (int i = 0; i < columnCount; i++)
+                {
+                    bool hasFixed = TryGetFixedColumnWidth(i + startingColumn, out _);
+                    if (_colWidthsArray[i] != 1.0 || hasFixed)
+                    {
+                        anyDataCols = true;
+                        break;
+                    }
+                }
+                if (!anyDataCols && HasFixedColumnWidths)
+                    anyDataCols = true;
+            }
+
+            var extraColumns = new SortedSet<int>();
+            if (hiddenColumns is not null)
+            {
+                foreach (int column in hiddenColumns) extraColumns.Add(column);
+            }
+            if (outline is not null)
+            {
+                foreach (int column in outline.Indices()) extraColumns.Add(column);
+            }
+            if (options?.ColumnWidths is { } fixedWidths)
+            {
+                foreach (int column in fixedWidths.Keys) extraColumns.Add(column);
+            }
+
+            if (!anyDataCols && extraColumns.Count == 0)
+                return;
+
+            var columns = new SortedSet<int>();
+            if (anyDataCols)
+            {
+                for (int i = 0; i < columnCount; i++)
+                {
+                    int absoluteColumn = i + startingColumn;
+                    bool hasFixed = TryGetFixedColumnWidth(absoluteColumn, out _);
+                    if (inMemoryMode)
+                    {
+                        if (inMemoryWidths || hasFixed)
+                            columns.Add(absoluteColumn);
+                    }
+                    else if (_colWidthsArray is not null && (_colWidthsArray[i] != 1.0 || hasFixed))
+                    {
+                        columns.Add(absoluteColumn);
+                    }
+                }
+            }
+            columns.UnionWith(extraColumns);
+            if (columns.Count == 0)
+                return;
+
+            sheetWritter.Write("<cols>");
+            foreach (int absoluteColumn in columns)
+            {
+                if (absoluteColumn < 0 || absoluteColumn >= 16_384)
+                    continue;
+                bool hasFixed = TryGetFixedColumnWidth(absoluteColumn, out double fixedWidth);
+                bool inData = absoluteColumn >= startingColumn && absoluteColumn <= dataLast;
+                double autoWidth = inData && _colWidthsArray is not null && absoluteColumn - startingColumn < _colWidthsArray.Length
+                    ? _colWidthsArray[absoluteColumn - startingColumn]
+                    : 1.0;
+                bool emitWithWidth;
+                if (inData && anyDataCols)
+                {
+                    emitWithWidth = inMemoryMode
+                        ? (inMemoryWidths || hasFixed)
+                        : (hasFixed || autoWidth != 1.0);
+                }
+                else
+                {
+                    emitWithWidth = false;
+                }
+
+                if (emitWithWidth)
+                {
+                    double width = hasFixed ? fixedWidth : (inMemoryMode ? autoWidth : Math.Min(autoWidth, _MAX_WIDTH));
+                    sheetWritter.Write(String.Format(CultureInfo.InvariantCulture.NumberFormat,
+                        "<col min=\"{0}\" max=\"{0}\" width=\"{1}\" bestFit = \"1\" customWidth=\"1\"",
+                        absoluteColumn + 1, width));
+                }
+                else if (hasFixed)
+                {
+                    sheetWritter.Write(String.Format(CultureInfo.InvariantCulture.NumberFormat,
+                        "<col min=\"{0}\" max=\"{0}\" width=\"{1}\" bestFit = \"1\" customWidth=\"1\"",
+                        absoluteColumn + 1, fixedWidth));
+                }
+                else
+                {
+                    sheetWritter.Write(String.Format(CultureInfo.InvariantCulture.NumberFormat,
+                        "<col min=\"{0}\" max=\"{0}\" width=\"8.43\" customWidth=\"0\"",
+                        absoluteColumn + 1));
+                }
+                if (hiddenColumns is not null && hiddenColumns.Contains(absoluteColumn))
+                {
+                    sheetWritter.Write(" hidden=\"1\"");
+                }
+                if (outline is not null)
+                {
+                    (int level, _) = outline.StateAt(absoluteColumn);
+                    if (level > 0)
+                    {
+                        sheetWritter.Write(" outlineLevel=\"");
+                        sheetWritter.Write(level);
+                        sheetWritter.Write("\"");
+                    }
+                    if (outline.CollapsedAt(absoluteColumn))
+                    {
+                        sheetWritter.Write(" collapsed=\"1\"");
+                    }
+                }
+                sheetWritter.Write("/>");
+            }
+            sheetWritter.Write("</cols>");
         }
 
         private int HyperlinkStyleXf(CellStyle? cellStyle)
@@ -568,34 +737,31 @@ namespace SpreadSheetTasks
                 // Write dimension first (required before sheetViews per schema)
                 if (TryToSpecifyWidthForMemoryMode && _dataColReader._dataTable != null)
                 {
-                    sheetWritter.Write($"<dimension ref=\"{_letters[startingColumn]}{startingRow + 1}:{_letters[ColumnCount - 1 + startingColumn]}{_dataColReader._dataTableRowsCount + 1 + startingRow}\"/>");
+                    int totalRows = _dataColReader._dataTableRowsCount + (_areHeaders ? 1 : 0);
+                    int lastRow = startingRow + Math.Max(totalRows, 1);
+                    int lastColumn = startingColumn + Math.Max(ColumnCount - 1, 0);
+                    sheetWritter.Write($"<dimension ref=\"{_letters[startingColumn]}{startingRow + 1}:{_letters[lastColumn]}{lastRow}\"/>");
                 }
 
-                if (doAutofilter || (_activeSheetOptions?.HasSheetViewSettings ?? false))
+                if (doAutofilter || (_activeSheetOptions?.HasSheetViewSettings ?? false) || HasOutline)
                 {
                     sheetWritter.Write(BuildSheetViewsXml(doAutofilter));
                 }
 
-                bool emitCols = (TryToSpecifyWidthForMemoryMode && (_dataColReader._dataReader != null || _dataColReader._dataTable != null)) || HasFixedColumnWidths;
-                if (emitCols)
-                {
-                    sheetWritter.Write("<cols>");
-                    for (int l = 1; l <= ColumnCount; l++)
-                    {
-                        bool hasFixed = TryGetFixedColumnWidth(l - 1 + startingColumn, out double fixedWidth);
-                        if (!TryToSpecifyWidthForMemoryMode && !hasFixed)
-                            continue;
-                        double width = hasFixed ? fixedWidth : _colWidthsArray[l - 1];
-                        sheetWritter.Write(String.Format(CultureInfo.InvariantCulture.NumberFormat, "<col min=\"{0}\" max=\"{0}\" width=\"{1}\" bestFit = \"1\" customWidth=\"1\" />", l + startingColumn, width));
-                    }
-                    sheetWritter.Write("</cols>");
-                }
+                WriteColsXml(sheetWritter, ColumnCount, startingColumn, inMemoryMode: true);
                 sheetWritter.Write("<sheetData>");
                 _colWidthsArray = null;
             }
             else
             {
-                for (int i = 0; i < 600 + ColumnCount * 100; i++)
+                int extraColumns = 0;
+                if (_activeSheetOptions is not null)
+                {
+                    extraColumns += _activeSheetOptions.HiddenColumns.Count + _activeSheetOptions.ColumnWidths.Count;
+                    if (_activeSheetOptions.ColumnOutline is not null)
+                        extraColumns += _activeSheetOptions.ColumnOutline.Indices().Count();
+                }
+                for (int i = 0; i < 600 + ColumnCount * 100 + extraColumns * 160; i++)
                 {
                     sheetWritter.Write(" ");
                 }
@@ -620,11 +786,16 @@ namespace SpreadSheetTasks
                     }
                 }
 
-                if (startingRow != 0)
+                int absoluteRow = startingRow + rowNum;
+                string rowAttributes = BuildRowAttributes(absoluteRow);
+                if (startingRow != 0 || rowAttributes.Length > 0)
                 {
                     WriteStringToBuffer("<row r=\"");
                     WriteInt32ToBuffer(rowNum + 1 + startingRow);
-                    WriteStringToBuffer("\">");
+                    WriteStringToBuffer("\"");
+                    if (rowAttributes.Length > 0)
+                        WriteStringToBuffer(rowAttributes);
+                    WriteStringToBuffer(">");
                 }
                 else
                 {
@@ -652,6 +823,18 @@ namespace SpreadSheetTasks
                 _currentBufferOffset = 0;
             }
 
+            if (_activeSheetOptions?.RowOutline is { } rowOutline)
+            {
+                foreach (int absoluteRow in rowOutline.IndicesFrom(startingRow + rowNum))
+                {
+                    string attributes = BuildRowAttributes(absoluteRow);
+                    sheetWritter.Write("<row r=\"");
+                    sheetWritter.Write(absoluteRow + 1);
+                    sheetWritter.Write("\"");
+                    sheetWritter.Write(attributes);
+                    sheetWritter.Write("/>");
+                }
+            }
             sheetWritter.Write("</sheetData>");
             if (doAutofilter)
             {
@@ -673,34 +856,11 @@ namespace SpreadSheetTasks
                 sheetWritter.Write("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>");
                 sheetWritter.Write("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">");
                 sheetWritter.Write(BuildSheetPrXml());
-                sheetWritter.Write(String.Format("<dimension ref=\"A1:{0}{1}\"/>", _letters[ColumnCount - 1], rowNum + 1));
+                int dimensionLastRow = Math.Max(startingRow + 1, startingRow + rowNum);
+                int dimensionLastColumn = startingColumn + Math.Max(ColumnCount - 1, 0);
+                sheetWritter.Write($"<dimension ref=\"{_letters[startingColumn]}{startingRow + 1}:{_letters[dimensionLastColumn]}{dimensionLastRow}\"/>");
                 sheetWritter.Write(BuildSheetViewsXml(doAutofilter));
-
-                List<double> colWidth2 = _colWidthsArray.ToArray().ToList();//??
-                for (int i = 0; i < colWidth2.Count; i++)
-                {
-                    if (TryGetFixedColumnWidth(i + startingColumn, out double fixedWidth))
-                        colWidth2[i] = fixedWidth;
-                }
-                List<double> colWidth3 = colWidth2.FindAll(x => x != 1.0);
-
-                if (colWidth3.Count > 0 || HasFixedColumnWidths)
-                {
-                    sheetWritter.Write("<cols>");
-                    int l = 1;
-                    foreach (var item in colWidth2)
-                    {
-                        bool hasFixed = TryGetFixedColumnWidth(l - 1 + startingColumn, out _);
-                        if (item == 1.0 && !hasFixed)
-                        {
-                            l++;
-                            continue;
-                        }
-                        sheetWritter.Write(String.Format(CultureInfo.InvariantCulture.NumberFormat, "<col min=\"{0}\" max=\"{0}\" width=\"{1}\" bestFit = \"1\" customWidth=\"1\" />", l + startingColumn, hasFixed ? item : Math.Min(item, _MAX_WIDTH)));
-                        l++;
-                    }
-                    sheetWritter.Write("</cols>");
-                }
+                WriteColsXml(sheetWritter, ColumnCount, startingColumn, inMemoryMode: false);
                 sheetWritter.Write("<sheetData>");
             }
 

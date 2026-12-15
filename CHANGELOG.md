@@ -50,6 +50,17 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Open-ended style ranges (`B:D`, `B2:D`, `1:1`) and per-cell
   `StyledCell(value, style)` values, which overlay header and range styles
   property-by-property; open ranges style only the rows actually written.
+- Sheet row/column layout options on `SheetOptions` (XLSX and XLSB):
+  `HiddenRows`, `HiddenColumns`, `RowHeights`, nested `RowGroups` and
+  `ColumnGroups` (`Group` accepts zero-based indexes or column letters; up to
+  seven outline levels; collapsed groups hide their rows/columns and flag the
+  summary row/column). XLSX writes `<row>`/`<col>` attributes,
+  `<sheetFormatPr>` outline levels and tail rows for groups past the data;
+  XLSB writes `BrtRowHdr` flags/custom heights, `BrtColInfo` hidden/outline
+  flags, `BrtWsFmtInfo` maximum outline levels and trailing row headers.
+  Columns/rows outside the written data get their own `<col>`/`BrtColInfo`
+  records. Verified in Excel COM (hidden rows/columns, row height, outline
+  state) for `.xlsx` (in-memory and streamed sheet mode) and `.xlsb`.
 - Rich text cells: `CellRichText`, `TextBlock` and `InlineFont` (rich runs with
   bold/italic/underline/strike/size/color/name/vertAlign/family/charset/
   scheme/outline/shadow/condense/extend). XLSX writes `<r>` runs inline or in
@@ -77,6 +88,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- XLSX `dimension` is now the actual written range (data rows only, not
+  outline tail rows) and respects `startingRow`/`startingColumn` in both
+  in-memory and streamed sheet modes.
+- The XLSX readers now number an implicit first row as row 1 (OOXML implicit
+  row numbering) in both the fast scanner and the `XmlReader` fallback, so
+  sheets mixing rows with and without `r` attributes no longer gain an empty
+  row.
 - Path-based writers (`XlsxWriter`, `XlsbWriter`) now write to a staging file
   next to the target and publish it atomically on successful `Save()`. A
   failed write leaves any existing file at the target path unchanged, and no

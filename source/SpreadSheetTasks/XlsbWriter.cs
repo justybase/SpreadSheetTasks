@@ -427,7 +427,9 @@ namespace SpreadSheetTasks
                         }
                     }
 
-                    InitRow(writtenRowNum + startingRow);
+                    int absoluteRow = writtenRowNum + startingRow;
+                    GetRowHeaderOptions(absoluteRow, out bool rowHidden, out int? rowHeightTwips, out int rowOutlineLevel, out bool rowCollapsed);
+                    InitRow(absoluteRow, rowHidden, rowHeightTwips, rowOutlineLevel, rowCollapsed);
                     Dictionary<int, CellStyle>? rowStyles = GetRowStyles(rowNum, startingRow, startingColumn, _columnCount);
                     WriteRow(writtenRowNum == 0 || (_areHeaders && writtenRowNum < CurrentHeaderRows), rowStyles);
                     writtenRowNum++;
@@ -439,6 +441,16 @@ namespace SpreadSheetTasks
                     rowNum++;
                 }
                 _rowsCount = writtenRowNum - 1;
+
+                if (_activeSheetOptions?.RowOutline is { } rowOutline)
+                {
+                    int nextRow = startingRow + writtenRowNum;
+                    foreach (int extraRow in rowOutline.IndicesFrom(nextRow))
+                    {
+                        GetRowHeaderOptions(extraRow, out bool extraHidden, out int? extraHeight, out int extraLevel, out bool extraCollapsed);
+                        WriteTrailingRowHeader(extraRow, extraHidden, extraHeight, extraLevel, extraCollapsed);
+                    }
+                }
 
                 FlushRowBuffer();
                 _stream.Write(_sheet1Bytes[218..290].AsSpan());
@@ -843,39 +855,63 @@ namespace SpreadSheetTasks
 
         private void WriteColsWidth()
         {
-            //widths !!!
-            _stream.WriteByte(134);
-            _stream.WriteByte(3);
-            int l = 0;
-            for (uint i = _startCol; i < _endCol; i++)
+            var options = _activeSheetOptions;
+            var columns = new SortedSet<int>();
+            for (int i = (int)_startCol; i < (int)_endCol; i++)
+                columns.Add(i);
+            if (options is not null)
             {
-                // start of column definition   
-                _stream.WriteByte(0);
-                _stream.WriteByte(60);
-                _stream.WriteByte(18);
-                //column min
-                _stream.Write(BitConverter.GetBytes(i));
-                // column max
-                _stream.Write(BitConverter.GetBytes(i));
-                //width
-                _stream.WriteByte(0);
-                double effectiveWidth = TryGetFixedColumnWidth((int)i, out double fixedWidth) ? fixedWidth : _colWidthsArray[l];
-                _stream.WriteByte((byte)(effectiveWidth)); // .. x 7 = pixels
-                _stream.WriteByte(0);
-                _stream.WriteByte(0);
-
-                _stream.WriteByte(0);
-                _stream.WriteByte(0);
-                _stream.WriteByte(0);
-                _stream.WriteByte(0);
-                _stream.WriteByte(2); // column properties /hidden etc, 2 = normal
-                // end of column definition   
-                l++;
+                foreach (int column in options.HiddenColumns)
+                    columns.Add(column);
+                if (options.ColumnOutline is not null)
+                {
+                    foreach (int column in options.ColumnOutline.Indices())
+                        columns.Add(column);
+                }
+                foreach (int column in options.ColumnWidths.Keys)
+                    columns.Add(column);
             }
-            _stream.WriteByte(0);
-            _stream.WriteByte(135);
-            _stream.WriteByte(3);
-            _stream.WriteByte(0);
+
+            WriteBrtRecord(_stream, 0x0186, Array.Empty<byte>());
+            foreach (int column in columns)
+            {
+                if (column < 0 || column >= 16_384)
+                    continue;
+                double width;
+                if (TryGetFixedColumnWidth(column, out double fixedWidth))
+                {
+                    width = fixedWidth;
+                }
+                else
+                {
+                    int dataIndex = column - (int)_startCol;
+                    width = dataIndex >= 0 && dataIndex < _columnCount && dataIndex < _colWidthsArray.Length && _colWidthsArray[dataIndex] > 0
+                        ? _colWidthsArray[dataIndex]
+                        : 8.0;
+                }
+                if (width > 255) width = 255;
+                uint coldx = (uint)Math.Round(width * 256);
+                ushort flags = 0x02;
+                if (options is not null)
+                {
+                    if (options.HiddenColumns.Contains(column))
+                        flags |= 0x01;
+                    if (options.ColumnOutline is { } outline)
+                    {
+                        (int level, _) = outline.StateAt(column);
+                        flags |= (ushort)(level << 8);
+                        if (outline.CollapsedAt(column))
+                            flags |= 0x1000;
+                    }
+                }
+                byte[] payload = new byte[18];
+                BitConverter.TryWriteBytes(payload.AsSpan(0, 4), (uint)column);
+                BitConverter.TryWriteBytes(payload.AsSpan(4, 4), (uint)column);
+                BitConverter.TryWriteBytes(payload.AsSpan(8, 4), coldx);
+                BitConverter.TryWriteBytes(payload.AsSpan(16, 2), flags);
+                WriteBrtRecord(_stream, 0x003C, payload);
+            }
+            WriteBrtRecord(_stream, 0x0187, Array.Empty<byte>());
         }
 
         private void InitSheet(bool doAutofiler)
@@ -892,7 +928,11 @@ namespace SpreadSheetTasks
                 _stream.Write(_stickHeaderA1bytes);
             }
 
-            _stream.Write(_sheet1Bytes.AsSpan()[84..159]); // start of file
+            // BrtWsFmtInfo ends at template offset 159; its last two payload bytes
+            // hold the maximum row and column outline levels.
+            _stream.Write(_sheet1Bytes.AsSpan()[84..157]);
+            _stream.WriteByte((byte)(_activeSheetOptions?.RowOutline?.MaxLevel ?? 0));
+            _stream.WriteByte((byte)(_activeSheetOptions?.ColumnOutline?.MaxLevel ?? 0));
 
             WriteColsWidth();
             _stream.Write(_sheet1Bytes, 159, 175 - 159); // BrtACBegin
@@ -955,18 +995,62 @@ namespace SpreadSheetTasks
 
         //private readonly static byte[] rowNeededBytes = { 0, 0, 0, 0, 44, 1, 0, 0, 0, 1, 0, 0, 0 };
         private void InitRow(int rowNumber)
+            => InitRow(rowNumber, hidden: false, heightTwips: null, outlineLevel: 0, collapsed: false);
+
+        private void InitRow(int rowNumber, bool hidden, int? heightTwips, int outlineLevel, bool collapsed)
         {
             Span<byte> buff = stackalloc byte[27];
-            //buff[0] = 0; stackalloct is 0,0..
+            buff[0] = 0; // BrtRowHdr
             buff[1] = 25;
-            BitConverter.TryWriteBytes(buff[2..], (int)rowNumber);
-            buff[10] = 44;
-            buff[11] = 1;
-            buff[15] = 1;
-            BitConverter.TryWriteBytes(buff[(6 + 13)..], (int)_startCol);
-            BitConverter.TryWriteBytes(buff[(6 + 13 + 4)..], (int)_endCol);
-            
+            BitConverter.TryWriteBytes(buff[2..], rowNumber);
+            // ixfe at payload offset 4 is zero
+            ushort height = (ushort)(heightTwips ?? 300);
+            BitConverter.TryWriteBytes(buff[10..], height);
+            buff[13] = BuildRowHeaderFlags(hidden, heightTwips.HasValue, outlineLevel, collapsed);
+            buff[15] = 1; // ccolspan
+            BitConverter.TryWriteBytes(buff[19..], _startCol);
+            BitConverter.TryWriteBytes(buff[23..], _endCol);
+
             WriteToRowBuffer(buff);// 6 + 13 + 4 + 4 = 27
+        }
+
+        private static byte BuildRowHeaderFlags(bool hidden, bool customHeight, int outlineLevel, bool collapsed)
+            => (byte)((outlineLevel & 0x07)
+                | (collapsed ? 0x08 : 0)
+                | (hidden ? 0x10 : 0)
+                | (customHeight ? 0x20 : 0));
+
+        private void GetRowHeaderOptions(int absoluteRow, out bool hidden, out int? heightTwips, out int outlineLevel, out bool collapsed)
+        {
+            hidden = false;
+            heightTwips = null;
+            outlineLevel = 0;
+            collapsed = false;
+            var options = _activeSheetOptions;
+            if (options is null)
+                return;
+            hidden = options.HiddenRows.Contains(absoluteRow);
+            if (options.RowHeights.TryGetValue(absoluteRow, out double height))
+                heightTwips = (int)Math.Round(height * 20);
+            if (options.RowOutline is { } outline)
+            {
+                (outlineLevel, bool outlineHidden) = outline.StateAt(absoluteRow);
+                hidden |= outlineHidden;
+                collapsed = outline.CollapsedAt(absoluteRow);
+            }
+        }
+
+        private void WriteTrailingRowHeader(int rowNumber, bool hidden, int? heightTwips, int outlineLevel, bool collapsed)
+        {
+            Span<byte> buff = stackalloc byte[27];
+            buff[0] = 0; // BrtRowHdr
+            buff[1] = 25;
+            BitConverter.TryWriteBytes(buff[2..], rowNumber);
+            ushort height = (ushort)(heightTwips ?? 300);
+            BitConverter.TryWriteBytes(buff[10..], height);
+            buff[13] = BuildRowHeaderFlags(hidden, heightTwips.HasValue, outlineLevel, collapsed);
+            buff[15] = 1; // ccolspan
+            WriteToRowBuffer(buff);
         }
 
         private void WriteDouble(double val, int colNum, int styleNum = 0)

@@ -46,7 +46,7 @@ Status levels:
 | `SheetOptions`: fixed column widths | L1 | L1 | Applied over the computed width in both writers. |
 | `SheetOptions`: multiple header rows | L1 | L1 | Header style and AutoFilter start follow the last header row. |
 | Automatic column widths | L2 | L2 | Heuristic today (`1.25·len + 2`, capped); Excel-AutoFit-accurate metrics planned (Faza 6). |
-| Hidden rows/columns, row heights, outline groups | L0 | L0 | Planned (Faza 1–2). |
+| Hidden rows/columns, row heights, outline groups | L1 | L1 | Implemented (Faza 1): `SheetOptions.HiddenRows`/`HiddenColumns`/`RowHeights` and nested `RowGroups`/`ColumnGroups` (`Group`, letters or zero-based indexes for columns; up to seven levels, collapsed groups hide their items and mark the summary item). XLSX writes row/col attributes, `<sheetFormatPr>` outline levels and tail rows for groups past the data; XLSB writes `BrtRowHdr` flags/height, `BrtColInfo` flags, `BrtWsFmtInfo` max levels and trailing row headers. Column/row settings past the data get their own `<col>`/`BrtColInfo` entries. |
 | Print settings (margins, area, titles, breaks, header/footer) | L0 | L0 | Planned (Faza 2). |
 
 ## Cell values beyond scalars

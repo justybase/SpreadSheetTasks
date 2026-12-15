@@ -532,7 +532,7 @@ public sealed partial class XlsxOrXlsbReadOrEdit
                 _fastRowPreservesWhitespace = FastGetXmlSpace(p, tagEnd) ?? _fastSheetDataPreservesWhitespace;
                 rowNum = FastTryGetAttribute(p, tagEnd, "r"u8, out ReadOnlySpan<byte> rowRef)
                     ? FastParseUnsignedInt(rowRef)
-                    : _prevRowNum + 1;
+                    : (_prevRowNum < 1 ? 1 : _prevRowNum + 1);
                 if (rowNum < 1 || rowNum > FastMaxRows)
                 {
                     _fastPos = p;
