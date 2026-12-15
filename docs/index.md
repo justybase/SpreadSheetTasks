@@ -757,9 +757,10 @@ Both writers write formulas: XLSX stores the formula text, while XLSB compiles
 it to BIFF12 tokens — including `IF`/`IFERROR`/`CHOOSE` jumps, volatile
 functions, post-2007 functions and `LET`/`LAMBDA` parameters, cross-sheet and
 structured table references, and legacy array groups — byte-identical to xlspy,
-and asks Excel to recalculate on open. Reading formula text back is XLSX-only
-for now (`ReturnFormulas` refuses XLSB at open); see
-[the parity matrix](parity.md).
+and asks Excel to recalculate on open. Reading formula text back works in
+both formats with `ReturnFormulas`: XLSB tokens are decoded (array anchors
+carry the text, followers keep cached values, shared formulas expand per
+cell); see [the parity matrix](parity.md).
 
 ### Rich text
 

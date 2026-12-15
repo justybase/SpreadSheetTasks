@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Buffers;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Data;
 using System.Globalization;
@@ -269,6 +270,7 @@ public sealed partial class XlsxOrXlsbReadOrEdit : ExcelReaderAbstract, IDisposa
 
     private void OpenXlsbArchive(bool readSharedStrings)
     {
+        _xlsbFormulaContext = null;
         _uses1904DateSystem = false;
         _fastSharedStringsUsed = false;
         var e1 = _xlsxArchive.GetEntry("xl/workbook.bin");
@@ -333,8 +335,6 @@ public sealed partial class XlsxOrXlsbReadOrEdit : ExcelReaderAbstract, IDisposa
 
         if (path.EndsWith("xlsb", StringComparison.OrdinalIgnoreCase))
         {
-            if (ReturnFormulas)
-                throw new UnsupportedFeatureException("Reading XLSB formula text is not supported yet; read XLSX, or turn ReturnFormulas off for cached values.");
             _mode = Modes.xlsb;
             OpenXlsb(path, readSharedStrings);
         }
@@ -367,8 +367,6 @@ public sealed partial class XlsxOrXlsbReadOrEdit : ExcelReaderAbstract, IDisposa
         {
             if (archive.GetEntry("xl/workbook.bin") is not null)
             {
-                if (ReturnFormulas)
-                    throw new UnsupportedFeatureException("Reading XLSB formula text is not supported yet; read XLSX, or turn ReturnFormulas off for cached values.");
                 _xlsxArchive = archive;
                 _mode = Modes.xlsb;
                 OpenXlsbArchive(readSharedStrings);
@@ -856,6 +854,8 @@ public sealed partial class XlsxOrXlsbReadOrEdit : ExcelReaderAbstract, IDisposa
     private XmlReader? _xmlReader;
     private BiffReaderWriter _biffReader;
     private ZipArchiveEntry _sheetEntry;
+    private XlsbFormulaContext? _xlsbFormulaContext;
+    private readonly Dictionary<int, byte[]> _xlsbRowFormulas = new();
 
     /// <summary>
     /// True once <see cref="InitSheetXlsxReader"/> has prepared the current part. This is deliberately
@@ -1588,6 +1588,7 @@ public sealed partial class XlsxOrXlsbReadOrEdit : ExcelReaderAbstract, IDisposa
             _emptyRowCnt = 1;
             return true;
         }
+        int completedRow = _rowNum;
         _prevRowNum = _rowNum;
 
         // Clear innerRow for the new row - set all cells to Null
@@ -1595,6 +1596,7 @@ public sealed partial class XlsxOrXlsbReadOrEdit : ExcelReaderAbstract, IDisposa
         {
             innerRow[i].type = ExcelDataType.Null;
         }
+        _xlsbRowFormulas.Clear();
         _rowWidth = 0;
 
         while (_rowNum == _prevRowNum && _returnValue)
@@ -1668,6 +1670,9 @@ public sealed partial class XlsxOrXlsbReadOrEdit : ExcelReaderAbstract, IDisposa
                         valueX.type = ExcelDataType.Null;
                         break;
                 }
+
+                if (ReturnFormulas && _biffReader._formulaParsed is not null)
+                    _xlsbRowFormulas[_colNum] = _biffReader._formulaParsed;
             }
 
             _biffReader.ReadWorksheet();
@@ -1721,7 +1726,72 @@ public sealed partial class XlsxOrXlsbReadOrEdit : ExcelReaderAbstract, IDisposa
             FieldCount = _rowWidth;
         }
 
+        if (ReturnFormulas && _xlsbRowFormulas.Count > 0)
+        {
+            // Formula groups follow their master cell, so decode at row end.
+            foreach (var (column, parsed) in _xlsbRowFormulas)
+            {
+                int index = column - _numberOfFirstColumnWithData;
+                if ((uint)index >= (uint)innerRow.Length)
+                    continue;
+                string? text = DecodeXlsbFormulaText(parsed, completedRow, column);
+                if (text is not null)
+                {
+                    innerRow[index].type = ExcelDataType.Formula;
+                    innerRow[index].strValue = "=" + text;
+                }
+            }
+            _xlsbRowFormulas.Clear();
+        }
+
         return true;
+    }
+
+    private XlsbFormulaContext CreateXlsbFormulaContext()
+    {
+        var workbookEntry = _xlsxArchive.GetEntry("xl/workbook.bin")!;
+        byte[] workbook = ReadEntryToBytes(workbookEntry.Open(), workbookEntry.Length);
+        var sheetPaths = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var (name, rId) in _worksheetNameToId)
+        {
+            if (_worksheetIdToLocation.TryGetValue(rId, out string? target))
+            {
+                string joined = target.StartsWith('/') ? target[1..] : "xl/" + target;
+                sheetPaths[name] = XlsbFormulaContext.NormalizePartPath(joined);
+            }
+        }
+        byte[]? GetPart(string partName)
+        {
+            var entry = _xlsxArchive.GetEntry(partName);
+            return entry is null ? null : ReadEntryToBytes(entry.Open(), entry.Length);
+        }
+        return XlsbFormulaContext.FromWorkbook(
+            workbook,
+            () => GetSheetNames(),
+            () => XlsbFormulaContext.BuildTableCatalog(
+                GetPart,
+                _xlsxArchive.Entries.Select(entry => entry.FullName),
+                sheetPaths),
+            GetPart);
+    }
+
+    private string? DecodeXlsbFormulaText(byte[] parsed, int row, int column)
+    {
+        var context = _xlsbFormulaContext ??= CreateXlsbFormulaContext();
+        var (tokens, extra, _) = XlsbFormulaDecoder.ReadParsed(parsed, 0);
+        if (tokens.Length > 0 && tokens[0] == 0x01)
+        {
+            if (tokens.Length != 5 || extra.Length < 4)
+                throw new InvalidFileException("invalid XLSB shared/array formula reference");
+            int sourceRow = BinaryPrimitives.ReadInt32LittleEndian(tokens.AsSpan(1, 4));
+            int sourceColumn = BinaryPrimitives.ReadInt32LittleEndian(extra.AsSpan(0, 4));
+            if (!_biffReader.FormulaGroups.TryGetValue((sourceRow, sourceColumn), out var group))
+                throw new InvalidFileException("XLSB formula group definition was not found");
+            if (group.Kind == 0x1AA && (row != sourceRow || column != sourceColumn))
+                return null;
+            parsed = group.Formula;
+        }
+        return XlsbFormulaDecoder.Decode(parsed, context, sheet: ActualSheetName, origin: (column, row));
     }
 
     public override bool Read()

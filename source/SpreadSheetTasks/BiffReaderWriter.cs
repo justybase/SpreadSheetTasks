@@ -302,6 +302,12 @@ namespace SpreadSheetTasks
         internal bool _readCell = false;
         internal int _rowIndex = -1;
 
+        /// <summary>Parsed-formula bytes of the current cell (BrtFmla* records), or null for plain cells.</summary>
+        internal byte[]? _formulaParsed;
+
+        /// <summary>Array (0x1AA) and shared (0x1AB) formula groups by master (row, column).</summary>
+        internal readonly Dictionary<(int Row, int Column), (int Kind, byte[] Formula)> FormulaGroups = new();
+
         internal bool ReadWorksheet()
         {
             if (_data != null)
@@ -343,6 +349,7 @@ namespace SpreadSheetTasks
         {
             _readCell = false;
             _columnNum = -1;
+            _formulaParsed = null;
             //isSharedStringVal = false;
 
             switch (recordId)
@@ -399,12 +406,37 @@ namespace SpreadSheetTasks
                     _readCell = true;
                     _cellType = CellType.sharedString;
                     break;
+                case 0x1AA: // BrtFmlaGroup (array formula definition)
+                case 0x1AB: // BrtFmlaShared (shared formula definition)
+                    {
+                        if (data.Length >= 16)
+                        {
+                            int firstRow = (int)GetDWord(data, 0);
+                            int firstColumn = (int)GetDWord(data, 8);
+                            int formulaOffset = recordId == 0x1AA ? 17 : 16;
+                            byte[] groupFormula = formulaOffset < data.Length
+                                ? data.Slice(formulaOffset).ToArray()
+                                : Array.Empty<byte>();
+                            FormulaGroups[(firstRow, firstColumn)] = ((int)recordId, groupFormula);
+                        }
+                        break;
+                    }
             }
 
             if (_readCell)
             {
                 _columnNum = (int)GetDWord(data, 0);
                 _xfIndex = GetDWord(data, 4) & 0xffffff;
+
+                int formulaOffset = recordId switch
+                {
+                    _formulaString => data.Length >= 12 ? 12 + (int)GetDWord(data, 8) * 2 + 2 : -1,
+                    _formulaNumber => 18,
+                    _formulaBool or _formulaError => 11,
+                    _ => -1,
+                };
+                if (formulaOffset >= 0 && data.Length > formulaOffset + 2)
+                    _formulaParsed = data.Slice(formulaOffset).ToArray();
             }
         }
 

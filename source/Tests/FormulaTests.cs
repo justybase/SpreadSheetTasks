@@ -202,20 +202,225 @@ public class FormulaTests
     }
 
     [Fact]
-    public void XlsbReader_ReturnFormulas_ThrowsUnsupportedFeature()
+    public void XlsbReader_ReturnFormulas_ReturnsFormulaText()
     {
         string dir = NewTempDir();
         try
         {
-            string path = Path.Combine(dir, "plain.xlsb");
+            string path = Path.Combine(dir, "formulas.xlsb");
             using (var writer = new XlsbWriter(path))
             {
                 writer.AddSheet("Data");
-                writer.WriteSheet(new object?[][] { ["a"] }, headers: false);
+                writer.WriteSheet(SampleRows(), headers: false);
             }
 
             using var reader = new XlsxOrXlsbReadOrEdit { ReturnFormulas = true };
-            Assert.Throws<UnsupportedFeatureException>(() => reader.Open(path));
+            reader.Open(path);
+            reader.ActualSheetName = "Data";
+            Assert.True(reader.Read());
+            Assert.Equal(ExcelDataType.Formula, reader.GetExcelDataType(2));
+            Assert.Equal("=B1*3", reader.GetString(2));
+            Assert.Equal("=B1*3", reader.GetValue(2));
+
+            using var reader2 = new XlsxOrXlsbReadOrEdit { ReturnFormulas = true };
+            reader2.Open(path);
+            var rows = reader2.GetRowsOfSheet("Data").ToList();
+            Assert.Equal("=SUM(B1:B2)", rows[1][0]);
+            Assert.Equal("=notformula", rows[1][1]);
+            Assert.Equal("=_xlfn.XLOOKUP(\"a\",A1:A2,B1:B2)", rows[1][2]);
+            // Array anchor carries the formula text; followers keep cached values.
+            Assert.Equal("=A1:B2*2", rows[2][0]);
+            Assert.Equal(9L, rows[2][1]);
+            Assert.Equal("=_xlfn.LET(_xlpm.x,1,_xlpm.x+1)", rows[2][2]);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void XlsbReader_ReturnFormulas_SharedFormulasExpandPerCell()
+    {
+        string dir = NewTempDir();
+        try
+        {
+            string path = Path.Combine(dir, "shared.xlsb");
+            using (var writer = new XlsbWriter(path))
+            {
+                writer.AddSheet("Data");
+                writer.WriteSheet(new object?[][]
+                {
+                    ["h", "v"],
+                    [10, 20],
+                    [20, 40],
+                }, headers: false);
+            }
+            MakeSharedFormulaFile(path);
+
+            using var reader = new XlsxOrXlsbReadOrEdit { ReturnFormulas = true };
+            reader.Open(path);
+            var rows = reader.GetRowsOfSheet("Data").ToList();
+            Assert.Equal("=A2*2", rows[1][1]);
+            Assert.Equal("=A3*2", rows[2][1]);
+
+            using var cached = new XlsxOrXlsbReadOrEdit();
+            cached.Open(path);
+            var cachedRows = cached.GetRowsOfSheet("Data").ToList();
+            Assert.Equal(20L, cachedRows[1][1]);
+            Assert.Equal(40L, cachedRows[2][1]);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    // Rewrites the B2/B3 cells of sheet1.bin as shared-formula members
+    // (PtgExp pointing at B2) plus a BrtFmlaShared group holding A2*2 with
+    // relative references, mirroring xlspy's shared-formula fixture.
+    private static void MakeSharedFormulaFile(string path)
+    {
+        byte[] sheet;
+        using (var archive = ZipFile.OpenRead(path))
+        {
+            using var stream = archive.GetEntry("xl/worksheets/sheet1.bin")!.Open();
+            using var memory = new MemoryStream();
+            stream.CopyTo(memory);
+            sheet = memory.ToArray();
+        }
+
+        static int ReadVarint(byte[] data, ref int offset)
+        {
+            int value = 0;
+            int shift = 0;
+            while (true)
+            {
+                byte b = data[offset++];
+                value |= (b & 0x7F) << shift;
+                if ((b & 0x80) == 0)
+                    return value;
+                shift += 7;
+            }
+        }
+
+        static byte[] Varint(uint value)
+        {
+            var bytes = new List<byte>();
+            while (value >= 0x80)
+            {
+                bytes.Add((byte)((value & 0x7F) | 0x80));
+                value >>= 7;
+            }
+            bytes.Add((byte)value);
+            return bytes.ToArray();
+        }
+
+        static byte[] Record(uint id, byte[] payload)
+            => Varint(id).Concat(Varint((uint)payload.Length)).Concat(payload).ToArray();
+
+        static byte[] Parsed(byte[] tokens)
+            => BitConverter.GetBytes((uint)tokens.Length).Concat(tokens)
+                .Concat(BitConverter.GetBytes(0u)).ToArray();
+
+        var sharedTokens = new byte[] { 0x4C }
+            .Concat(BitConverter.GetBytes(0))
+            .Concat(BitConverter.GetBytes((ushort)0xFFFF))
+            .Concat(new byte[] { 0x1E, 0x02, 0x00, 0x05 })
+            .ToArray();
+        byte[] sharedGroupPayload = BitConverter.GetBytes(1u).Concat(BitConverter.GetBytes(2u))
+            .Concat(BitConverter.GetBytes(1u)).Concat(BitConverter.GetBytes(1u))
+            .Concat(Parsed(sharedTokens)).ToArray();
+
+        using var output = new MemoryStream();
+        int offset = 0;
+        int row = -1;
+        bool insertedGroup = false;
+        while (offset < sheet.Length)
+        {
+            int headerStart = offset;
+            int id = ReadVarint(sheet, ref offset);
+            int length = ReadVarint(sheet, ref offset);
+            int dataStart = offset;
+            int dataEnd = dataStart + length;
+            offset = dataEnd;
+
+            if (id == 0x0000 && length >= 4)
+            {
+                row = BitConverter.ToInt32(sheet, dataStart);
+                output.Write(sheet, headerStart, dataEnd - headerStart);
+                continue;
+            }
+
+            int column = length >= 8 ? BitConverter.ToInt32(sheet, dataStart) : -1;
+            if (id is 0x0002 or 0x0005 && column == 1 && row is 1 or 2)
+            {
+                int style = BitConverter.ToInt32(sheet, dataStart + 4);
+                byte[] tokens = new byte[] { 0x01 }.Concat(BitConverter.GetBytes(1u)).ToArray();
+                byte[] parsed = BitConverter.GetBytes(5u).Concat(tokens)
+                    .Concat(BitConverter.GetBytes(4u)).Concat(BitConverter.GetBytes(1u)).ToArray();
+                byte[] payload = BitConverter.GetBytes(1u).Concat(BitConverter.GetBytes(style))
+                    .Concat(BitConverter.GetBytes(row == 1 ? 20d : 40d))
+                    .Concat(new byte[] { 0x01, 0x00 }).Concat(parsed).ToArray();
+                output.Write(Record(0x0009, payload));
+                if (!insertedGroup)
+                {
+                    output.Write(Record(0x1AB, sharedGroupPayload));
+                    insertedGroup = true;
+                }
+                continue;
+            }
+
+            output.Write(sheet, headerStart, dataEnd - headerStart);
+        }
+        Assert.True(insertedGroup);
+
+        using var updateArchive = ZipFile.Open(path, ZipArchiveMode.Update);
+        updateArchive.GetEntry("xl/worksheets/sheet1.bin")!.Delete();
+        using var entryStream = updateArchive.CreateEntry("xl/worksheets/sheet1.bin").Open();
+        byte[] updated = output.ToArray();
+        entryStream.Write(updated, 0, updated.Length);
+    }
+
+    [Fact]
+    public void XlsbReader_ReturnFormulas_DecodesNamesCrossSheetAndStructuredRefs()
+    {
+        string dir = NewTempDir();
+        try
+        {
+            string path = Path.Combine(dir, "decoded.xlsb");
+            using (var writer = new XlsbWriter(path))
+            {
+                writer.AddSheet("Data");
+                writer.SetDefinedName(new DefinedName("Rate", "Data!$B$1"));
+                writer.WriteSheet(
+                [
+                    ["name", "qty"],
+                    ["a", 2],
+                    ["b", 3],
+                    [new Formula("SUM(Tbl[Qty])", value: 5), new Formula("Rate*2", value: 4)],
+                ], new SheetOptions
+                {
+                    Tables = [new ExcelTable("Tbl", "A1:B3")],
+                }, headers: false);
+                writer.AddSheet("Calc");
+                writer.WriteSheet(new object?[][] { [new Formula("SUM(Data!B2:B3)", value: 5)] }, headers: false);
+            }
+
+            using var reader = new XlsxOrXlsbReadOrEdit { ReturnFormulas = true };
+            reader.Open(path);
+            var dataRows = reader.GetRowsOfSheet("Data").ToList();
+            Assert.Equal("=SUM(Tbl[qty])", dataRows[3][0]);
+            Assert.Equal("=Rate*2", dataRows[3][1]);
+            var calcRows = reader.GetRowsOfSheet("Calc").ToList();
+            Assert.Equal("=SUM('Data'!B2:B3)", calcRows[0][0]);
+
+            // Cached values are unaffected without ReturnFormulas.
+            using var cached = new XlsxOrXlsbReadOrEdit();
+            cached.Open(path);
+            var cachedRows = cached.GetRowsOfSheet("Data").ToList();
+            Assert.Equal(5L, cachedRows[3][0]);
+            Assert.Equal(4L, cachedRows[3][1]);
         }
         finally
         {

@@ -170,7 +170,7 @@ internal sealed class XlsbFormulaContext
         }
     }
 
-    private static string NormalizePartPath(string path)
+    internal static string NormalizePartPath(string path)
     {
         var segments = new List<string>();
         foreach (string segment in path.Replace('\\', '/').Split('/'))
@@ -810,6 +810,111 @@ internal sealed class XlsbFormulaContext
 
     internal static string QuoteSheetName(string title)
         => "'" + title.Replace("'", "''") + "'";
+
+    /// <summary>
+    /// The tables of a package by id, for structured references: owners come
+    /// from each sheet's relationships, names and columns from the table parts.
+    /// </summary>
+    internal static List<XlsbTableInfo> BuildTableCatalog(
+        Func<string, byte[]?> getPart,
+        IEnumerable<string> partNames,
+        IReadOnlyDictionary<string, string> sheetNameToPath)
+    {
+        var owners = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (title, sheetPath) in sheetNameToPath)
+        {
+            byte[]? rels = getPart(SheetRelsPath(sheetPath));
+            if (rels is null)
+                continue;
+            foreach (var (_, type, target) in ParsePackageRelationships(rels))
+            {
+                if (type.EndsWith("/table", StringComparison.Ordinal))
+                    owners[ResolveSheetTarget(sheetPath, target)] = title;
+            }
+        }
+
+        var result = new List<XlsbTableInfo>();
+        foreach (string partName in partNames)
+        {
+            if (!partName.StartsWith("xl/tables/", StringComparison.OrdinalIgnoreCase)
+                || !partName.EndsWith(".bin", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            byte[]? data = getPart(partName);
+            var parsed = data is null ? null : ParseTablePart(data);
+            if (parsed is { } table && table.Name.Length > 0)
+            {
+                result.Add(new XlsbTableInfo(
+                    table.Id,
+                    table.Name,
+                    table.Columns,
+                    owners.TryGetValue(partName, out string? owner) ? owner : null));
+            }
+        }
+        return result;
+    }
+
+    internal static string SheetRelsPath(string sheetPath)
+    {
+        int slash = sheetPath.LastIndexOf('/');
+        return slash < 0
+            ? "_rels/" + sheetPath + ".rels"
+            : sheetPath[..slash] + "/_rels/" + sheetPath[(slash + 1)..] + ".rels";
+    }
+
+    internal static string ResolveSheetTarget(string sheetPath, string target)
+    {
+        if (target.StartsWith('/'))
+            return NormalizePartPath(target[1..]);
+        int slash = sheetPath.LastIndexOf('/');
+        string directory = slash < 0 ? string.Empty : sheetPath[..slash];
+        return NormalizePartPath(directory.Length == 0 ? target : directory + "/" + target);
+    }
+
+    internal static List<(string Id, string Type, string Target)> ParsePackageRelationships(byte[] relsBytes)
+    {
+        var result = new List<(string, string, string)>();
+        using var stream = new MemoryStream(relsBytes);
+        XDocument rels = XDocument.Load(stream);
+        foreach (XElement element in rels.Descendants()
+            .Where(node => node.Name.LocalName == "Relationship"))
+        {
+            result.Add((
+                element.Attribute("Id")?.Value ?? string.Empty,
+                element.Attribute("Type")?.Value ?? string.Empty,
+                element.Attribute("Target")?.Value ?? string.Empty));
+        }
+        return result;
+    }
+
+    internal static (int Id, string Name, string[] Columns)? ParseTablePart(byte[] data)
+    {
+        int tableId = 0;
+        string? tableName = null;
+        var columns = new List<(int Index, string Name)>();
+        foreach (var record in ReadRecords(data))
+        {
+            int length = record.DataEnd - record.DataStart;
+            if (record.Id == 0x157 && length >= 68)
+            {
+                tableId = (int)BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(record.DataStart + 20, 4));
+                tableName = ReadWideString(data, record.DataStart + 64, out _);
+            }
+            else if (record.Id == 0x15B && length >= 28)
+            {
+                int index = (int)BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(record.DataStart, 4));
+                _ = ReadWideString(data, record.DataStart + 24, out int next);
+                string columnName = next + 4 <= record.DataEnd
+                    ? ReadWideString(data, next, out _)
+                    : string.Empty;
+                columns.Add((index, columnName));
+            }
+        }
+        if (tableName is null)
+            return null;
+        return (tableId, tableName, columns.OrderBy(column => column.Index).Select(column => column.Name).ToArray());
+    }
 
     private static byte[] RecordBytes(int recordId, byte[] payload)
     {

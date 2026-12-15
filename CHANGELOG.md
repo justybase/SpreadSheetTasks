@@ -8,6 +8,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- XLSB formula reading (`ReturnFormulas`): BIFF12 parsed formulas are decoded
+  back to text — plain formulas, array anchors (followers keep cached values)
+  and shared formulas expanded per cell — with defined names, external-sheet
+  references and structured table references resolved through a formula
+  context seeded from the workbook. Output matches xlspy's reader.
 - VBA project embedding in `XlsxWriter`: `AddVbaProject` (path, bytes, memory
   or stream; empty projects refused) embeds `xl/vbaProject.bin` byte-for-byte
   and switches the package to the macro-enabled workbook content type with its
