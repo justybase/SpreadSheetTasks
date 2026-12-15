@@ -748,7 +748,29 @@ namespace SpreadSheetTasks
                 CellStyle? cellStyle = null;
                 rowStyles?.TryGetValue(column, out cellStyle);
 
-                object rawVal = _dataColReader.GetValue(column);
+                // Typed primitive columns cannot hold wrapper values (Formula,
+                // StyledCell, ...): skip the boxing GetValue for them and go
+                // straight to the typed getters below.
+                bool plainTyped = _newTypes[column] is not (TypeCode.Object or TypeCode.String)
+                    && typesArray[column] != 5;
+                object rawVal;
+                if (plainTyped)
+                {
+                    if (_dataColReader.IsDBNull(column))
+                    {
+                        if (cellStyle is not null)
+                        {
+                            WriteBlank(column, RegisterStyle(cellStyle));
+                            wroteAnyCell = true;
+                        }
+                        continue;
+                    }
+                    rawVal = DBNull.Value;
+                }
+                else
+                {
+                    rawVal = _dataColReader.GetValue(column);
+                }
                 if (rawVal is StyledCell styledCell)
                 {
                     CellStyle overlay = styledCell.Style;
@@ -765,7 +787,7 @@ namespace SpreadSheetTasks
                     }
                     rawVal = styledCell.Value;
                 }
-                if (rawVal is null or DBNull)
+                if (!plainTyped && rawVal is null or DBNull)
                 {
                     if (cellStyle is not null)
                     {

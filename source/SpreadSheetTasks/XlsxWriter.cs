@@ -108,7 +108,7 @@ namespace SpreadSheetTasks
         /// (matching xlspy and justybase_spreadsheet_tasks). Pass
         /// <see cref="CompressionLevel.Optimal"/> for the previous level-6 behaviour.
         /// </param>
-        public XlsxWriter(string filePath, int bufferSize = 4096, bool InMemoryMode = true, bool useScharedStrings = true, CompressionLevel? _clvl = null)
+        public XlsxWriter(string filePath, int bufferSize = 65536, bool InMemoryMode = true, bool useScharedStrings = true, CompressionLevel? _clvl = null)
         {
             ArgumentNullException.ThrowIfNull(filePath);
             ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
@@ -146,7 +146,7 @@ namespace SpreadSheetTasks
         /// seekable streams. Non-seekable streams fall back to <see cref="CompressionLevel.Optimal"/>.
         /// </param>
         /// <param name="leaveExcelArchiveOpen">If true, the underlying archive is left open when <see cref="Save"/> runs. Defaults to true for the stream ctor; the file-path ctor always sets it to false.</param>
-        public XlsxWriter(Stream stream, int bufferSize = 4096, bool InMemoryMode = true, bool useScharedStrings = true, CompressionLevel? _clvl = null, bool leaveExcelArchiveOpen = true)
+        public XlsxWriter(Stream stream, int bufferSize = 65536, bool InMemoryMode = true, bool useScharedStrings = true, CompressionLevel? _clvl = null, bool leaveExcelArchiveOpen = true)
         {
             ArgumentNullException.ThrowIfNull(stream);
             _excelStreamWasProvided = true;
@@ -1317,7 +1317,23 @@ namespace SpreadSheetTasks
                 CellStyle? cellStyle = null;
                 rowStyles?.TryGetValue(column, out cellStyle);
 
-                object rawVal = _dataColReader.GetValue(column);
+                // Typed primitive columns cannot hold wrapper values (Formula,
+                // StyledCell, ...): skip the boxing GetValue for them and go
+                // straight to the typed getters below.
+                bool plainTyped = _newTypes[column] is not (TypeCode.Object or TypeCode.String)
+                    && typesArray[column] != 5;
+                object rawVal;
+                bool cellIsNull;
+                if (plainTyped)
+                {
+                    cellIsNull = _dataColReader.IsDBNull(column);
+                    rawVal = DBNull.Value;
+                }
+                else
+                {
+                    rawVal = _dataColReader.GetValue(column);
+                    cellIsNull = rawVal is null or DBNull;
+                }
                 if (rawVal is StyledCell styledCell)
                 {
                     CellStyle overlay = styledCell.Style;
@@ -1333,8 +1349,9 @@ namespace SpreadSheetTasks
                         cellStyle = cellStyle is null ? overlay : CellStyle.Merge(cellStyle, overlay);
                     }
                     rawVal = styledCell.Value;
+                    cellIsNull = rawVal is null or DBNull;
                 }
-                if (rawVal is null or DBNull)
+                if (cellIsNull)
                 {
                     if (cellStyle is not null)
                     {
