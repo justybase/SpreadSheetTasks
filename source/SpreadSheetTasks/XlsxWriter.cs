@@ -843,6 +843,22 @@ namespace SpreadSheetTasks
                 rowStyles?.TryGetValue(column, out cellStyle);
 
                 object rawVal = _dataColReader.GetValue(column);
+                if (rawVal is StyledCell styledCell)
+                {
+                    CellStyle overlay = styledCell.Style;
+                    if (boldedStyle)
+                    {
+                        CellStyle headerBase = cellStyle is null
+                            ? new CellStyle { Bold = true }
+                            : CellStyle.Merge(new CellStyle { Bold = true }, cellStyle);
+                        cellStyle = CellStyle.Merge(headerBase, overlay);
+                    }
+                    else
+                    {
+                        cellStyle = cellStyle is null ? overlay : CellStyle.Merge(cellStyle, overlay);
+                    }
+                    rawVal = styledCell.Value;
+                }
                 if (rawVal is null or DBNull)
                 {
                     if (cellStyle is not null)
@@ -930,7 +946,7 @@ namespace SpreadSheetTasks
                     }
                     else
                     {
-                        stringValue = _dataColReader.GetValue(column).ToString()!;
+                        stringValue = rawVal.ToString()!;
                     }
 
                     if (StringsToFormulas && stringValue.Length > 1 && stringValue[0] == '=')
@@ -1567,27 +1583,30 @@ namespace SpreadSheetTasks
                     {
                         continue;
                     }
-                    FontKey key = kvp.Key;
-                    var font = new StringBuilder("<font><sz val=\"11\"/>");
-                    font.Append(key.Color is null ? "<color theme=\"1\"/>" : $"<color rgb=\"FF{key.Color}\"/>");
-                    font.Append("<name val=\"Calibri\"/><family val=\"2\"/><scheme val=\"minor\"/>");
-                    if (key.Bold == true) font.Append("<b/>");
-                    if (key.Italic == true) font.Append("<i/>");
-                    if (key.Underline == true) font.Append("<u/>");
-                    font.Append("</font>");
-                    fonts.Add(font.ToString());
+                    fonts.Add(StyleXml.FontXml(kvp.Key));
                 }
 
-                // ── Fills: none, gray125 plus deduplicated solid fills ──
+                // ── Fills: none, gray125 plus deduplicated fills (solid, pattern, gradient) ──
                 var fills = new List<string>
                 {
                     "<fill><patternFill patternType=\"none\"/></fill>",
                     "<fill><patternFill patternType=\"gray125\"/></fill>",
                 };
-                foreach (string fillColor in _fillRegistry.OrderBy(kvp => kvp.Value).Select(kvp => kvp.Key))
+                foreach (var kvp in _fillRegistry.OrderBy(kvp => kvp.Value))
                 {
-                    fills.Add($"<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FF{fillColor}\"/><bgColor indexed=\"64\"/></patternFill></fill>");
+                    fills.Add(StyleXml.FillXml(kvp.Key));
                 }
+
+                // ── Borders: the empty default plus deduplicated custom borders ──
+                var borders = new List<string>
+                {
+                    "<border><left/><right/><top/><bottom/><diagonal/></border>",
+                };
+                foreach (var kvp in _borderRegistry.OrderBy(kvp => kvp.Value))
+                {
+                    borders.Add(StyleXml.BorderXml(kvp.Key));
+                }
+
                 writer.Write($"<fonts count=\"{fonts.Count}\">");
                 foreach (string font in fonts)
                 {
@@ -1598,8 +1617,12 @@ namespace SpreadSheetTasks
                 {
                     writer.Write(fill);
                 }
-                writer.Write("</fills><borders ");
-                writer.Write("count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs ");
+                writer.Write($"</fills><borders count=\"{borders.Count}\">");
+                foreach (string border in borders)
+                {
+                    writer.Write(border);
+                }
+                writer.Write("</borders><cellStyleXfs ");
                 writer.Write("count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>");
 
                 // Format XFs and style XFs share one index space, so they must be emitted
@@ -1616,24 +1639,20 @@ namespace SpreadSheetTasks
                     StyleComponent component = kvp.Value;
                     CellStyle style = component.Style;
                     var xf = new StringBuilder("<xf ");
-                    xf.Append($"numFmtId=\"{component.NumFmtId}\" fontId=\"{component.FontId}\" fillId=\"{component.FillId}\" borderId=\"0\" xfId=\"0\"");
+                    xf.Append($"numFmtId=\"{component.NumFmtId}\" fontId=\"{component.FontId}\" fillId=\"{component.FillId}\" borderId=\"{component.BorderId}\" xfId=\"0\"");
                     if (component.NumFmtId != 0) xf.Append(" applyNumberFormat=\"1\"");
                     if (component.FontId != 0) xf.Append(" applyFont=\"1\"");
                     if (component.FillId != 0) xf.Append(" applyFill=\"1\"");
-                    List<string>? alignment = null;
-                    if (style.HasAlignment)
-                    {
-                        alignment = new List<string>(3);
-                        if (style.Horizontal is not null) alignment.Add($"horizontal=\"{style.Horizontal}\"");
-                        if (style.Vertical is not null) alignment.Add($"vertical=\"{style.Vertical}\"");
-                        if (style.Wrap is not null) alignment.Add($"wrapText=\"{(style.Wrap.Value ? 1 : 0)}\"");
-                        xf.Append(" applyAlignment=\"1\"");
-                    }
+                    if (component.BorderId != 0) xf.Append(" applyBorder=\"1\"");
+                    Alignment? alignment = StyleResolver.ResolveAlignment(style);
+                    if (alignment is not null) xf.Append(" applyAlignment=\"1\"");
+                    Protection? protection = StyleResolver.ResolveProtection(style);
+                    if (protection is not null) xf.Append(" applyProtection=\"1\"");
+                    if (style.QuotePrefix == true) xf.Append(" quotePrefix=\"1\"");
+                    if (style.PivotButton == true) xf.Append(" pivotButton=\"1\"");
                     xf.Append('>');
-                    if (alignment is not null)
-                    {
-                        xf.Append($"<alignment {string.Join(" ", alignment)}/>");
-                    }
+                    xf.Append(StyleXml.AlignmentXml(alignment));
+                    xf.Append(StyleXml.ProtectionXml(protection));
                     xf.Append("</xf>");
                     customXfs[kvp.Key] = xf.ToString();
                 }

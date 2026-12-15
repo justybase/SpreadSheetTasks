@@ -37,10 +37,11 @@ Status levels:
 |---|---|---|---|
 | Flat style (fill / font colour / bold / italic / underline / number format) | L4 | L4 | `CellStyle`; deduplicated style records. |
 | Alignment + wrap | L3 | L0 | XLSX only today; XLSB throws `NotSupportedException`. Structured `Alignment` planned (Faza 1). |
-| Structured style (`Font`, `PatternFill`, `GradientFill`, `Border`, `Protection`, `Color`) | L0 | L0 | Planned (Faza 1) alongside flat `CellStyle`. |
-| Named styles | L0 | L0 | Planned (Faza 1/5). |
-| Header style + A1 range styles | L4 | L4 | Closed ranges only today; open ranges (`B:D`, `1:1`) planned. |
-| Per-cell `(value, Style)` | L0 | L0 | `FormattedCell` covers `(value, format)`; planned as `StyledCell` (Faza 1). |
+| Structured style (`Font`, `PatternFill`, `GradientFill`+`Stop`, `Border`/`Side`, `Alignment`, `Protection`, `Color`) | L1 | L1 | Implemented (Faza 1) alongside flat `CellStyle`: full font/fill (solid, pattern, gradient), border, alignment/indent/rotation/shrink/reading-order and protection records in XLSX and XLSB. Color supports rgb/indexed/theme+tint/auto. XLSB refuses `relative_indent`, border `vertical`/`horizontal`/`start`/`end`, `outline=false` and `QuotePrefix`/`PivotButton` with `UnsupportedFeatureException`. |
+| `DifferentialStyle` | L0 | L0 | Model type added (Faza 1); conditional-formatting rules consume it in Faza 2. |
+| Named styles (`NamedStyle`) | L0 | L0 | Model type added (Faza 1); writer/model wiring planned with the Workbook model (Faza 5). |
+| Header style + A1 range styles | L4 | L4 | Closed ranges and open-ended keys (`B:D`, `B2:D`, `1:1`) in both writers; open ranges style only rows actually written. |
+| Per-cell `(value, Style)` (`StyledCell`) | L1 | L1 | Implemented (Faza 1) in both writers; overlays header and range styles property-by-property. `FormattedCell` remains available for `(value, format)`. |
 | `SheetOptions`: merges, freeze panes, tab colour, zoom, grid lines, view flags | L1 | L0 | XLSX write implemented (Faza 1); XLSB refuses with `UnsupportedFeatureException` until the records are emitted (Faza 2/5). |
 | `SheetOptions`: fixed column widths | L1 | L1 | Applied over the computed width in both writers. |
 | `SheetOptions`: multiple header rows | L1 | L1 | Header style and AutoFilter start follow the last header row. |

@@ -57,13 +57,29 @@ namespace SpreadSheetTasks
             return result;
         }
 
-        /// <summary>Parses one A1 reference with an attached style.</summary>
+        /// <summary>
+        /// Parses one style reference with an attached style. Besides closed A1 cells and
+        /// ranges it accepts open-ended keys: whole columns (<c>B:D</c>), columns from a row
+        /// down (<c>B2:D</c>) and whole rows (<c>1:3</c>). Open ranges reach Excel's last row
+        /// or column; writers style only the cells of the rows they actually write.
+        /// </summary>
         public static StyleRange ParseStyleRange(string reference, CellStyle style)
         {
             ArgumentNullException.ThrowIfNull(style);
             if (string.IsNullOrWhiteSpace(reference))
             {
                 throw new ArgumentException("Style range keys must be A1 references such as 'A1:D1'.", nameof(reference));
+            }
+
+            if (TryParseOpenColumns(reference, out StyleRange openColumns))
+            {
+                return new StyleRange(openColumns.FirstRow, openColumns.FirstColumn,
+                    openColumns.LastRow, openColumns.LastColumn, style);
+            }
+            if (TryParseOpenRows(reference, out StyleRange openRows))
+            {
+                return new StyleRange(openRows.FirstRow, openRows.FirstColumn,
+                    openRows.LastRow, openRows.LastColumn, style);
             }
 
             int colon = reference.IndexOf(':');
@@ -83,6 +99,170 @@ namespace SpreadSheetTasks
                 throw new ArgumentException($"Range end precedes its start in '{reference}'.", nameof(reference));
             }
             return new StyleRange(firstRow, firstColumn, lastRow, lastColumn, style);
+        }
+
+        private static bool TryParseOpenColumns(string reference, out StyleRange range)
+        {
+            range = default;
+            int colon = reference.IndexOf(':');
+            if (colon < 0 || reference.IndexOf(':', colon + 1) >= 0)
+            {
+                return false;
+            }
+            string startPart = reference[..colon];
+            string endPart = reference[(colon + 1)..];
+
+            // Whole columns "B:D" and columns from a row down "B2:D" (or "$B$2:$D").
+            if (!TryParseColumnPart(startPart, out int firstColumn, out int firstRow))
+            {
+                return false;
+            }
+            if (endPart.Length == 0)
+            {
+                return false;
+            }
+            int endIndex = endPart[0] == '$' ? 1 : 0;
+            int letterEnd = endIndex;
+            while (letterEnd < endPart.Length && char.IsAsciiLetter(endPart[letterEnd]))
+            {
+                letterEnd++;
+            }
+            if (letterEnd == endIndex || letterEnd != endPart.Length)
+            {
+                return false;
+            }
+            if (!TryParseColumn(endPart.AsSpan(endIndex, letterEnd - endIndex), out int lastColumn))
+            {
+                return false;
+            }
+            if (lastColumn < firstColumn)
+            {
+                throw new ArgumentException($"Range end precedes its start in '{reference}'.", nameof(reference));
+            }
+            range = new StyleRange(firstRow, firstColumn, (int)MaxRow - 1, lastColumn, null!);
+            return true;
+        }
+
+        private static bool TryParseOpenRows(string reference, out StyleRange range)
+        {
+            range = default;
+            int colon = reference.IndexOf(':');
+            if (colon < 0 || reference.IndexOf(':', colon + 1) >= 0)
+            {
+                return false;
+            }
+            string startPart = reference[..colon];
+            string endPart = reference[(colon + 1)..];
+            if (!TryParseRowPart(startPart, out int firstRow) || !TryParseRowPart(endPart, out int lastRow))
+            {
+                return false;
+            }
+            if (firstRow < 0 || lastRow < 0 || firstRow >= MaxRow || lastRow >= MaxRow)
+            {
+                throw new ArgumentException($"Invalid A1 range '{reference}'.", nameof(reference));
+            }
+            if (lastRow < firstRow)
+            {
+                throw new ArgumentException($"Range end precedes its start in '{reference}'.", nameof(reference));
+            }
+            range = new StyleRange(firstRow, 0, lastRow, (int)MaxColumn - 1, null!);
+            return true;
+        }
+
+        private static bool TryParseRowPart(string text, out int row)
+        {
+            row = -1;
+            int i = text.StartsWith('$') ? 1 : 0;
+            if (i >= text.Length)
+            {
+                return false;
+            }
+            long value = 0;
+            int start = i;
+            while (i < text.Length && char.IsAsciiDigit(text[i]))
+            {
+                value = value * 10 + (text[i] - '0');
+                if (value > MaxRow)
+                {
+                    return false;
+                }
+                i++;
+            }
+            if (i != text.Length || i == start || value < MinRow)
+            {
+                return false;
+            }
+            row = (int)value - 1;
+            return true;
+        }
+
+        private static bool TryParseColumnPart(string text, out int column, out int row)
+        {
+            column = -1;
+            row = 0;
+            int i = text.StartsWith('$') ? 1 : 0;
+            int letterStart = i;
+            while (i < text.Length && char.IsAsciiLetter(text[i]))
+            {
+                i++;
+            }
+            if (i == letterStart)
+            {
+                return false;
+            }
+            if (!TryParseColumn(text.AsSpan(letterStart, i - letterStart), out column))
+            {
+                return false;
+            }
+            if (i == text.Length)
+            {
+                return true;
+            }
+            if (text[i] == '$')
+            {
+                i++;
+            }
+            int digitStart = i;
+            long rowValue = 0;
+            while (i < text.Length && char.IsAsciiDigit(text[i]))
+            {
+                rowValue = rowValue * 10 + (text[i] - '0');
+                if (rowValue > MaxRow)
+                {
+                    return false;
+                }
+                i++;
+            }
+            if (i != text.Length || i == digitStart || rowValue < MinRow)
+            {
+                return false;
+            }
+            row = (int)rowValue - 1;
+            return true;
+        }
+
+        private static bool TryParseColumn(ReadOnlySpan<char> letters, out int column)
+        {
+            column = -1;
+            if (letters.Length == 0)
+            {
+                return false;
+            }
+            long value = 0;
+            for (int i = 0; i < letters.Length; i++)
+            {
+                if (!char.IsAsciiLetter(letters[i]))
+                {
+                    return false;
+                }
+                value = value * 26 + (char.ToUpperInvariant(letters[i]) - 'A' + 1);
+                if (value > MaxColumn)
+                {
+                    return false;
+                }
+            }
+            column = (int)value - 1;
+            return true;
         }
 
         /// <summary>Parses a single cell or a rectangular A1 range into zero-based bounds.</summary>

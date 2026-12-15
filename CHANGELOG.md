@@ -37,6 +37,23 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   writers refuse text over 32 767 UTF-16 code units (Excel's limit) with
   `ArgumentException` instead of writing it. Off by default for
   compatibility with the historical oversized-cell behaviour.
+- Structured cell styles in `CellStyle` (XLSX and XLSB): `Font` (name,
+  size, bold/italic/underline/strike, vertAlign, outline/shadow/condense/
+  extend, scheme/family/charset), `PatternFill`, `GradientFill` with `Stop`,
+  `Border`/`Side` (including diagonal directions, vertical/horizontal/start/
+  end in XLSX), `Alignment` (wrap, shrink-to-fit, indent, rotation,
+  reading order), `Protection`, `Color` (rgb/indexed/theme+tint/auto) and
+  quote-prefix/pivot-button flags. Structured values override the flat
+  shorthands per property. XLSB now emits alignment, protection and custom
+  border records too (previously threw `NotSupportedException`); the few
+  records it cannot encode are refused with `UnsupportedFeatureException`.
+- Open-ended style ranges (`B:D`, `B2:D`, `1:1`) and per-cell
+  `StyledCell(value, style)` values, which overlay header and range styles
+  property-by-property; open ranges style only the rows actually written.
+- `DifferentialStyle` and `NamedStyle` model types (conditional-formatting
+  and workbook-model wiring follow in later phases).
+- XLSB custom number formats now start at id 167, avoiding a collision with
+  the built-in date format id 166.
 - Full document properties via `ExcelWriter.DocumentProperties`
   (`DocumentProperties`): title, subject, author, manager, company, category,
   keywords, comments, status, timestamps, application name and typed custom

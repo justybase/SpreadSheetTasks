@@ -228,23 +228,35 @@ public class StyleTests
     }
 
     [Fact]
-    public void WriteSheet_Xlsb_RejectsAlignmentAndWrap()
+    public void WriteSheet_Xlsb_SupportsAlignmentAndWrap_AndRejectsUnsupportedFeatures()
     {
         var path = "test_style_alignment.xlsb";
         try
         {
             using (var writer = new XlsbWriter(path))
             {
-                Assert.Throws<NotSupportedException>(() => writer.WriteSheet(
+                Assert.Throws<UnsupportedFeatureException>(() => writer.WriteSheet(
                     CreateTable().CreateDataReader(),
-                    headerStyle: new CellStyle { Horizontal = "center" }));
-                Assert.Throws<NotSupportedException>(() => writer.WriteSheet(
+                    headerStyle: new CellStyle { Alignment = new Alignment(relativeIndent: 1) }));
+                Assert.Throws<UnsupportedFeatureException>(() => writer.WriteSheet(
                     CreateTable().CreateDataReader(),
                     headerStyle: null,
-                    styles: new Dictionary<string, CellStyle> { ["A1"] = new CellStyle { Wrap = true } }));
+                    styles: new Dictionary<string, CellStyle>
+                    {
+                        ["A1"] = new CellStyle { Border = new Border(horizontal: new Side("thin")) },
+                    }));
 
                 writer.AddSheet("Data");
-                writer.WriteSheet(CreateTable().CreateDataReader());
+                writer.WriteSheet(CreateTable().CreateDataReader(),
+                    headerStyle: new CellStyle
+                    {
+                        Horizontal = "center",
+                        Alignment = new Alignment(vertical: "top", shrinkToFit: true),
+                    },
+                    styles: new Dictionary<string, CellStyle>
+                    {
+                        ["A2"] = new CellStyle { Wrap = true, Alignment = new Alignment(indent: 2, textRotation: 45) },
+                    });
             }
 
             using var reader = new XlsxOrXlsbReadOrEdit();

@@ -20,12 +20,15 @@ namespace SpreadSheetTasks
         internal int _nextNumFmtId = 165;
         internal int _nextXfIndex = 4;
 
-        /// <summary>Custom font definitions, keyed by the properties that change the font. Id 1 is the built-in bold font.</summary>
-        internal Dictionary<FontKey, int> _fontRegistry = new() { [new FontKey(null, true, null, null)] = 1 };
-        /// <summary>Custom solid fill colors; ids start at 2 because 0 (none) and 1 (gray125) are built in.</summary>
-        internal Dictionary<string, int> _fillRegistry = new() { };
+        /// <summary>Custom fonts keyed by their resolved definition. Id 1 is the built-in bold font.</summary>
+        internal Dictionary<Font, int> _fontRegistry = new() { [new Font(bold: true)] = 1 };
+        /// <summary>Custom fills keyed by their resolved definition; ids start at 2 because 0 and 1 are built in.</summary>
+        internal Dictionary<IFill, int> _fillRegistry = new();
+        /// <summary>Custom borders keyed by their resolved definition; id 0 is the built-in empty border.</summary>
+        internal Dictionary<Border, int> _borderRegistry = new();
         private int _nextFontId = 2;
         private int _nextFillId = 2;
+        private int _nextBorderId = 1;
 
         /// <summary>Cell style definitions, keyed by style and an optional built-in number-format id.</summary>
         internal Dictionary<(CellStyle Style, int NumFmtIdOverride), int> _styleXfMap = new();
@@ -64,9 +67,14 @@ namespace SpreadSheetTasks
             return xfIndex;
         }
 
+        /// <summary>Validates a style against what this writer's format can represent.</summary>
+        internal virtual void ValidateStyle(CellStyle style)
+        {
+        }
+
         /// <summary>
-        /// Registers a cell style and returns its cellXfs index. Fonts, fills and number
-        /// formats are deduplicated, so cells sharing a style share one Excel style record.
+        /// Registers a cell style and returns its cellXfs index. Fonts, fills, borders and
+        /// number formats are deduplicated, so cells sharing a style share one Excel style record.
         /// </summary>
         /// <param name="style">The style to register.</param>
         /// <param name="numFmtIdOverride">
@@ -76,27 +84,34 @@ namespace SpreadSheetTasks
         internal int RegisterStyle(CellStyle style, int numFmtIdOverride = 0)
         {
             ArgumentNullException.ThrowIfNull(style);
+            ValidateStyle(style);
             int effectiveOverride = style.NumberFormat is null ? numFmtIdOverride : 0;
             var key = (style, effectiveOverride);
             if (_styleXfMap.TryGetValue(key, out int xfIndex))
                 return xfIndex;
 
             int fontId = 0;
-            FontKey fontKey = style.ToFontKey();
-            if (fontKey != new FontKey(null, null, null, null))
+            Font? font = StyleResolver.ResolveFont(style);
+            if (font is not null && !_fontRegistry.TryGetValue(font, out fontId))
             {
-                if (!_fontRegistry.TryGetValue(fontKey, out fontId))
-                {
-                    fontId = _nextFontId++;
-                    _fontRegistry[fontKey] = fontId;
-                }
+                fontId = _nextFontId++;
+                _fontRegistry[font] = fontId;
             }
 
             int fillId = 0;
-            if (style.Fill is not null && !_fillRegistry.TryGetValue(style.Fill, out fillId))
+            IFill? fill = StyleResolver.ResolveFill(style);
+            if (fill is not null && !_fillRegistry.TryGetValue(fill, out fillId))
             {
                 fillId = _nextFillId++;
-                _fillRegistry[style.Fill] = fillId;
+                _fillRegistry[fill] = fillId;
+            }
+
+            int borderId = 0;
+            Border? border = StyleResolver.ResolveBorder(style);
+            if (border is not null && !_borderRegistry.TryGetValue(border, out borderId))
+            {
+                borderId = _nextBorderId++;
+                _borderRegistry[border] = borderId;
             }
 
             int numFmtId = 0;
@@ -115,7 +130,7 @@ namespace SpreadSheetTasks
 
             xfIndex = _nextXfIndex++;
             _styleXfMap[key] = xfIndex;
-            _styleComponents[xfIndex] = new StyleComponent(fontId, fillId, numFmtId, style);
+            _styleComponents[xfIndex] = new StyleComponent(fontId, fillId, numFmtId, borderId, style);
             return xfIndex;
         }
 
@@ -123,6 +138,17 @@ namespace SpreadSheetTasks
         internal void SetStyles(CellStyle? headerStyle, IReadOnlyDictionary<string, CellStyle>? styles)
         {
             List<StyleRange>? parsedRanges = A1Reference.ParseStyleRanges(styles);
+            if (headerStyle is not null)
+            {
+                ValidateStyle(headerStyle);
+            }
+            if (parsedRanges is not null)
+            {
+                foreach (StyleRange range in parsedRanges)
+                {
+                    ValidateStyle(range.Style);
+                }
+            }
             _headerStyle = headerStyle;
             _styleRanges = parsedRanges;
         }
@@ -155,31 +181,6 @@ namespace SpreadSheetTasks
 
             width = 0;
             return false;
-        }
-
-        /// <summary>
-        /// Throws when any configured style needs alignment/wrapping, which is not yet
-        /// supported by the XLSB writer.
-        /// </summary>
-        internal void EnsureNoAlignment()
-        {
-            if (_headerStyle is not null && _headerStyle.HasAlignment)
-            {
-                ThrowAlignmentNotSupported();
-            }
-            if (_styleRanges is not null)
-            {
-                foreach (StyleRange range in _styleRanges)
-                {
-                    if (range.Style.HasAlignment)
-                    {
-                        ThrowAlignmentNotSupported();
-                    }
-                }
-            }
-
-            static void ThrowAlignmentNotSupported() => throw new NotSupportedException(
-                "horizontal/vertical alignment and wrapping are not yet supported for XLSB output.");
         }
 
         /// <summary>
@@ -1189,7 +1190,7 @@ namespace SpreadSheetTasks
         }
     }
 
-    /// <summary>Font, fill and number-format ids of one cellXfs entry together with its style.</summary>
-    internal readonly record struct StyleComponent(int FontId, int FillId, int NumFmtId, CellStyle Style);
+    /// <summary>Font, fill, border and number-format ids of one cellXfs entry together with its style.</summary>
+    internal readonly record struct StyleComponent(int FontId, int FillId, int NumFmtId, int BorderId, CellStyle Style);
 
 }

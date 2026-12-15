@@ -166,9 +166,11 @@ using (var writer = new XlsxWriter("formatted.xlsx"))
 
 Use `CellStyle` with `headerStyle` to format the first written row, and `styles`
 to style arbitrary absolute A1 cells or rectangular ranges. Both `XlsxWriter`
-and `XlsbWriter` support solid fill and font colors, bold, italic, underline
-and number formats. Alignment and text wrapping are supported by XLSX; XLSB
-throws `NotSupportedException` if those properties are requested.
+and `XlsbWriter` support solid fill and font colors, bold, italic, underline,
+number formats, alignment and text wrapping. Structured components let you
+describe the full Excel style with `Font`, `PatternFill`, `GradientFill`,
+`Stop`, `Border`/`Side`, `Alignment`, `Protection` and `Color` (RGB,
+indexed, theme with tint, or automatic).
 
 ```csharp
 using SpreadSheetTasks;
@@ -211,6 +213,45 @@ references are also accepted.
 The same `headerStyle` and `styles` arguments are available on `WriteSheet`
 overloads for `DataTable`, `IDataReader`, typed lists, `object[][]` and
 `FormattedCell?[][]`.
+
+Structured styles use the openpyxl-like value objects. Structured values
+override the flat shorthands property-by-property; both XLSX and XLSB emit
+them:
+
+```csharp
+var headerStyle = new CellStyle
+{
+    PatternFill = new PatternFill("solid", new Color(rgb: "1F4E78")),
+    Font = new Font(name: "Arial", size: 12, bold: true, color: "#FFFFFF"),
+    Border = new Border(bottom: new Side("thin", "808080")),
+    Alignment = new Alignment(horizontal: "center", wrapText: true),
+};
+
+var late = new CellStyle
+{
+    PatternFill = new PatternFill("solid", "FCE4D6"),
+    Font = new Font(bold: true),
+};
+
+writer.WriteSheet(new object?[][]
+{
+    new object?[] { "Product", "Amount", "Status" },
+    new object?[] { "Apples", 1234.5, new StyledCell("Late", late) },
+}, headerStyle: headerStyle, styles: new Dictionary<string, CellStyle>
+{
+    ["B:B"] = new CellStyle { NumberFormat = F.THOUSANDS_SEP },
+});
+```
+
+`styles` keys may be closed A1 ranges, whole columns (`B:B`, `B2:D`) or whole
+rows (`1:1`); open ranges style only the cells of the rows actually written.
+`StyledCell(value, style)` applies a per-cell style on top of the header and
+range styles (just the properties it sets), like a tuple `(value, Style)`.
+`GradientFill` takes a list of `Stop(color, position)`; `Color` supports
+`rgb`, `indexed`, `theme`/`tint` and `auto`. XLSB refuses the few features it
+cannot encode (`relative_indent`, the vertical/horizontal/start/end border
+edges, `outline=false`, quote-prefix/pivot-button flags) with
+`UnsupportedFeatureException`.
 
 ### Sheet options
 

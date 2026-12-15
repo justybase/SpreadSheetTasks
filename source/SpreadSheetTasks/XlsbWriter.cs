@@ -225,6 +225,9 @@ namespace SpreadSheetTasks
         private static readonly byte[] _endFontsMarker = [0xE4, 0x04, 0x00];         // BrtEndFonts (0x0264)
         private static readonly byte[] _beginFillsMarker = [0xDB, 0x04, 0x04];       // BrtBeginFills (0x025B)
         private static readonly byte[] _endFillsMarker = [0xDC, 0x04, 0x00];         // BrtEndFills (0x025C)
+        private static readonly byte[] _beginBordersMarker = [0xE5, 0x04, 0x04];     // BrtBeginBorders (0x0265)
+        private static readonly byte[] _endBordersMarker = [0xE6, 0x04, 0x00];       // BrtEndBorders (0x0266)
+        private static readonly byte[] _beginCellStyleXfsMarker = [0xF2, 0x04, 0x04]; // BrtBeginCellStyleXFs (0x0272)
         private static readonly byte[] _endCellStyleXfsMarker = [0xF3, 0x04, 0x00];  // BrtEndCellStyleXFs (0x0273)
         private static readonly byte[] _endCellXfsMarker = [0xEA, 0x04, 0x00];       // BrtEndCellXFs (0x026A)
 
@@ -256,6 +259,9 @@ namespace SpreadSheetTasks
                 // in ExcelWriter.Save, so a failed write leaves any existing file intact.
                 fs = new FileStream(ConfigureStagedOutput(path), FileMode.CreateNew);
                 sheetCnt = 0;
+                // XLSB reserves built-in format ids 164 and 166 for the date/date-time
+                // formats above, so custom formats start at 167 (as xlspy does).
+                _nextNumFmtId = 167;
                 _useSharedStrings = useSharedStrings;
                 _newExcelFileStream = fs;
                 _excelArchiveFile = new ExcelZipWriter(_newExcelFileStream, compressionLevel, leaveOpen: false);
@@ -287,6 +293,7 @@ namespace SpreadSheetTasks
             ArgumentNullException.ThrowIfNull(stream);
             _excelStreamWasProvided = true;
             sheetCnt = 0;
+            _nextNumFmtId = 167;
             _useSharedStrings = useSharedStrings;
             _newExcelFileStream = stream;
             _excelArchiveFile = new ExcelZipWriter(_newExcelFileStream, compressionLevel, leaveExcelArchiveOpen);
@@ -326,7 +333,6 @@ namespace SpreadSheetTasks
         public override void WriteSheet(IDataReader dataReader, Boolean headers = true, int maxRows = -1, int startingRow = 0, int startingColumn = 0, bool doAutofilter = false)
         {
             _currentStartingColumn = startingColumn;
-            EnsureNoAlignment();
             if (doAutofilter)
             {
                 _autofilterIsOn = true;
@@ -492,6 +498,22 @@ namespace SpreadSheetTasks
                 rowStyles?.TryGetValue(column, out cellStyle);
 
                 object rawVal = _dataColReader.GetValue(column);
+                if (rawVal is StyledCell styledCell)
+                {
+                    CellStyle overlay = styledCell.Style;
+                    if (boldedStyle)
+                    {
+                        CellStyle headerBase = cellStyle is null
+                            ? new CellStyle { Bold = true }
+                            : CellStyle.Merge(new CellStyle { Bold = true }, cellStyle);
+                        cellStyle = CellStyle.Merge(headerBase, overlay);
+                    }
+                    else
+                    {
+                        cellStyle = cellStyle is null ? overlay : CellStyle.Merge(cellStyle, overlay);
+                    }
+                    rawVal = styledCell.Value;
+                }
                 if (rawVal is null or DBNull)
                 {
                     if (cellStyle is not null)
@@ -1184,20 +1206,67 @@ namespace SpreadSheetTasks
             return data;
         }
 
-        private static byte[] BuildXfRecord(int ifmt, int fontId, int fillId, ushort flags)
+        private static byte[] BuildXfRecord(int ifmt, int fontId, int fillId, int borderId, ushort flags,
+            Alignment? alignment = null, Protection? protection = null)
         {
             var data = new byte[18];
             data[0] = 0x2F;
             data[1] = 16;
-            // payload: ixfeParent(0), ifmt, iFont, iFill, ... flags
+            // payload: ixfeParent(0), ifmt, iFont, iFill, iBorder, rotation, indent, alignment, flags, grbit
             BitConverter.TryWriteBytes(data.AsSpan(4, 2), (ushort)ifmt);
             BitConverter.TryWriteBytes(data.AsSpan(6, 2), (ushort)fontId);
             BitConverter.TryWriteBytes(data.AsSpan(8, 2), (ushort)fillId);
-            data[14] = 0x10;
-            data[15] = 0x10;
+            BitConverter.TryWriteBytes(data.AsSpan(10, 2), (ushort)borderId);
+            byte rotation = 0;
+            byte indent = 0;
+            byte alignmentByte = 0x10; // Excel's default: bottom vertical alignment
+            byte flagsByte = 0x10;     // Excel's default: locked
+            if (alignment is not null)
+            {
+                rotation = (byte)(alignment.TextRotation ?? 0);
+                indent = (byte)(alignment.Indent ?? 0);
+                alignmentByte = (byte)(
+                    HorizontalByte(alignment.Horizontal)
+                    | (VerticalByte(alignment.Vertical) << 3)
+                    | (alignment.WrapText == true ? 0x40 : 0)
+                    | (alignment.JustifyLastLine == true ? 0x80 : 0));
+                flagsByte = (byte)(0x10 | (alignment.ShrinkToFit == true ? 0x01 : 0)
+                    | ((alignment.ReadingOrder ?? 0) << 2));
+            }
+            if (protection is not null)
+            {
+                flagsByte = (byte)((flagsByte & 0xCF)
+                    | (protection.Locked is not false ? 0x10 : 0)
+                    | (protection.Hidden == true ? 0x20 : 0));
+            }
+            data[12] = rotation;
+            data[13] = indent;
+            data[14] = alignmentByte;
+            data[15] = flagsByte;
             BitConverter.TryWriteBytes(data.AsSpan(16, 2), flags);
             return data;
         }
+
+        private static byte HorizontalByte(string? value) => value switch
+        {
+            "left" => 1,
+            "center" => 2,
+            "right" => 3,
+            "fill" => 4,
+            "justify" => 5,
+            "centerContinuous" => 6,
+            "distributed" => 7,
+            _ => 0,
+        };
+
+        private static byte VerticalByte(string? value) => value switch
+        {
+            "top" => 0,
+            "center" => 1,
+            "justify" => 3,
+            "distributed" => 4,
+            _ => 2,
+        };
 
         private static int IndexOfBytes(byte[] source, byte[] pattern, int start)
         {
@@ -1222,57 +1291,261 @@ namespace SpreadSheetTasks
         }
 
         /// <summary>
-        /// Writes an explicit RGB BrtColor ([MS-XLSB] 2.4.337): byte 0 packs fValidRGB
-        /// with xColorType 2 (standard ARGB, so the index byte is undefined and ignored),
-        /// then tint, then RGBA.
+        /// Writes a BrtColor ([MS-XLSB] 2.4.337) into eight bytes. RGB colors keep the
+        /// historical SST encoding (fValidRGB with xColorType 2, index byte 0xFF);
+        /// indexed, theme (with tint) and automatic colors follow [MS-XLSB].
         /// </summary>
-        private static void WriteXlsbColor(Span<byte> destination, string rgb)
+        private static void WriteXlsbColor(Span<byte> destination, Color? color)
         {
-            destination[0] = 0x05;
-            destination[1] = 0xFF;
-            destination[2] = 0x00;
-            destination[3] = 0x00;
-            destination[4] = byte.Parse(rgb.AsSpan(0, 2), NumberStyles.HexNumber);
-            destination[5] = byte.Parse(rgb.AsSpan(2, 2), NumberStyles.HexNumber);
-            destination[6] = byte.Parse(rgb.AsSpan(4, 2), NumberStyles.HexNumber);
-            destination[7] = 0xFF;
-        }
-
-        /// <summary>
-        /// Builds a BrtFont record from the one in the template font section, patching
-        /// bold/italic/underline and the font color.
-        /// </summary>
-        private byte[] BuildFontRecord(FontKey key, int templateOffset, int templateRecordLength)
-        {
-            var record = new byte[2 + templateRecordLength];
-            Array.Copy(_stylesBin, templateOffset, record, 0, record.Length);
-
-            ushort fontFlags = (ushort)((key.Bold == true ? 1 : 0) | (key.Italic == true ? 2 : 0));
-            BitConverter.TryWriteBytes(record.AsSpan(4, 2), fontFlags);
-            BitConverter.TryWriteBytes(record.AsSpan(6, 2), (ushort)(key.Bold == true ? 700 : 400));
-            record[10] = (byte)(key.Underline == true ? 1 : 0);
-            if (key.Color is not null)
+            destination.Clear();
+            if (color is null)
             {
-                WriteXlsbColor(record.AsSpan(14, 8), key.Color);
+                return;
             }
-            return record;
+            if (color.Rgb is not null)
+            {
+                string argb = color.Rgb;
+                destination[0] = 0x05;
+                destination[1] = 0xFF;
+                destination[2] = 0x00;
+                destination[3] = 0x00;
+                destination[4] = byte.Parse(argb.AsSpan(2, 2), NumberStyles.HexNumber);
+                destination[5] = byte.Parse(argb.AsSpan(4, 2), NumberStyles.HexNumber);
+                destination[6] = byte.Parse(argb.AsSpan(6, 2), NumberStyles.HexNumber);
+                destination[7] = byte.Parse(argb.AsSpan(0, 2), NumberStyles.HexNumber);
+                return;
+            }
+            if (color.Indexed is int indexed)
+            {
+                if ((uint)indexed > byte.MaxValue)
+                {
+                    throw new ArgumentOutOfRangeException(nameof(color), indexed, "XLSB indexed colors must be 0..255.");
+                }
+                destination[0] = 0x03;
+                destination[1] = (byte)indexed;
+                destination[7] = 0xFF;
+                return;
+            }
+            if (color.Theme is int theme)
+            {
+                destination[0] = 0x07;
+                destination[1] = (byte)theme;
+                short scaled = color.Tint is null
+                    ? (short)0
+                    : (short)Math.Clamp(Math.Round(color.Tint.Value * 32767), -32768, 32767);
+                BitConverter.TryWriteBytes(destination[2..4], scaled);
+                destination[7] = 0xFF;
+                return;
+            }
+            // Automatic color: all zero bytes.
         }
 
-        /// <summary>
-        /// Builds a solid BrtFill record from the "none" fill in the template fill section,
-        /// patching the pattern and the foreground color.
-        /// </summary>
-        private byte[] BuildFillRecord(string rgb, int templateOffset, int templateRecordLength)
+        private static byte[] BuildBrtRecord(uint type, byte[] payload)
         {
-            var record = new byte[2 + templateRecordLength];
-            Array.Copy(_stylesBin, templateOffset, record, 0, record.Length);
+            using var ms = new MemoryStream(payload.Length + 4);
+            WriteBrtRecord(ms, type, payload);
+            return ms.ToArray();
+        }
 
-            record[2] = 0x01; // solid
-            record[3] = 0x00;
-            record[4] = 0x00;
-            record[5] = 0x00;
-            WriteXlsbColor(record.AsSpan(6, 8), rgb);
-            return record;
+        private static byte[] BuildFontRecord(Font font)
+        {
+            var payload = new MemoryStream();
+            using var bw = new BinaryWriter(payload, Encoding.UTF8, leaveOpen: true);
+            ushort flags = 0;
+            if (font.Bold == true) flags |= 0x01;
+            if (font.Italic == true) flags |= 0x02;
+            if (font.Strike == true) flags |= 0x08;
+            if (font.Outline == true) flags |= 0x10;
+            if (font.Shadow == true) flags |= 0x20;
+            if (font.Condense == true) flags |= 0x40;
+            if (font.Extend == true) flags |= 0x80;
+            double heightValue = font.Size is null ? 220 : Math.Round(font.Size.Value * 20);
+            ushort height = (ushort)Math.Clamp(heightValue, 0x14, 0x1FFF);
+            ushort weight = (ushort)(font.Bold == true ? 700 : 400);
+            ushort baseline = font.VertAlign switch
+            {
+                "superscript" => 1,
+                "subscript" => 2,
+                _ => 0,
+            };
+            byte underline = font.Underline switch
+            {
+                "single" => 0x01,
+                "double" => 0x02,
+                "singleAccounting" => 0x21,
+                "doubleAccounting" => 0x22,
+                _ => 0x00,
+            };
+            bw.Write(height);
+            bw.Write(flags);
+            bw.Write(weight);
+            bw.Write(baseline);
+            bw.Write(underline);
+            bw.Write((byte)(font.Family ?? 2));
+            bw.Write((byte)(font.Charset ?? 0));
+            bw.Write((byte)0);
+            var colorBytes = new byte[8];
+            WriteXlsbColor(colorBytes, font.Color);
+            bw.Write(colorBytes);
+            byte scheme = font.Scheme switch
+            {
+                "major" => 1,
+                "minor" => 2,
+                _ => (byte)(font.Name is null ? 2 : 0),
+            };
+            bw.Write(scheme);
+            string name = font.Name ?? "Calibri";
+            byte[] nameBytes = Encoding.Unicode.GetBytes(name);
+            bw.Write((uint)name.Length);
+            bw.Write(nameBytes);
+            bw.Flush();
+            return BuildBrtRecord(0x002B, payload.ToArray());
+        }
+
+        private static readonly Dictionary<string, int> _patternFillBytes = new(StringComparer.Ordinal)
+        {
+            ["none"] = 0, ["solid"] = 1, ["mediumGray"] = 2, ["darkGray"] = 3, ["lightGray"] = 4,
+            ["darkHorizontal"] = 5, ["darkVertical"] = 6, ["darkDown"] = 7, ["darkUp"] = 8,
+            ["darkGrid"] = 9, ["darkTrellis"] = 10, ["lightHorizontal"] = 11, ["lightVertical"] = 12,
+            ["lightDown"] = 13, ["lightUp"] = 14, ["lightGrid"] = 15, ["lightTrellis"] = 16,
+            ["gray125"] = 17, ["gray0625"] = 18,
+        };
+
+        private static readonly Dictionary<string, byte> _borderStyleBytes = new(StringComparer.Ordinal)
+        {
+            ["thin"] = 0x01, ["medium"] = 0x02, ["dashed"] = 0x03, ["dotted"] = 0x04,
+            ["thick"] = 0x05, ["double"] = 0x06, ["hair"] = 0x07, ["mediumDashed"] = 0x08,
+            ["dashDot"] = 0x09, ["mediumDashDot"] = 0x0A, ["dashDotDot"] = 0x0B,
+            ["mediumDashDotDot"] = 0x0C, ["slantDashDot"] = 0x0D,
+        };
+
+        private static byte[] BuildFillRecord(IFill fill)
+        {
+            var payload = new MemoryStream();
+            using var bw = new BinaryWriter(payload, Encoding.UTF8, leaveOpen: true);
+            var colorBytes = new byte[8];
+            if (fill is GradientFill gradient)
+            {
+                bw.Write((uint)0x28); // gradient fill marker
+                WriteXlsbColor(colorBytes, null);
+                bw.Write(colorBytes);
+                bw.Write(colorBytes);
+                bool linear = gradient.FillType == "linear";
+                bw.Write((uint)(linear ? 0 : 1));
+                double angle = linear && gradient.Degree is not null
+                    ? (360 - gradient.Degree.Value) % 360
+                    : 0.0;
+                bw.Write(angle);
+                if (linear)
+                {
+                    bw.Write(0.0);
+                    bw.Write(0.0);
+                    bw.Write(0.0);
+                    bw.Write(0.0);
+                }
+                else
+                {
+                    bw.Write(gradient.Left ?? 0.0);
+                    bw.Write(gradient.Right ?? 1.0);
+                    bw.Write(gradient.Top ?? 0.0);
+                    bw.Write(gradient.Bottom ?? 1.0);
+                }
+                bw.Write((uint)gradient.Stops.Count);
+                foreach (Stop stopItem in gradient.Stops)
+                {
+                    WriteXlsbColor(colorBytes, stopItem.Color);
+                    bw.Write(colorBytes);
+                    bw.Write(stopItem.Position);
+                }
+            }
+            else
+            {
+                PatternFill pattern = (PatternFill)fill;
+                bw.Write((uint)_patternFillBytes[pattern.FillType ?? "none"]);
+                WriteXlsbColor(colorBytes, pattern.StartColor);
+                bw.Write(colorBytes);
+                WriteXlsbColor(colorBytes, pattern.EndColor);
+                bw.Write(colorBytes);
+                bw.Write(new byte[48]); // unused gradient fields
+            }
+            bw.Flush();
+            return BuildBrtRecord(0x002D, payload.ToArray());
+        }
+
+        private static byte[] BuildBorderRecord(Border border)
+        {
+            var payload = new MemoryStream();
+            using var bw = new BinaryWriter(payload, Encoding.UTF8, leaveOpen: true);
+            byte diagonal = 0;
+            if (border.EffectiveDiagonalDown) diagonal |= 0x01;
+            if (border.EffectiveDiagonalUp) diagonal |= 0x02;
+            bw.Write(diagonal);
+            var colorBytes = new byte[8];
+            foreach (Side? side in new[] { border.Top, border.Bottom, border.Left, border.Right, border.Diagonal })
+            {
+                byte style = side?.Style is not null ? _borderStyleBytes[side.Style] : (byte)0;
+                bw.Write(style);
+                bw.Write((byte)0);
+                WriteXlsbColor(colorBytes, side?.Color);
+                bw.Write(colorBytes);
+            }
+            bw.Flush();
+            return BuildBrtRecord(0x002E, payload.ToArray());
+        }
+
+        internal override void ValidateStyle(CellStyle style)
+        {
+            Alignment? alignment = StyleResolver.ResolveAlignment(style);
+            if (alignment?.RelativeIndent is not null)
+            {
+                throw new UnsupportedFeatureException("relative_indent is not supported for XLSB output.");
+            }
+            Border? border = StyleResolver.ResolveBorder(style);
+            if (border is not null)
+            {
+                var unsupported = new List<string>();
+                foreach (var (name, side) in new[]
+                {
+                    ("vertical", border.Vertical), ("horizontal", border.Horizontal),
+                    ("start", border.Start), ("end", border.End),
+                })
+                {
+                    if (side is not null && !side.IsEmpty)
+                    {
+                        unsupported.Add(name);
+                    }
+                }
+                if (border.Outline is false)
+                {
+                    unsupported.Add("outline=False");
+                }
+                if (unsupported.Count > 0)
+                {
+                    throw new UnsupportedFeatureException(
+                        "XLSB output does not support border " + string.Join(", ", unsupported) + ".");
+                }
+            }
+            Font? font = StyleResolver.ResolveFont(style);
+            if (font?.Name is { Length: > 31 })
+            {
+                throw new ArgumentException("XLSB font names are limited to 31 characters.", nameof(style));
+            }
+            if (style.NumberFormat is { Length: > 255 })
+            {
+                throw new ArgumentException("XLSB number formats are limited to 255 characters.", nameof(style));
+            }
+            if (StyleResolver.ResolveFill(style) is GradientFill gradient && gradient.Stops.Count > 256)
+            {
+                throw new ArgumentException("XLSB gradients support at most 256 stops.", nameof(style));
+            }
+            if (style.QuotePrefix == true || style.PivotButton == true)
+            {
+                throw new UnsupportedFeatureException("quotePrefix/pivotButton cell format flags are not supported for XLSB output.");
+            }
+            if (StyleResolver.ResolveFont(style)?.Color?.Indexed is int indexed && (uint)indexed > byte.MaxValue)
+            {
+                throw new ArgumentOutOfRangeException(nameof(style), indexed, "XLSB indexed colors must be 0..255.");
+            }
         }
 
         private byte[] BuildStylesBytes()
@@ -1308,14 +1581,13 @@ namespace SpreadSheetTasks
             int fontsStart = IndexOfBytes(_stylesBin, _beginFontsMarker, 0);
             if (fontsStart < 0) return _stylesBin;
             int firstFont = fontsStart + 7;
-            int fontRecordLength = _stylesBin[firstFont + 1];
             int fontsEnd = IndexOfBytes(_stylesBin, _endFontsMarker, firstFont);
             int fillsStart = fontsEnd < 0 ? -1 : IndexOfBytes(_stylesBin, _beginFillsMarker, fontsEnd);
             if (fontsEnd < 0 || fillsStart < 0) return _stylesBin;
 
             ms.Write(_stylesBin, fontsStart, 3);
             var fontsCount = new byte[4];
-            BitConverter.TryWriteBytes(fontsCount, _fontRegistry.Count + 1); // two built-in fonts, seed covers the bold one
+            BitConverter.TryWriteBytes(fontsCount, 2 + _fontRegistry.Count(kvp => kvp.Value >= 2));
             ms.Write(fontsCount);
             ms.Write(_stylesBin, firstFont, fontsEnd - firstFont);
             foreach (var kvp in _fontRegistry.OrderBy(kvp => kvp.Value))
@@ -1324,16 +1596,15 @@ namespace SpreadSheetTasks
                 {
                     continue;
                 }
-                ms.Write(BuildFontRecord(kvp.Key, firstFont, fontRecordLength));
+                ms.Write(BuildFontRecord(kvp.Key));
             }
             ms.Write(_stylesBin, fontsEnd, 3);
 
-            // ── Fills: none + gray125 plus deduplicated solid fills ──
+            // ── Fills: none + gray125 plus deduplicated fills (solid, pattern, gradient) ──
             int firstFill = fillsStart + 7;
-            int fillRecordLength = _stylesBin[firstFill + 1];
             int fillsEnd = IndexOfBytes(_stylesBin, _endFillsMarker, firstFill);
-            int cellXfRecStart = fillsEnd < 0 ? -1 : IndexOfBytes(_stylesBin, _endCellStyleXfsMarker, fillsEnd);
-            if (fillsEnd < 0 || cellXfRecStart < 0) return _stylesBin;
+            int bordersStart = fillsEnd < 0 ? -1 : IndexOfBytes(_stylesBin, _beginBordersMarker, fillsEnd);
+            if (fillsEnd < 0 || bordersStart < 0) return _stylesBin;
 
             ms.Write(_stylesBin, fillsStart, 3);
             var fillsCount = new byte[4];
@@ -1342,15 +1613,34 @@ namespace SpreadSheetTasks
             ms.Write(_stylesBin, firstFill, fillsEnd - firstFill);
             foreach (var kvp in _fillRegistry.OrderBy(kvp => kvp.Value))
             {
-                ms.Write(BuildFillRecord(kvp.Key, firstFill, fillRecordLength));
+                ms.Write(BuildFillRecord(kvp.Key));
             }
             ms.Write(_stylesBin, fillsEnd, 3);
 
-            // ── Borders, cellStyleXFs from template ──
-            ms.Write(_stylesBin, fillsEnd + 3, cellXfRecStart + 3 - (fillsEnd + 3));
+            // ── Borders: the built-in empty border plus deduplicated custom borders ──
+            int firstBorder = bordersStart + 7;
+            int bordersEnd = IndexOfBytes(_stylesBin, _endBordersMarker, firstBorder);
+            int cellStyleXfsStart = bordersEnd < 0 ? -1 : IndexOfBytes(_stylesBin, _beginCellStyleXfsMarker, bordersEnd);
+            if (bordersEnd < 0 || cellStyleXfsStart < 0) return _stylesBin;
+
+            ms.Write(_stylesBin, bordersStart, 3);
+            var bordersCount = new byte[4];
+            BitConverter.TryWriteBytes(bordersCount, 1 + _borderRegistry.Count);
+            ms.Write(bordersCount);
+            ms.Write(_stylesBin, firstBorder, bordersEnd - firstBorder);
+            foreach (var kvp in _borderRegistry.OrderBy(kvp => kvp.Value))
+            {
+                ms.Write(BuildBorderRecord(kvp.Key));
+            }
+            ms.Write(_stylesBin, bordersEnd, 3);
+
+            // ── cellStyleXFs from template ──
+            int cellXfRecStart = IndexOfBytes(_stylesBin, _endCellStyleXfsMarker, cellStyleXfsStart);
+            if (cellXfRecStart < 0) return _stylesBin;
+            ms.Write(_stylesBin, cellStyleXfsStart, cellXfRecStart + 3 - cellStyleXfsStart);
 
             // Find the end of the cellXFs section to copy the rest of the template after it.
-            int cellXfSectionEnd = IndexOfBytes(_stylesBin, _endCellXfsMarker, cellXfRecStart);
+            int cellXfSectionEnd = IndexOfBytes(_stylesBin, _endCellXfsMarker, cellXfRecStart + 3);
             if (cellXfSectionEnd < 0) return _stylesBin;
 
             // ── Build custom cellXFs section ──
@@ -1360,24 +1650,33 @@ namespace SpreadSheetTasks
             BitConverter.TryWriteBytes(xfHeader, (ushort)totalXf);
             WriteBrtRecord(ms, 0x0269, xfHeader);
 
-            ms.Write(BuildXfRecord(0, 0, 0, 0x0000));
-            ms.Write(BuildXfRecord(164, 0, 0, 0x0001));
-            ms.Write(BuildXfRecord(166, 0, 0, 0x0001));
-            ms.Write(BuildXfRecord(0, 1, 0, 0x0000));
+            ms.Write(BuildXfRecord(0, 0, 0, 0, 0x0000));
+            ms.Write(BuildXfRecord(164, 0, 0, 0, 0x0001));
+            ms.Write(BuildXfRecord(166, 0, 0, 0, 0x0001));
+            ms.Write(BuildXfRecord(0, 1, 0, 0, 0x0000));
 
             // Format XFs and style XFs share one index space, so they must be emitted
             // in index order: the position in cellXfs is the value a cell references.
             var customXfs = new SortedDictionary<int, byte[]>();
             foreach (var kvp in _formatXfMap)
             {
-                customXfs[kvp.Value] = BuildXfRecord(_formatRegistry[kvp.Key], 0, 0, 0x0001);
+                customXfs[kvp.Value] = BuildXfRecord(_formatRegistry[kvp.Key], 0, 0, 0, 0x0001);
             }
             foreach (var kvp in _styleComponents)
             {
                 StyleComponent component = kvp.Value;
+                Alignment? alignment = StyleResolver.ResolveAlignment(component.Style);
+                Protection? protection = StyleResolver.ResolveProtection(component.Style);
+                ushort flags = (ushort)(
+                    (component.NumFmtId != 0 ? 0x01 : 0)
+                    | (component.FontId != 0 ? 0x02 : 0)
+                    | (alignment is not null ? 0x04 : 0)
+                    | (component.BorderId != 0 ? 0x08 : 0)
+                    | (component.FillId != 0 ? 0x10 : 0)
+                    | (protection is not null ? 0x20 : 0));
                 customXfs[kvp.Key] = BuildXfRecord(
-                    component.NumFmtId, component.FontId, component.FillId,
-                    component.NumFmtId != 0 ? (ushort)0x0001 : (ushort)0x0000);
+                    component.NumFmtId, component.FontId, component.FillId, component.BorderId,
+                    flags, alignment, protection);
             }
             foreach (var xf in customXfs.Values)
             {
