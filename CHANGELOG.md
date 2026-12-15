@@ -8,6 +8,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Full-fidelity CLI `convert` (no longer refused): same-format conversions
+  go through the Workbook model/updaters preserving the package, and
+  cross-format saves (model `Save` to the other format, and CLI convert)
+  rewrite values, named styles and assignments through the writers.
 - Named styles: `ExcelWriter.AddNamedStyle` emits cellStyleXfs/cellStyles
   definitions in both streaming writers (XLSX XML, XLSB BrtStyle records,
   "Normal" override supported); the Workbook model parses named styles on

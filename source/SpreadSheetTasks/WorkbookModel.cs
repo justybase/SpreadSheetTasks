@@ -410,7 +410,11 @@ public sealed class Workbook : IDisposable
     /// cells through the format updater (everything else in the package is
     /// preserved). Without a path, the source file is overwritten through
     /// the updater's atomic publish. A workbook from <see cref="Create"/>
-    /// requires a path and is written through the streaming writers.
+    /// requires a path and is written through the streaming writers; saving
+    /// a loaded workbook to the other format (.xlsx/.xlsm vs .xlsb) also
+    /// rewrites it through the writers (values, named styles and style
+    /// assignments carried over; formulas, file cell styles and package
+    /// objects are not) and rebinds the model to the new file.
     /// </summary>
     public void Save(string? path = null)
     {
@@ -424,6 +428,15 @@ public sealed class Workbook : IDisposable
         {
             throw new NotSupportedException(
                 "A workbook loaded from a remote (http/https) URI is read-only and cannot be saved.");
+        }
+        if (path is not null && IsCrossFormatDestination(path))
+        {
+            // Cross-format saves rewrite the workbook through the streaming
+            // writers: sheet values, named style definitions and per-cell
+            // style assignments are carried over, but formulas (cached values
+            // are written), per-cell file styles and package objects are not.
+            SaveNew(path);
+            return;
         }
         var stylesByName = new Dictionary<string, NamedStyle>(StringComparer.OrdinalIgnoreCase);
         foreach (NamedStyle style in _namedStyles)
@@ -512,6 +525,15 @@ public sealed class Workbook : IDisposable
             // to the original source.
             _sourcePath = Path.GetFullPath(path);
         }
+    }
+
+    private bool IsCrossFormatDestination(string path)
+    {
+        string extension = Path.GetExtension(path);
+        bool destinationIsXlsb = string.Equals(extension, ".xlsb", StringComparison.OrdinalIgnoreCase);
+        bool destinationIsXlsxLike = string.Equals(extension, ".xlsx", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(extension, ".xlsm", StringComparison.OrdinalIgnoreCase);
+        return (destinationIsXlsb && !_isXlsb) || (destinationIsXlsxLike && _isXlsb);
     }
 
     private void SaveNew(string? path)

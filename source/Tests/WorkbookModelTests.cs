@@ -80,6 +80,38 @@ public class WorkbookModelTests
         }
     }
 
+    [Theory]
+    [InlineData(".xlsx", ".xlsb")]
+    [InlineData(".xlsb", ".xlsx")]
+    public void Workbook_SaveCrossFormat_RebindsAndEdits(string sourceExtension, string destinationExtension)
+    {
+        string path = CreateWorkbook(sourceExtension);
+        string output = SylvanInteropTestHelpers.CreateTempExcelPath(destinationExtension);
+        try
+        {
+            using (var workbook = Workbook.Load(path))
+            {
+                workbook["Data"]["B2"] = 321;
+                workbook.Save(output);
+                workbook["Data"]["B2"] = 654;
+                workbook.Save();
+            }
+
+            using var reloaded = Workbook.Load(output);
+            Assert.Equal(["Data", "Lists"], reloaded.Sheets.Select(sheet => sheet.Name).ToArray());
+            Assert.Equal(654L, reloaded["Data"]["B2"]);
+            Assert.Equal("North", reloaded["Data"]["A2"]);
+
+            using var source = Workbook.Load(path);
+            Assert.Equal(120L, source["Data"]["B2"]);
+        }
+        finally
+        {
+            File.Delete(path);
+            File.Delete(output);
+        }
+    }
+
     [Fact]
     public void Workbook_SaveInPlace_OverwritesSource()
     {

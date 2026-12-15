@@ -1700,9 +1700,10 @@ SpreadSheetTasks.Cli diff left.xlsx right.xlsx   # exit 1 when cells differ
 
 Commands: `inspect` (sheets, sizes, states, object counts and defined-name
 count, text or `--json`), `sheets`, `validate` (`--quick` skips reading
-rows), `convert --values-only` (streams cell values to the destination
-format; full-fidelity cross-format convert is refused pending a
-part-preserving copy),
+rows), `convert` (full fidelity through the Workbook model: same-format
+conversions preserve the package via the updaters, cross-format
+conversions rewrite values, named styles and assignments through the
+writers) and `convert --values-only` (streams cell values),
 `extract` (CSV/JSONL/JSON to stdout or an atomically written file, with
 `--header/--no-header`, `--formulas`, `--limit` and `--all-sheets` into a
 directory), `replace` (CSV/JSONL/JSON input with optional `--coerce` typing

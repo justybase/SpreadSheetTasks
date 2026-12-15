@@ -1,5 +1,6 @@
 using SpreadSheetTasks;
 using SpreadSheetTasks.Cli;
+using System.IO.Compression;
 
 namespace Tests;
 
@@ -158,9 +159,48 @@ public class CliTests
             Assert.Equal(["Data", "Lists"], reader.GetSheetNames());
             Assert.Equal("Feb", reader.GetRowsOfSheet("Data").ElementAt(2)[0]);
 
-            var (refusedCode, _, refusedError) = Run("convert", source, destination + ".again.xlsx");
-            Assert.Equal(1, refusedCode);
-            Assert.Contains("Workbook model", refusedError);
+            var (fullCode, fullOutput, _) = Run("convert", source, destination + ".again.xlsx");
+            Assert.Equal(0, fullCode);
+            Assert.Contains("Converted", fullOutput);
+            Assert.DoesNotContain("(values only)", fullOutput);
+        }
+        finally
+        {
+            File.Delete(source);
+            File.Delete(destination);
+        }
+    }
+
+    [Fact]
+    public void Convert_FullFidelitySameFormat_PreservesTablePart()
+    {
+        string source = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsx");
+        string destination = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsx");
+        try
+        {
+            using (var writer = new XlsxWriter(source))
+            {
+                writer.AddSheet("Data");
+                writer.WriteSheet(new object?[][]
+                {
+                    ["Region", "Sales"],
+                    ["North", 120],
+                }, new SheetOptions
+                {
+                    Tables = [new ExcelTable("SalesTable", "A1:B2")],
+                }, headers: false);
+            }
+
+            var (code, output, _) = Run("convert", source, destination);
+            Assert.Equal(0, code);
+            Assert.Contains("Converted", output);
+
+            using var archive = ZipFile.OpenRead(destination);
+            Assert.Contains(archive.Entries, entry => entry.FullName == "xl/tables/table1.xml");
+
+            using var reader = new XlsxOrXlsbReadOrEdit();
+            reader.Open(destination);
+            Assert.Equal("North", reader.GetRowsOfSheet("Data").ElementAt(1)[0]);
         }
         finally
         {

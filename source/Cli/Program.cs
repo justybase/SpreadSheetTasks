@@ -9,7 +9,7 @@ namespace SpreadSheetTasks.Cli;
 
 /// <summary>
 /// Command line front end mirroring xlspy's CLI: inspect, sheets, validate,
-/// convert (values only), extract, replace and diff workbooks.
+/// convert, extract, replace and diff workbooks.
 /// </summary>
 public static class Program
 {
@@ -701,8 +701,10 @@ public static class Program
             throw new CliException("source and destination are the same file");
         if (!parsed.Has("values-only"))
         {
-            throw new CliException(
-                "full-fidelity convert needs the Workbook model, which is not implemented yet; use --values-only");
+            using var workbook = Workbook.Load(source);
+            workbook.Save(destination);
+            stdout.WriteLine($"Converted {source} -> {destination}");
+            return 0;
         }
 
         using var reader = OpenReader(source);
