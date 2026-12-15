@@ -8,6 +8,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Sparse point edits in both updaters (`UpdateCells`): set individual cells by
+  A1 reference on `XlsxUpdater` and `XlsbUpdater`, preserving untouched rows
+  and cells byte-for-byte, with optional per-cell XF style indexes (style-only
+  edits keep the value, null clears the cell). Merged-range targets (other
+  than the top-left cell) and edits into array/shared/data-table formula
+  groups are refused; formulas encode through the format back-ends (XLSB via
+  the BIFF12 compiler against the existing workbook context), shared-string
+  counts and the XLSB binary index stay consistent, recalculation is
+  invalidated when formulas change, and failures leave the package unchanged.
 - XLSB formula reading (`ReturnFormulas`): BIFF12 parsed formulas are decoded
   back to text — plain formulas, array anchors (followers keep cached values)
   and shared formulas expanded per cell — with defined names, external-sheet

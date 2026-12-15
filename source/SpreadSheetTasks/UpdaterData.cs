@@ -1,5 +1,6 @@
 using System.Collections;
 using System.Data;
+using System.Globalization;
 
 namespace SpreadSheetTasks;
 
@@ -130,6 +131,73 @@ internal sealed class UpdaterRows
         if (value is FormattedCell formatted)
             return formatted.Value;
         return value;
+    }
+
+    /// <summary>Sentinel for a style-only edit (the cell keeps its value).</summary>
+    internal static readonly object CellEditKeep = new();
+
+    internal readonly record struct CellEdit(object? Value, int? Style)
+    {
+        internal bool Keep => ReferenceEquals(Value, CellEditKeep);
+    }
+
+    /// <summary>
+    /// Canonicalizes point-edit references and style indexes, mirroring xlspy's
+    /// `_normalize_cell_edits`: single cells only, duplicates after
+    /// canonicalization refused, style-only addresses keep their value.
+    /// </summary>
+    internal static (
+        Dictionary<string, (int Column, int Row)> Coords,
+        Dictionary<string, object?> Values,
+        Dictionary<string, CellEdit> Targets)
+        NormalizeCellEdits(
+            IReadOnlyDictionary<string, object?> cells,
+            IReadOnlyDictionary<string, int>? styles,
+            string duplicateMessage)
+    {
+        var coords = new Dictionary<string, (int, int)>(StringComparer.Ordinal);
+        var values = new Dictionary<string, object?>(StringComparer.Ordinal);
+        var styleIds = new Dictionary<string, int>(StringComparer.Ordinal);
+
+        string CanonicalRef(string reference, out int column, out int row)
+        {
+            var bounds = A1Reference.ParseRangeBounds(reference);
+            if (bounds.FirstColumn != bounds.LastColumn || bounds.FirstRow != bounds.LastRow)
+                throw new ArgumentException("a single cell reference is required");
+            column = bounds.FirstColumn;
+            row = bounds.FirstRow;
+            return UpdaterXmlUtils.ColumnToLetters(column) + (row + 1).ToString(CultureInfo.InvariantCulture);
+        }
+
+        foreach (var (reference, value) in cells)
+        {
+            string canonical = CanonicalRef(reference, out int column, out int row);
+            if (!coords.TryAdd(canonical, (column, row)))
+                throw new ArgumentException(duplicateMessage.Replace("{ref}", canonical));
+            values[canonical] = Unwrap(value);
+        }
+
+        if (styles is not null)
+        {
+            foreach (var (reference, xf) in styles)
+            {
+                string canonical = CanonicalRef(reference, out int column, out int row);
+                if (xf < 0 || xf >= 0xFFFFFF)
+                    throw new ArgumentException($"invalid cell style index {xf} for {canonical}");
+                coords.TryAdd(canonical, (column, row));
+                styleIds[canonical] = xf;
+            }
+        }
+
+        var targets = new Dictionary<string, CellEdit>(StringComparer.Ordinal);
+        foreach (var (reference, value) in values)
+            targets[reference] = new CellEdit(value, styleIds.TryGetValue(reference, out int xf) ? xf : null);
+        foreach (var (reference, xf) in styleIds)
+        {
+            if (!targets.ContainsKey(reference))
+                targets[reference] = new CellEdit(CellEditKeep, xf);
+        }
+        return (coords, values, targets);
     }
 
     internal static bool IsEmpty(object? value)

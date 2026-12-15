@@ -1430,6 +1430,24 @@ name or unknown worksheet fails the replacement without changing the package.
 `GetDefinedNames()`, `SetDefinedName(...)` and `RemoveDefinedName(name, scope)`
 — where removal tombstones the name slot so stored formula indexes stay valid.
 
+Both updaters also offer sparse point edits through
+`UpdateCells(sheet, cells, styles)`:
+
+```csharp
+updater.UpdateCells("Data", new Dictionary<string, object?>
+{
+    ["B2"] = new Formula("A1+B1", value: 30),
+    ["A2"] = 99,
+    ["B1"] = null, // clears the cell
+}, new Dictionary<string, int> { ["A1"] = 2 }); // style-only: keeps the value
+```
+
+Untouched rows and cells are preserved byte-for-byte, new rows are inserted in
+order, and edits into merged ranges (other than the top-left cell) or into
+array/shared/data-table formula groups are refused before anything is staged.
+A failed edit leaves the package unchanged; editing or writing formulas
+requests recalculation on load (and drops the calculation chain).
+
 When a pivot cache uses the replaced worksheet as its source, the updater also
 changes the source range and record count and marks the cache and dependent
 pivot table for refresh on opening in Excel. It does not require Excel or COM

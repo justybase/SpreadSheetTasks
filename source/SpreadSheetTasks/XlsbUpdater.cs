@@ -124,6 +124,664 @@ public sealed class XlsbUpdater : IDisposable
         ApplyWorkbookContext(context);
     }
 
+    /// <summary>
+    /// Sets sparse cell values on a worksheet, preserving untouched rows and
+    /// styles. <paramref name="styles"/> maps addresses to cell XF indexes; an
+    /// address only in <paramref name="styles"/> keeps its value (or becomes a
+    /// styled blank). A null value clears the cell. Edits into merged ranges
+    /// (other than their top-left cell) and into array/shared/data-table
+    /// formula groups are refused, as in xlspy.
+    /// </summary>
+    public void UpdateCells(string sheetName, IReadOnlyDictionary<string, object?> cells,
+        IReadOnlyDictionary<string, int>? styles = null)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(sheetName);
+        ArgumentException.ThrowIfNullOrWhiteSpace(sheetName);
+        ArgumentNullException.ThrowIfNull(cells);
+
+        if (!_sheetNameToPath.TryGetValue(sheetName, out string? sheetPath))
+            throw new KeyNotFoundException($"XlsbUpdater: worksheet '{sheetName}' was not found.");
+
+        var (coords, values, targets) = UpdaterRows.NormalizeCellEdits(
+            cells, styles, "duplicate cell address {ref}");
+        if (targets.Count == 0)
+            return;
+
+        byte[] data = _package.GetPart(sheetPath);
+        var scan = ScanBinSheet(data);
+
+        foreach (var (reference, value) in values)
+        {
+            if (value is null)
+                continue;
+            var (col, row) = coords[reference];
+            foreach (var merge in scan.Merges)
+            {
+                if (merge.FirstColumn <= col && col <= merge.LastColumn
+                    && merge.FirstRow <= row && row <= merge.LastRow
+                    && (col != merge.FirstColumn || row != merge.FirstRow))
+                {
+                    throw new ArgumentException("merged cells must use their top-left cell");
+                }
+            }
+        }
+        foreach (var (reference, _) in values)
+        {
+            var (col, row) = coords[reference];
+            foreach (var group in scan.Groups)
+            {
+                if (group.FirstColumn <= col && col <= group.LastColumn
+                    && group.FirstRow <= row && row <= group.LastRow)
+                {
+                    throw new ArgumentException("editing members of array/shared/data-table formulas is unsupported");
+                }
+            }
+        }
+
+        bool hasFormulas = values.Values.Any(value => value is Formula or DataTableFormula);
+        byte[]? originalWorkbook = hasFormulas ? _package.GetPart("xl/workbook.bin") : null;
+        XlsbFormulaContext? context = hasFormulas ? CreateFormulaContext() : null;
+
+        // Encode everything before staging any change, including all formulas.
+        foreach (var (reference, value) in values)
+        {
+            var (col, row) = coords[reference];
+            _ = EncodeUpdateCell(value, col, 0, context, sheetName, row);
+        }
+
+        var (patched, removedSharedRefs) = RebuildBinRows(data, scan, targets, coords, context, sheetName);
+        patched = PatchBinDimension(patched, scan, coords);
+
+        var updates = new Dictionary<string, byte[]> { [sheetPath] = patched };
+        var removed = new List<string>();
+        if (context is not null)
+            updates["xl/workbook.bin"] = context.WriteWorkbook(originalWorkbook!);
+
+        string? patchedSstPath = null;
+        if (removedSharedRefs > 0)
+        {
+            string candidatePath = _sharedStringsPath ?? "xl/sharedStrings.bin";
+            if (_package.Contains(candidatePath))
+            {
+                updates[candidatePath] = PatchSstCount(_package.GetPart(candidatePath), removedSharedRefs);
+                patchedSstPath = candidatePath;
+            }
+        }
+
+        InvalidateCalculation(updates, removed);
+        DropBinBinaryIndex(updates, removed, sheetPath);
+        ApplyParts(updates, removed);
+
+        if (removedSharedRefs > 0 && _sharedStrings is not null)
+        {
+            _sharedStrings.TotalCount = (uint)Math.Max(0, (long)_sharedStrings.TotalCount - removedSharedRefs);
+            if (patchedSstPath is not null && updates.TryGetValue(patchedSstPath, out byte[]? patchedSst))
+                _sharedStrings.Buffer = patchedSst;
+        }
+    }
+
+    private sealed record BinSheetScan(
+        int BeginStart,
+        int BeginEnd,
+        int EndStart,
+        List<(int Start, int Row)> Rows,
+        List<(int FirstRow, int LastRow, int FirstColumn, int LastColumn)> Merges,
+        List<(int FirstRow, int LastRow, int FirstColumn, int LastColumn)> Groups,
+        (int HeaderStart, int DataEnd, (int FirstRow, int LastRow, int FirstColumn, int LastColumn) Range)? Dimension,
+        (int FirstColumn, int FirstRow, int LastColumn, int LastRow)? CellBounds);
+
+    private static BinSheetScan ScanBinSheet(byte[] data)
+    {
+        int? beginStart = null;
+        int beginEnd = 0;
+        int? endStart = null;
+        var rows = new List<(int, int)>();
+        var merges = new List<(int, int, int, int)>();
+        var groups = new List<(int, int, int, int)>();
+        (int, int, (int, int, int, int))? dimension = null;
+        (int, int, int, int)? bounds = null;
+        int? currentRow = null;
+        int previousColumn = -1;
+
+        (int, int, int, int) ReadRange(int offset)
+            => ((int)BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(offset, 4)),
+                (int)BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(offset + 4, 4)),
+                (int)BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(offset + 8, 4)),
+                (int)BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(offset + 12, 4)));
+
+        foreach (var record in XlsbFormulaContext.ReadRecords(data))
+        {
+            int kind = record.Id;
+            int length = record.DataEnd - record.DataStart;
+            if (kind > 0x12)
+            {
+                if (kind == 0x91 && beginStart is null)
+                {
+                    beginStart = record.HeaderStart;
+                    beginEnd = record.DataEnd;
+                }
+                else if (kind == 0x92 && endStart is null)
+                {
+                    endStart = record.HeaderStart;
+                }
+                else if (kind == 0x94 && dimension is null)
+                {
+                    if (length != 16)
+                        throw new InvalidFileException("XLSB dimension record has the wrong size");
+                    dimension = (record.HeaderStart, record.DataEnd, ReadRange(record.DataStart));
+                }
+                else if (kind == 0xB0 || (kind >= 0x1AA && kind <= 0x1AC))
+                {
+                    if (length < 16)
+                        throw new InvalidFileException($"XLSB record 0x{kind:X} is cut short");
+                    (kind == 0xB0 ? merges : groups).Add(ReadRange(record.DataStart));
+                }
+                continue;
+            }
+            if (beginStart is null || endStart is not null)
+                continue;
+            if (kind == 0)
+            {
+                if (length < 4)
+                    throw new InvalidFileException("XLSB row record is cut short");
+                currentRow = (int)BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(record.DataStart, 4));
+                previousColumn = -1;
+                rows.Add((record.HeaderStart, currentRow.Value));
+            }
+            else if (currentRow is not null)
+            {
+                int column;
+                if (kind >= 0xC)
+                {
+                    column = previousColumn + 1;
+                }
+                else
+                {
+                    if (length < 4)
+                        throw new InvalidFileException("XLSB cell record is cut short");
+                    column = (int)BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(record.DataStart, 4));
+                }
+                previousColumn = column;
+                if (column < 16384)
+                {
+                    bounds = bounds is null
+                        ? (column, currentRow.Value, column, currentRow.Value)
+                        : (Math.Min(bounds.Value.Item1, column), Math.Min(bounds.Value.Item2, currentRow.Value),
+                           Math.Max(bounds.Value.Item3, column), Math.Max(bounds.Value.Item4, currentRow.Value));
+                }
+            }
+        }
+        if (beginStart is null || endStart is null)
+            throw new InvalidFileException("XLSB worksheet has no complete sheet data");
+        return new BinSheetScan(beginStart.Value, beginEnd, endStart.Value, rows, merges, groups, dimension, bounds);
+    }
+
+    private static byte[] PatchSstCount(byte[] sst, int removedSharedRefs)
+    {
+        using var output = new MemoryStream();
+        foreach (var record in XlsbFormulaContext.ReadRecords(sst))
+        {
+            if (record.Id == 0x9F)
+            {
+                int length = record.DataEnd - record.DataStart;
+                if (length < 8)
+                    throw new InvalidDataException("The XLSB shared strings begin record is cut short.");
+                uint count = BinaryPrimitives.ReadUInt32LittleEndian(sst.AsSpan(record.DataStart, 4));
+                uint unique = BinaryPrimitives.ReadUInt32LittleEndian(sst.AsSpan(record.DataStart + 4, 4));
+                using var payload = new MemoryStream();
+                Span<byte> bytes = stackalloc byte[4];
+                BinaryPrimitives.WriteUInt32LittleEndian(bytes, (uint)Math.Max(0, (long)count - removedSharedRefs));
+                payload.Write(bytes);
+                BinaryPrimitives.WriteUInt32LittleEndian(bytes, unique);
+                payload.Write(bytes);
+                TableRules.WriteBrtRecord(output, 0x9F, payload.ToArray());
+            }
+            else
+            {
+                output.Write(sst, record.HeaderStart, record.DataEnd - record.HeaderStart);
+            }
+        }
+        return output.ToArray();
+    }
+
+    private void DropBinBinaryIndex(Dictionary<string, byte[]> updates, List<string> removed, string sheetPath)
+    {
+        string relsPath = XlsbFormulaContext.SheetRelsPath(sheetPath);
+        byte[]? relsBytes = updates.TryGetValue(relsPath, out byte[]? pending)
+            ? pending
+            : _package.TryGetPart(relsPath);
+        if (relsBytes is null)
+            return;
+        XDocument rels;
+        using (var relsStream = new MemoryStream(relsBytes))
+            rels = XDocument.Load(relsStream);
+        XElement root = rels.Root!;
+        XNamespace ns = root.Name.Namespace;
+        bool indexRemoved = false;
+        string? partPath = null;
+        foreach (XElement element in root.Elements(ns + "Relationship").ToList())
+        {
+            string type = element.Attribute("Type")?.Value ?? string.Empty;
+            if (!type.EndsWith("/xlBinaryIndex", StringComparison.Ordinal))
+                continue;
+            string? target = element.Attribute("Target")?.Value;
+            if (target is not null)
+                partPath = XlsbFormulaContext.ResolveSheetTarget(sheetPath, target);
+            element.Remove();
+            indexRemoved = true;
+        }
+        if (!indexRemoved)
+            return;
+
+        updates[relsPath] = Encoding.UTF8.GetBytes(rels.ToString());
+        if (partPath is not null)
+        {
+            if (!removed.Contains(partPath))
+                removed.Add(partPath);
+            const string contentTypesPath = "[Content_Types].xml";
+            byte[]? contentTypes = updates.TryGetValue(contentTypesPath, out byte[]? pendingTypes)
+                ? pendingTypes
+                : _package.TryGetPart(contentTypesPath);
+            if (contentTypes is not null)
+            {
+                using var typesStream = new MemoryStream(contentTypes);
+                XDocument types = XDocument.Load(typesStream);
+                XElement? typesRoot = types.Root;
+                if (typesRoot is not null)
+                {
+                    XNamespace typesNs = typesRoot.Name.Namespace;
+                    var overrides = typesRoot.Elements(typesNs + "Override")
+                        .Where(element => string.Equals(
+                            element.Attribute("PartName")?.Value, "/" + partPath, StringComparison.Ordinal))
+                        .ToList();
+                    if (overrides.Count > 0)
+                    {
+                        foreach (XElement element in overrides)
+                            element.Remove();
+                        updates[contentTypesPath] = Encoding.UTF8.GetBytes(types.ToString());
+                    }
+                }
+            }
+        }
+    }
+
+    private (byte[] Patched, int RemovedSharedRefs) RebuildBinRows(
+        byte[] data,
+        BinSheetScan scan,
+        Dictionary<string, UpdaterRows.CellEdit> targets,
+        Dictionary<string, (int Column, int Row)> coords,
+        XlsbFormulaContext? context,
+        string sheetName)
+    {
+        var byRow = new Dictionary<int, SortedDictionary<int, UpdaterRows.CellEdit>>();
+        foreach (var (reference, edit) in targets)
+        {
+            var (col, row) = coords[reference];
+            if (!byRow.TryGetValue(row, out var edits))
+            {
+                edits = new SortedDictionary<int, UpdaterRows.CellEdit>();
+                byRow[row] = edits;
+            }
+            edits[col] = edit;
+        }
+
+        using var output = new MemoryStream();
+        output.Write(data, 0, scan.BeginEnd);
+        int cursor = scan.BeginEnd;
+        int removedSharedRefs = 0;
+        var pendingRows = byRow.Keys.OrderBy(row => row).ToList();
+        int nextPending = 0;
+        for (int i = 0; i < scan.Rows.Count; i++)
+        {
+            var (rowStart, row) = scan.Rows[i];
+            int rowEnd = i + 1 < scan.Rows.Count ? scan.Rows[i + 1].Start : scan.EndStart;
+            output.Write(data, cursor, rowStart - cursor);
+            while (nextPending < pendingRows.Count && pendingRows[nextPending] < row)
+            {
+                int newRow = pendingRows[nextPending++];
+                if (!byRow.TryGetValue(newRow, out var newEdits))
+                    continue;
+                byte[] newRowBytes = NewBinRowBytes(newRow, newEdits, context, sheetName);
+                output.Write(newRowBytes, 0, newRowBytes.Length);
+                byRow.Remove(newRow);
+            }
+            if (byRow.TryGetValue(row, out var edits))
+            {
+                var (edited, count) = PatchBinRow(
+                    data.AsSpan(rowStart, rowEnd - rowStart).ToArray(), edits, context, sheetName, row);
+                output.Write(edited, 0, edited.Length);
+                removedSharedRefs += count;
+                byRow.Remove(row);
+            }
+            else
+            {
+                output.Write(data, rowStart, rowEnd - rowStart);
+            }
+            cursor = rowEnd;
+        }
+        output.Write(data, cursor, scan.EndStart - cursor);
+        foreach (int row in byRow.Keys.OrderBy(row => row).ToList())
+        {
+            byte[] newRowBytes = NewBinRowBytes(row, byRow[row], context, sheetName);
+            output.Write(newRowBytes, 0, newRowBytes.Length);
+        }
+        output.Write(data, scan.EndStart, data.Length - scan.EndStart);
+        return (output.ToArray(), removedSharedRefs);
+    }
+
+    private byte[] NewBinRowBytes(
+        int row, SortedDictionary<int, UpdaterRows.CellEdit> edits,
+        XlsbFormulaContext? context, string sheetName)
+    {
+        var payload = new byte[25];
+        BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(0, 4), (uint)row);
+        payload[8] = 0x2C;
+        payload[9] = 0x01;
+        payload[13] = 0x01;
+        BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(17, 4), (uint)edits.Keys.Min());
+        BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(21, 4), (uint)edits.Keys.Max());
+        using var output = new MemoryStream();
+        TableRules.WriteBrtRecord(output, 0x0000, payload);
+        foreach (var (column, edit) in edits)
+        {
+            byte[] cell = EncodeEntry(edit, column, 0, context, sheetName, row);
+            output.Write(cell, 0, cell.Length);
+        }
+        return output.ToArray();
+    }
+
+    private (byte[] RowBytes, int RemovedSharedRefs) PatchBinRow(
+        byte[] rowData,
+        SortedDictionary<int, UpdaterRows.CellEdit> edits,
+        XlsbFormulaContext? context,
+        string sheetName,
+        int row)
+    {
+        var pending = new SortedDictionary<int, UpdaterRows.CellEdit>(edits);
+        using var output = new MemoryStream();
+        int removedShared = 0;
+        int previousColumn = -1;
+        int lastColumn = pending.Keys.Max();
+        byte[]? rowHeader = null;
+        foreach (var record in XlsbFormulaContext.ReadRecords(rowData))
+        {
+            int kind = record.Id;
+            byte[] payload = rowData.AsSpan(record.DataStart, record.DataEnd - record.DataStart).ToArray();
+            if (kind == 0)
+            {
+                rowHeader = payload;
+                continue;
+            }
+            if (kind is >= 1 and <= 0x12)
+            {
+                int column;
+                int fullKind;
+                byte[] fullPayload;
+                if (kind >= 0xC)
+                {
+                    column = previousColumn + 1;
+                    fullKind = kind - 0xB;
+                    fullPayload = BitConverter.GetBytes((uint)column).Concat(payload).ToArray();
+                }
+                else
+                {
+                    column = (int)BinaryPrimitives.ReadUInt32LittleEndian(payload.AsSpan(0, 4));
+                    fullKind = kind;
+                    fullPayload = payload;
+                }
+                previousColumn = column;
+                lastColumn = Math.Max(lastColumn, column);
+
+                foreach (int newColumn in pending.Keys.Where(candidate => candidate < column).ToList())
+                {
+                    byte[] cell = EncodeEntry(pending[newColumn], newColumn, 0, context, sheetName, row);
+                    output.Write(cell, 0, cell.Length);
+                    pending.Remove(newColumn);
+                }
+
+                if (pending.TryGetValue(column, out UpdaterRows.CellEdit edit))
+                {
+                    pending.Remove(column);
+                    uint current = BinaryPrimitives.ReadUInt32LittleEndian(fullPayload.AsSpan(4, 4));
+                    if (edit.Keep)
+                    {
+                        byte[] newPayload = fullPayload.ToArray();
+                        BinaryPrimitives.WriteUInt32LittleEndian(
+                            newPayload.AsSpan(4, 4), (current & 0xFF000000u) | (uint)edit.Style!.Value);
+                        TableRules.WriteBrtRecord(output, (uint)fullKind, newPayload);
+                    }
+                    else
+                    {
+                        int style = edit.Style is null
+                            ? (int)current
+                            : (int)((current & 0xFF000000u) | (uint)edit.Style.Value);
+                        byte[] cell = EncodeUpdateCell(edit.Value, column, style, context, sheetName, row);
+                        output.Write(cell, 0, cell.Length);
+                        if (fullKind == 7)
+                            removedShared++;
+                    }
+                }
+                else if (kind >= 0xC)
+                {
+                    TableRules.WriteBrtRecord(output, (uint)fullKind, fullPayload);
+                }
+                else
+                {
+                    output.Write(rowData, record.HeaderStart, record.DataEnd - record.HeaderStart);
+                }
+            }
+            else
+            {
+                output.Write(rowData, record.HeaderStart, record.DataEnd - record.HeaderStart);
+            }
+        }
+
+        foreach (var (column, edit) in pending)
+        {
+            byte[] cell = EncodeEntry(edit, column, 0, context, sheetName, row);
+            output.Write(cell, 0, cell.Length);
+        }
+
+        if (rowHeader is null)
+            throw new InvalidDataException("row header was not found");
+        if (rowHeader.Length >= 25)
+        {
+            int firstColumn = (int)BinaryPrimitives.ReadUInt32LittleEndian(rowHeader.AsSpan(17, 4));
+            BinaryPrimitives.WriteUInt32LittleEndian(
+                rowHeader.AsSpan(17, 4), (uint)Math.Min(firstColumn, edits.Keys.Min()));
+            BinaryPrimitives.WriteUInt32LittleEndian(rowHeader.AsSpan(21, 4), (uint)lastColumn);
+        }
+
+        using var result = new MemoryStream();
+        TableRules.WriteBrtRecord(result, 0x0000, rowHeader);
+        result.Write(output.ToArray());
+        return (result.ToArray(), removedShared);
+    }
+
+    private byte[] EncodeEntry(
+        UpdaterRows.CellEdit edit, int column, int currentStyle,
+        XlsbFormulaContext? context, string sheetName, int row)
+    {
+        int style = edit.Style ?? currentStyle;
+        return EncodeUpdateCell(edit.Keep ? null : edit.Value, column, style, context, sheetName, row);
+    }
+
+    private byte[] EncodeUpdateCell(
+        object? value, int column, int style, XlsbFormulaContext? context, string sheetName, int row)
+    {
+        using var output = new MemoryStream();
+        Span<byte> header = stackalloc byte[8];
+        BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(0, 4), (uint)column);
+        BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(4, 4), (uint)style);
+        if (value is null)
+        {
+            TableRules.WriteBrtRecord(output, 0x0001, header.ToArray());
+            return output.ToArray();
+        }
+        if (value is ArrayFormula arrayFormula)
+        {
+            return EncodeArrayFormulaCell(arrayFormula, column, style, context, sheetName, row);
+        }
+        if (value is DataTableFormula)
+        {
+            throw new UnsupportedFeatureException(
+                "an XLSB workbook cannot store a data-table formula; write it to XLSX");
+        }
+        if (value is Formula formula)
+        {
+            if (formula.ArrayRef is not null)
+                throw new ArgumentException("update_cells supports scalar formulas only");
+            if (formula.SpillRef is not null)
+                throw new UnsupportedFeatureException("update_cells cannot write dynamic-array formulas");
+            string normalized = FormulaTextEncoder.Encode(formula.Text);
+            byte[] parsed = XlsbFormulaCompiler.Compile(
+                normalized, context!, sheet: sheetName, originColumn: column, originRow: row);
+            WriteFormulaRecord(output, column, style, formula.Value, parsed);
+            return output.ToArray();
+        }
+        if (value is bool boolean)
+        {
+            using var payload = new MemoryStream();
+            payload.Write(header);
+            payload.WriteByte(boolean ? (byte)1 : (byte)0);
+            TableRules.WriteBrtRecord(output, 0x0004, payload.ToArray());
+            return output.ToArray();
+        }
+        double? serial = value switch
+        {
+            DateTime dateTime => ToExcelDateSerial(dateTime),
+            DateTimeOffset dateTimeOffset => ToExcelDateSerial(dateTimeOffset.DateTime),
+            DateOnly dateOnly => ToExcelDateSerial(dateOnly.ToDateTime(TimeOnly.MinValue)),
+            _ => null,
+        };
+        if (serial is { } dateSerial)
+        {
+            using var payload = new MemoryStream();
+            payload.Write(header);
+            Span<byte> numberBytes = stackalloc byte[8];
+            BinaryPrimitives.WriteDoubleLittleEndian(numberBytes, dateSerial);
+            payload.Write(numberBytes);
+            TableRules.WriteBrtRecord(output, 0x0005, payload.ToArray());
+            return output.ToArray();
+        }
+        if (value is sbyte or byte or short or ushort or int or uint or long or ulong
+            or float or double or decimal)
+        {
+            double number = Convert.ToDouble(value, CultureInfo.InvariantCulture);
+            if (!double.IsFinite(number))
+                throw new ArgumentException("numeric cell values must be finite");
+            using var payload = new MemoryStream();
+            payload.Write(header);
+            Span<byte> numberBytes = stackalloc byte[8];
+            BinaryPrimitives.WriteDoubleLittleEndian(numberBytes, number);
+            payload.Write(numberBytes);
+            TableRules.WriteBrtRecord(output, 0x0005, payload.ToArray());
+            return output.ToArray();
+        }
+        if (value is string text)
+        {
+            if (text.Length > 32767)
+            {
+                throw new ArgumentException(
+                    $"cell text exceeds Excel's 32767-character limit ({text.Length} UTF-16 code units)");
+            }
+            using var payload = new MemoryStream();
+            payload.Write(header);
+            byte[] wide = XlsbFormulaContext.WideString(text);
+            payload.Write(wide, 0, wide.Length);
+            TableRules.WriteBrtRecord(output, 0x0006, payload.ToArray());
+            return output.ToArray();
+        }
+        throw new ArgumentException($"unsupported cell value {value.GetType().Name}");
+    }
+
+    private byte[] EncodeArrayFormulaCell(
+        ArrayFormula arrayFormula, int column, int style,
+        XlsbFormulaContext? context, string sheetName, int row)
+    {
+        var bounds = A1Reference.ParseRangeBounds(arrayFormula.Ref);
+        if (bounds.FirstColumn != column || bounds.FirstRow != row)
+            throw new ArgumentException("array formula must be written in its top-left cell");
+        string normalized = FormulaTextEncoder.Encode(arrayFormula.Text);
+        byte[] group = XlsbFormulaCompiler.Compile(
+            normalized, context!, sheet: sheetName,
+            originColumn: bounds.FirstColumn, originRow: bounds.FirstRow);
+        using var output = new MemoryStream();
+        byte[] anchorTokens = new byte[5];
+        anchorTokens[0] = 0x01;
+        BinaryPrimitives.WriteUInt32LittleEndian(anchorTokens.AsSpan(1, 4), (uint)row);
+        byte[] anchorExtra = new byte[4];
+        BinaryPrimitives.WriteUInt32LittleEndian(anchorExtra, (uint)column);
+        WriteFormulaRecord(output, column, style, arrayFormula.Value,
+            XlsbFormulaContext.ParsedFormula(anchorTokens, anchorExtra));
+        using var groupPayload = new MemoryStream();
+        Span<byte> groupHeader = stackalloc byte[16];
+        BinaryPrimitives.WriteUInt32LittleEndian(groupHeader.Slice(0, 4), (uint)bounds.FirstRow);
+        BinaryPrimitives.WriteUInt32LittleEndian(groupHeader.Slice(4, 4), (uint)bounds.LastRow);
+        BinaryPrimitives.WriteUInt32LittleEndian(groupHeader.Slice(8, 4), (uint)bounds.FirstColumn);
+        BinaryPrimitives.WriteUInt32LittleEndian(groupHeader.Slice(12, 4), (uint)bounds.LastColumn);
+        groupPayload.Write(groupHeader);
+        groupPayload.WriteByte(0x01);
+        groupPayload.Write(group, 0, group.Length);
+        TableRules.WriteBrtRecord(output, 0x1AA, groupPayload.ToArray());
+        return output.ToArray();
+    }
+
+    private static byte[] PatchBinDimension(
+        byte[] patched, BinSheetScan scan,
+        Dictionary<string, (int Column, int Row)> coords)
+    {
+        int minColumn = int.MaxValue;
+        int minRow = int.MaxValue;
+        int maxColumn = int.MinValue;
+        int maxRow = int.MinValue;
+        void Include(int col, int row)
+        {
+            minColumn = Math.Min(minColumn, col);
+            maxColumn = Math.Max(maxColumn, col);
+            minRow = Math.Min(minRow, row);
+            maxRow = Math.Max(maxRow, row);
+        }
+        foreach (var (col, row) in coords.Values)
+            Include(col, row);
+        if (scan.CellBounds is { } bounds)
+        {
+            Include(bounds.FirstColumn, bounds.FirstRow);
+            Include(bounds.LastColumn, bounds.LastRow);
+        }
+        if (scan.Dimension is { } dimension && dimension.Range != (0, 0, 0, 0))
+        {
+            Include(dimension.Range.FirstColumn, dimension.Range.FirstRow);
+            Include(dimension.Range.LastColumn, dimension.Range.LastRow);
+        }
+
+        using var payload = new MemoryStream();
+        Span<byte> word = stackalloc byte[4];
+        foreach (uint value in new[] { (uint)minRow, (uint)maxRow, (uint)minColumn, (uint)maxColumn })
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(word, value);
+            payload.Write(word);
+        }
+        byte[] record = RecordBytesForDimension(payload.ToArray());
+        if (scan.Dimension is { } existing && existing.HeaderStart <= scan.BeginStart)
+        {
+            using var output = new MemoryStream();
+            output.Write(patched, 0, existing.HeaderStart);
+            output.Write(record, 0, record.Length);
+            output.Write(patched, existing.DataEnd, patched.Length - existing.DataEnd);
+            return output.ToArray();
+        }
+        return XlsbFormulaContext.ReplaceRecords(patched, new[] { 0x94 }, record, new[] { 0x85, 0x91 });
+    }
+
+    private static byte[] RecordBytesForDimension(byte[] payload)
+    {
+        using var stream = new MemoryStream();
+        TableRules.WriteBrtRecord(stream, 0x94, payload);
+        return stream.ToArray();
+    }
+
     private XlsbFormulaContext CreateFormulaContext()
     {
         byte[] workbook = _package.GetPart("xl/workbook.bin");
@@ -137,14 +795,28 @@ public sealed class XlsbUpdater : IDisposable
     private void ApplyWorkbookContext(XlsbFormulaContext context)
     {
         byte[] original = _package.GetPart("xl/workbook.bin");
-        byte[] updated = XlsbFormulaContext.PatchRecalculation(context.WriteWorkbook(original));
-        _package.SetPart("xl/workbook.bin", updated);
-        RemoveCalcChainIfPresent();
+        var updates = new Dictionary<string, byte[]>
+        {
+            ["xl/workbook.bin"] = context.WriteWorkbook(original),
+        };
+        var removed = new List<string>();
+        InvalidateCalculation(updates, removed);
+        ApplyParts(updates, removed);
     }
 
-    private void RemoveCalcChainIfPresent()
+    // Asks Excel to recalculate on load and drops the calculation chain
+    // (its entries would name cells whose formulas may have changed).
+    private void InvalidateCalculation(Dictionary<string, byte[]> updates, List<string> removed)
     {
-        byte[]? relsBytes = _package.TryGetPart("xl/_rels/workbook.bin.rels");
+        byte[] workbook = updates.TryGetValue("xl/workbook.bin", out byte[]? pending)
+            ? pending
+            : _package.GetPart("xl/workbook.bin");
+        updates["xl/workbook.bin"] = XlsbFormulaContext.PatchRecalculation(workbook);
+
+        const string relsPath = "xl/_rels/workbook.bin.rels";
+        byte[]? relsBytes = updates.TryGetValue(relsPath, out byte[]? pendingRels)
+            ? pendingRels
+            : _package.TryGetPart(relsPath);
         if (relsBytes is null)
             return;
         XDocument rels;
@@ -167,11 +839,16 @@ public sealed class XlsbUpdater : IDisposable
                 partPath = ResolveWorkbookTarget(target);
             element.Remove();
         }
-        _package.SetPart("xl/_rels/workbook.bin.rels", Encoding.UTF8.GetBytes(rels.ToString()));
+        updates[relsPath] = Encoding.UTF8.GetBytes(rels.ToString());
 
         if (partPath is not null)
         {
-            byte[]? contentTypes = _package.TryGetPart("[Content_Types].xml");
+            if (!removed.Contains(partPath))
+                removed.Add(partPath);
+            const string contentTypesPath = "[Content_Types].xml";
+            byte[]? contentTypes = updates.TryGetValue(contentTypesPath, out byte[]? pendingTypes)
+                ? pendingTypes
+                : _package.TryGetPart(contentTypesPath);
             if (contentTypes is not null)
             {
                 using var typesStream = new MemoryStream(contentTypes);
@@ -188,12 +865,29 @@ public sealed class XlsbUpdater : IDisposable
                     {
                         foreach (XElement element in overrides)
                             element.Remove();
-                        _package.SetPart("[Content_Types].xml", Encoding.UTF8.GetBytes(types.ToString()));
+                        updates[contentTypesPath] = Encoding.UTF8.GetBytes(types.ToString());
                     }
                 }
             }
-            if (_package.Contains(partPath))
-                _package.RemovePart(partPath);
+        }
+    }
+
+    private void RemoveCalcChainIfPresent()
+    {
+        var updates = new Dictionary<string, byte[]>();
+        var removed = new List<string>();
+        InvalidateCalculation(updates, removed);
+        ApplyParts(updates, removed);
+    }
+
+    private void ApplyParts(Dictionary<string, byte[]> updates, List<string> removed)
+    {
+        foreach (var (path, data) in updates)
+            _package.SetPart(path, data);
+        foreach (string path in removed)
+        {
+            if (_package.Contains(path))
+                _package.RemovePart(path);
         }
     }
 

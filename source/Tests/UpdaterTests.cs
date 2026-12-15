@@ -547,6 +547,156 @@ public class UpdaterTests
     }
 
     [Fact]
+    public void XlsbUpdater_UpdateCells_PointEditsGuardsAndAtomicity()
+    {
+        string source = CreateXlsbBaseWithRate();
+        string output = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsb");
+        try
+        {
+            byte[] originalSheet = ReadPart(source, "xl/worksheets/sheet1.bin");
+            byte[] originalWorkbook = ReadPart(source, "xl/workbook.bin");
+            using (var updater = new XlsbUpdater(source))
+            {
+                var duplicate = Assert.Throws<ArgumentException>(() => updater.UpdateCells("Data",
+                    new Dictionary<string, object?> { ["a1"] = 1, ["A1"] = 2 }));
+                Assert.Contains("duplicate cell address A1", duplicate.Message);
+                Assert.Throws<ArgumentException>(() => updater.UpdateCells("Data",
+                    new Dictionary<string, object?> { ["A1:B2"] = 1 }));
+                Assert.Throws<ArgumentException>(() => updater.UpdateCells("Data",
+                    new Dictionary<string, object?>(), new Dictionary<string, int> { ["A1"] = -1 }));
+                Assert.Throws<ArgumentException>(() => updater.UpdateCells("Data",
+                    new Dictionary<string, object?>(), new Dictionary<string, int> { ["A1"] = 0xFFFFFF }));
+                Assert.Throws<ArgumentException>(() => updater.UpdateCells("Data",
+                    new Dictionary<string, object?> { ["B2"] = new Formula("Nope*2") }));
+                updater.Save(output);
+            }
+            Assert.Equal(originalSheet, ReadPart(output, "xl/worksheets/sheet1.bin"));
+            Assert.Equal(originalWorkbook, ReadPart(output, "xl/workbook.bin"));
+
+            using (var updater = new XlsbUpdater(source))
+            {
+                updater.UpdateCells("Data", new Dictionary<string, object?>
+                {
+                    ["B2"] = new Formula("A1+B1", value: 30),
+                    ["A2"] = 99,
+                    ["D4"] = "text",
+                    ["B1"] = null,
+                }, new Dictionary<string, int> { ["A1"] = 2 });
+                updater.UpdateCells("Arr", new Dictionary<string, object?>
+                {
+                    ["A3"] = new ArrayFormula("A3:B3", "A1:A2*10"),
+                });
+                updater.Save(output);
+            }
+
+            using var reader = new XlsxOrXlsbReadOrEdit();
+            reader.Open(output);
+            var rows = reader.GetRowsOfSheet("Data").ToList();
+            // A1 kept its value; xf 2 is the date style, so it reads back as a date.
+            Assert.True(rows[0][0].Equals(10L) || rows[0][0].Equals(new DateTime(1900, 1, 9)));
+            Assert.True(rows[0][1] is null or DBNull);
+            Assert.Equal(99L, rows[1][0]);
+            Assert.Equal(30L, rows[1][1]);
+            Assert.Equal("text", rows[3][3]);
+            Assert.Equal(1, CountBiffRecords(output, "xl/worksheets/sheet3.bin", 0x1AA));
+
+            // Editing into the array group just written is refused.
+            using var guard = new XlsbUpdater(output);
+            var groupEx = Assert.Throws<ArgumentException>(() => guard.UpdateCells("Arr",
+                new Dictionary<string, object?> { ["B3"] = 5 }));
+            Assert.Contains("editing members", groupEx.Message);
+        }
+        finally
+        {
+            DeleteIfExists(source);
+            DeleteIfExists(output);
+        }
+    }
+
+    [Fact]
+    public void XlsxUpdater_UpdateCells_PointEditsGuardsAndAtomicity()
+    {
+        string source = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsx");
+        string output = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsx");
+        try
+        {
+            using (var writer = new XlsxWriter(source))
+            {
+                writer.AddSheet("Data");
+                writer.WriteSheet(new object?[][]
+                {
+                    ["hello", 20],
+                    [5, null],
+                }, new SheetOptions { Merges = ["A4:B4"] }, headers: false);
+                writer.AddSheet("Arr");
+                writer.WriteSheet(new object?[][]
+                {
+                    new object?[] { 2 },
+                    new object?[] { 3 },
+                    new object?[] { new ArrayFormula("A3:B3", "A1:A2*10"), 20 },
+                }, headers: false);
+            }
+
+            byte[] originalSheet = ReadPart(source, "xl/worksheets/sheet1.xml");
+            using (var updater = new XlsxUpdater(source))
+            {
+                // B4 is inside merge A4:B4 but not its top-left cell.
+                var mergeEx = Assert.Throws<ArgumentException>(() => updater.UpdateCells("Data",
+                    new Dictionary<string, object?> { ["B4"] = 5 }));
+                Assert.Contains("top-left", mergeEx.Message);
+                // Editing a member of the existing array formula is refused.
+                var groupEx = Assert.Throws<ArgumentException>(() => updater.UpdateCells("Arr",
+                    new Dictionary<string, object?> { ["B3"] = 5 }));
+                Assert.Contains("editing members", groupEx.Message);
+                // Plain Formula with an array ref is not a scalar edit.
+                var scalarEx = Assert.Throws<ArgumentException>(() => updater.UpdateCells("Data",
+                    new Dictionary<string, object?> { ["A1"] = new Formula("B1*2", arrayRef: "A1:A2") }));
+                Assert.Contains("scalar", scalarEx.Message);
+                Assert.Throws<ArgumentException>(() => updater.UpdateCells("Data",
+                    new Dictionary<string, object?> { ["a1"] = 1, ["A1"] = 2 }));
+
+                updater.Save(output);
+            }
+            Assert.Equal(originalSheet, ReadPart(output, "xl/worksheets/sheet1.xml"));
+
+            using (var updater = new XlsxUpdater(source))
+            {
+                updater.UpdateCells("Data", new Dictionary<string, object?>
+                {
+                    ["B2"] = new Formula("A1+B1", value: 30),
+                    ["A2"] = 99,
+                    ["D4"] = "text",
+                    ["B1"] = null,
+                    ["A4"] = 7,
+                }, new Dictionary<string, int> { ["A1"] = 2 });
+                updater.Save(output);
+            }
+
+            using var reader = new XlsxOrXlsbReadOrEdit();
+            reader.Open(output);
+            var rows = reader.GetRowsOfSheet("Data").ToList();
+            Assert.True(rows[0][1] is null or DBNull);
+            Assert.Equal(99L, rows[1][0]);
+            Assert.Equal(30L, rows[1][1]);
+            Assert.Equal("text", rows[3][3]);
+            Assert.Equal(7L, rows[3][0]);
+
+            Assert.Equal("hello", rows[0][0]);
+
+            // A1 was a style-only edit, so its shared string reference remains.
+            string sst = System.Text.Encoding.UTF8.GetString(ReadPart(output, "xl/sharedStrings.xml"));
+            var countMatch = System.Text.RegularExpressions.Regex.Match(sst, "count=\"(\\d+)\"");
+            Assert.True(countMatch.Success);
+            Assert.Equal("1", countMatch.Groups[1].Value);
+        }
+        finally
+        {
+            DeleteIfExists(source);
+            DeleteIfExists(output);
+        }
+    }
+
+    [Fact]
     public void XlsbUpdater_FormulaFailures_AreAtomicAndUpdaterStaysUsable()
     {
         string source = CreateXlsbBaseWithRate();

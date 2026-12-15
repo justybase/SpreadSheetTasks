@@ -923,7 +923,7 @@ internal sealed class XlsbFormulaContext
         return stream.ToArray();
     }
 
-    private static byte[] ReplaceRecords(byte[] data, int[] targetIds, byte[] replacement, int[] beforeIds)
+    internal static byte[] ReplaceRecords(byte[] data, int[] targetIds, byte[] replacement, int[] beforeIds)
     {
         using var output = new MemoryStream();
         bool inserted = false;

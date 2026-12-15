@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Xml;
+using System.Xml.Linq;
 
 namespace SpreadSheetTasks;
 
@@ -296,6 +297,814 @@ public sealed class XlsxUpdater : IDisposable
             : "A1";
         HashSet<string> affectedCacheIds = UpdatePivotCaches(sheetName, dimension, data.DataRowCount);
         UpdatePivotTables(affectedCacheIds);
+    }
+
+    /// <summary>
+    /// Sets sparse cell values on a worksheet, preserving styles, notes and
+    /// untouched cell XML. <paramref name="styles"/> maps addresses to cell XF
+    /// indexes; an address only in <paramref name="styles"/> keeps its value
+    /// (or becomes a styled blank). A null value clears the cell. Edits into
+    /// merged ranges (other than their top-left cell) and into array/shared
+    /// formula groups are refused, as in xlspy.
+    /// </summary>
+    public void UpdateCells(string sheetName, IReadOnlyDictionary<string, object?> cells,
+        IReadOnlyDictionary<string, int>? styles = null)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(sheetName);
+        ArgumentException.ThrowIfNullOrWhiteSpace(sheetName);
+        ArgumentNullException.ThrowIfNull(cells);
+
+        if (!_sheetNameToPath.TryGetValue(sheetName, out string? sheetPath))
+            throw new KeyNotFoundException($"XlsxUpdater: worksheet '{sheetName}' was not found.");
+
+        var (coords, values, targets) = UpdaterRows.NormalizeCellEdits(
+            cells, styles, "duplicate cell reference: {ref}");
+        if (targets.Count == 0)
+            return;
+
+        string originalXml = Encoding.UTF8.GetString(_package.GetPart(sheetPath));
+        EnsureSharedStringsLoaded();
+        SharedStringsCheckpoint checkpoint = CaptureSharedStringsCheckpoint();
+        try
+        {
+            var scan = ScanSheetCells(originalXml, targets.Keys);
+
+            // Merged-cell guard (values only).
+            foreach (var (reference, value) in values)
+            {
+                if (value is null)
+                    continue;
+                var (col, row) = coords[reference];
+                foreach (var merge in scan.Merges)
+                {
+                    if (merge.FirstColumn <= col && col <= merge.LastColumn
+                        && merge.FirstRow <= row && row <= merge.LastRow
+                        && (col != merge.FirstColumn || row != merge.FirstRow))
+                    {
+                        throw new ArgumentException("merged cells must use their top-left cell");
+                    }
+                }
+            }
+
+            RefuseFormulaGroupEdits(scan, values, coords);
+
+            foreach (var (reference, value) in values)
+            {
+                if (value is Formula { ArrayRef: not null } and not ArrayFormula)
+                    throw new ArgumentException("update_cells supports scalar formulas only");
+            }
+
+            Match sheetDataOpen = UpdaterXmlUtils.FindStartTag(originalXml, "sheetData");
+            string prefix = UpdaterXmlUtils.PrefixFromTag(sheetDataOpen);
+            bool sheetDataSelfClosing = sheetDataOpen.Value.EndsWith("/>", StringComparison.Ordinal);
+            int contentStart = sheetDataOpen.Index + sheetDataOpen.Length;
+            int contentEnd;
+            if (sheetDataSelfClosing)
+            {
+                contentEnd = contentStart;
+            }
+            else
+            {
+                string closeTag = $"</{prefix}sheetData>";
+                contentEnd = originalXml.IndexOf(closeTag, contentStart, StringComparison.Ordinal);
+                if (contentEnd < 0)
+                    throw new InvalidDataException("XLSX worksheet sheetData element was not found.");
+            }
+
+            // Encode every value before staging any mutation.
+            var encoded = new Dictionary<string, (string? Kind, string Content)>(StringComparer.Ordinal);
+            foreach (var (reference, value) in values)
+                encoded[reference] = EncodeCellXmlValue(value, prefix);
+
+            string newInner = RebuildSheetDataInner(
+                originalXml, contentStart, contentEnd, sheetDataSelfClosing, scan, targets, coords, encoded, prefix);
+            string updatedXml = sheetDataSelfClosing
+                ? originalXml[..sheetDataOpen.Index]
+                    + $"<{prefix}sheetData>" + newInner + $"</{prefix}sheetData>"
+                    + originalXml[contentStart..]
+                : originalXml[..contentStart] + newInner + originalXml[contentEnd..];
+
+            var updates = new Dictionary<string, byte[]> { [sheetPath] = Encoding.UTF8.GetBytes(updatedXml) };
+            var removed = new List<string>();
+
+            int removedSharedRefs = scan.Edited
+                .Where(entry => entry.Kind == "s" && values.ContainsKey(entry.Reference))
+                .Count();
+            bool hadFormula = scan.Edited.Any(entry => entry.HasFormula);
+            bool hasNewFormula = values.Values.Any(value => value is Formula or DataTableFormula);
+            if (hadFormula || hasNewFormula)
+                RecalculateXlsx(updates, removed);
+
+            foreach (var (path, bytes) in updates)
+                _package.SetPart(path, bytes);
+            foreach (string path in removed)
+            {
+                if (_package.Contains(path))
+                    _package.RemovePart(path);
+            }
+
+            if (removedSharedRefs > 0 && _sharedStrings is not null)
+            {
+                _sharedStrings.TotalCount = Math.Max(0, _sharedStrings.TotalCount - removedSharedRefs);
+                _sharedStrings.Dirty = true;
+                CommitSharedStrings();
+            }
+        }
+        catch
+        {
+            RestoreSharedStringsCheckpoint(checkpoint);
+            throw;
+        }
+    }
+
+    private void RecalculateXlsx(Dictionary<string, byte[]> updates, List<string> removed)
+    {
+        const string workbookPath = "xl/workbook.xml";
+        string xml = updates.TryGetValue(workbookPath, out byte[]? pending)
+            ? Encoding.UTF8.GetString(pending)
+            : Encoding.UTF8.GetString(_package.GetPart(workbookPath));
+        xml = PatchCalcPr(xml);
+        updates[workbookPath] = Encoding.UTF8.GetBytes(xml);
+
+        const string relsPath = "xl/_rels/workbook.xml.rels";
+        byte[]? relsBytes = updates.TryGetValue(relsPath, out byte[]? pendingRels)
+            ? pendingRels
+            : _package.TryGetPart(relsPath);
+        if (relsBytes is null)
+            return;
+        XDocument rels;
+        using (var relsStream = new MemoryStream(relsBytes))
+            rels = XDocument.Load(relsStream);
+        XElement root = rels.Root!;
+        XNamespace ns = root.Name.Namespace;
+        var calcChainRels = root.Elements(ns + "Relationship")
+            .Where(element => (element.Attribute("Type")?.Value ?? string.Empty)
+                .EndsWith("/calcChain", StringComparison.Ordinal))
+            .ToList();
+        if (calcChainRels.Count == 0)
+            return;
+
+        string? partPath = null;
+        foreach (XElement element in calcChainRels)
+        {
+            string? target = element.Attribute("Target")?.Value;
+            if (target is not null)
+                partPath = UpdaterXmlUtils.ResolvePartPath("xl", target);
+            element.Remove();
+        }
+        updates[relsPath] = Encoding.UTF8.GetBytes(rels.ToString());
+
+        if (partPath is not null)
+        {
+            if (!removed.Contains(partPath))
+                removed.Add(partPath);
+            const string contentTypesPath = "[Content_Types].xml";
+            byte[]? contentTypes = updates.TryGetValue(contentTypesPath, out byte[]? pendingTypes)
+                ? pendingTypes
+                : _package.TryGetPart(contentTypesPath);
+            if (contentTypes is not null)
+            {
+                XDocument types;
+                using (var typesStream = new MemoryStream(contentTypes))
+                    types = XDocument.Load(typesStream);
+                XElement? typesRoot = types.Root;
+                if (typesRoot is not null)
+                {
+                    XNamespace typesNs = typesRoot.Name.Namespace;
+                    var overrides = typesRoot.Elements(typesNs + "Override")
+                        .Where(element => string.Equals(
+                            element.Attribute("PartName")?.Value, "/" + partPath, StringComparison.Ordinal))
+                        .ToList();
+                    if (overrides.Count > 0)
+                    {
+                        foreach (XElement element in overrides)
+                            element.Remove();
+                        updates[contentTypesPath] = Encoding.UTF8.GetBytes(types.ToString());
+                    }
+                }
+            }
+        }
+    }
+
+    private static string PatchCalcPr(string xml)
+    {
+        var calcPrMatch = Regex.Match(xml, "<(?<prefix>[A-Za-z_][A-Za-z0-9_.-]*:)?calcPr\\b[^>]*>",
+            RegexOptions.CultureInvariant | RegexOptions.Singleline);
+        var attrs = new List<(string Name, string Value)>();
+        if (calcPrMatch.Success)
+        {
+            foreach (var (name, value) in ParseTagAttributes(calcPrMatch.Value))
+            {
+                if (!name.StartsWith("xmlns", StringComparison.Ordinal))
+                    attrs.Add((name, value));
+            }
+        }
+        void SetAttr(string name, string value)
+        {
+            int existing = attrs.FindIndex(attr => attr.Name == name);
+            if (existing >= 0)
+                attrs[existing] = (name, value);
+            else
+                attrs.Add((name, value));
+        }
+        SetAttr("fullCalcOnLoad", "1");
+        SetAttr("forceFullCalc", "1");
+        SetAttr("calcMode", "auto");
+        string fragment = "<calcPr xmlns=\"" + UpdaterXmlUtils.SpreadsheetNamespace + "\""
+            + string.Concat(attrs.Select(attr => $" {attr.Name}=\"{EscapeXmlAttributeValue(attr.Value)}\""))
+            + "/>";
+
+        if (calcPrMatch.Success)
+        {
+            int elementEnd = calcPrMatch.Index + calcPrMatch.Length;
+            if (!calcPrMatch.Value.EndsWith("/>", StringComparison.Ordinal))
+            {
+                string closeTag = $"</{calcPrMatch.Groups["prefix"].Value}calcPr>";
+                int closeIndex = xml.IndexOf(closeTag, elementEnd, StringComparison.Ordinal);
+                if (closeIndex >= 0)
+                    elementEnd = closeIndex + closeTag.Length;
+            }
+            return xml[..calcPrMatch.Index] + fragment + xml[elementEnd..];
+        }
+
+        string[] anchors = ["oleSize", "customWorkbookViews", "pivotCaches", "smartTagPr",
+            "smartTagTypes", "webPublishing", "fileRecoveryPr", "webPublishObjects", "extLst"];
+        foreach (string anchor in anchors)
+        {
+            var anchorMatch = Regex.Match(xml, $"<(?<prefix>[A-Za-z_][A-Za-z0-9_.-]*:)?{anchor}\\b",
+                RegexOptions.CultureInvariant);
+            if (anchorMatch.Success)
+                return xml[..anchorMatch.Index] + fragment + xml[anchorMatch.Index..];
+        }
+        var workbookClose = Regex.Match(xml, "</(?<prefix>[A-Za-z_][A-Za-z0-9_.-]*:)?workbook\\s*>",
+            RegexOptions.CultureInvariant);
+        if (workbookClose.Success)
+            return xml[..workbookClose.Index] + fragment + xml[workbookClose.Index..];
+        throw new InvalidDataException("XLSX workbook.xml has no closing workbook element.");
+    }
+
+    private sealed record XlsxSheetScan(
+        List<(int FirstRow, int LastRow, int FirstColumn, int LastColumn)> Merges,
+        List<((int FirstRow, int LastRow, int FirstColumn, int LastColumn) Bounds, int Order)> Arrays,
+        int? SharedHitOrder,
+        List<(string Reference, string? Kind, bool HasFormula)> Edited);
+
+    private static XlsxSheetScan ScanSheetCells(string xml, IEnumerable<string> targetReferences)
+    {
+        var targets = new HashSet<string>(targetReferences, StringComparer.Ordinal);
+        var merges = new List<(int, int, int, int)>();
+        foreach (Match match in Regex.Matches(xml, "<(?:[A-Za-z_][A-Za-z0-9_.-]*:)?mergeCell\\b[^>]*>",
+            RegexOptions.CultureInvariant | RegexOptions.Singleline))
+        {
+            string? reference = GetTagAttribute(match.Value, "ref");
+            if (reference is not null)
+            {
+                var bounds = A1Reference.ParseRangeBounds(reference);
+                merges.Add((bounds.FirstRow, bounds.LastRow, bounds.FirstColumn, bounds.LastColumn));
+            }
+        }
+
+        Match sheetDataOpen = UpdaterXmlUtils.FindStartTag(xml, "sheetData");
+        string prefix = UpdaterXmlUtils.PrefixFromTag(sheetDataOpen);
+        int contentStart = sheetDataOpen.Index + sheetDataOpen.Length;
+        int contentEnd = sheetDataOpen.Value.EndsWith("/>", StringComparison.Ordinal)
+            ? contentStart
+            : xml.IndexOf($"</{prefix}sheetData>", contentStart, StringComparison.Ordinal);
+        if (contentEnd < 0)
+            throw new InvalidDataException("XLSX worksheet sheetData element was not found.");
+
+        var arrays = new List<((int, int, int, int), int)>();
+        int? sharedHitOrder = null;
+        var edited = new List<(string, string?, bool)>();
+        int order = 0;
+        int sequentialRow = 1;
+        foreach (var row in FindXmlElements(xml, contentStart, contentEnd, prefix, "row"))
+        {
+            string? rowRefText = GetTagAttribute(row.OpeningTag, "r");
+            int rowNumber = rowRefText is not null
+                && int.TryParse(rowRefText, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedRow)
+                ? parsedRow
+                : sequentialRow;
+            sequentialRow = rowNumber + 1;
+            int nextColumn = 0;
+            foreach (var cell in FindXmlElements(xml, row.OpenTagEnd, row.InnerEnd, prefix, "c"))
+            {
+                string? cellRefText = GetTagAttribute(cell.OpeningTag, "r");
+                int column;
+                int cellRow;
+                string canonical;
+                if (cellRefText is not null && UpdaterXmlUtils.TryParseCellReference(cellRefText, out int parsedCol, out int parsedRowNumber))
+                {
+                    column = parsedCol;
+                    cellRow = parsedRowNumber - 1;
+                    canonical = UpdaterXmlUtils.ColumnToLetters(column) + parsedRowNumber.ToString(CultureInfo.InvariantCulture);
+                }
+                else
+                {
+                    column = nextColumn;
+                    cellRow = rowNumber - 1;
+                    canonical = UpdaterXmlUtils.ColumnToLetters(column) + rowNumber.ToString(CultureInfo.InvariantCulture);
+                }
+                nextColumn = column + 1;
+
+                string inner = xml[cell.OpenTagEnd..cell.InnerEnd];
+                string? formulaTag = FindChildElementOpeningTag(inner, prefix, "f");
+                bool hasFormula = formulaTag is not null;
+                if (hasFormula)
+                {
+                    string? formulaType = GetTagAttribute(formulaTag, "t");
+                    if (formulaType == "array" || formulaType == "dataTable")
+                    {
+                        string? rangeRef = GetTagAttribute(formulaTag, "ref");
+                        if (rangeRef is not null)
+                        {
+                            var bounds = A1Reference.ParseRangeBounds(rangeRef);
+                            arrays.Add(((bounds.FirstRow, bounds.LastRow, bounds.FirstColumn, bounds.LastColumn), order));
+                        }
+                    }
+                    else if (formulaType == "shared")
+                    {
+                        sharedHitOrder ??= order;
+                    }
+                }
+                if (targets.Contains(canonical))
+                    edited.Add((canonical, GetTagAttribute(cell.OpeningTag, "t"), hasFormula));
+                order++;
+            }
+        }
+        return new XlsxSheetScan(merges, arrays, sharedHitOrder, edited);
+    }
+
+    private static void RefuseFormulaGroupEdits(
+        XlsxSheetScan scan,
+        Dictionary<string, object?> values,
+        Dictionary<string, (int Column, int Row)> coords)
+    {
+        var replacements = new Dictionary<(int, int), (int, int, int, int)>();
+        foreach (var (reference, value) in values)
+        {
+            var bounds = value switch
+            {
+                ArrayFormula arrayFormula => A1Reference.ParseRangeBounds(arrayFormula.Ref),
+                DataTableFormula dataTable => A1Reference.ParseRangeBounds(dataTable.Ref),
+                _ => default,
+            };
+            if (value is ArrayFormula or DataTableFormula)
+                replacements[coords[reference]] = (bounds.FirstRow, bounds.LastRow, bounds.FirstColumn, bounds.LastColumn);
+        }
+
+        foreach (var (bounds, order) in scan.Arrays)
+        {
+            if (scan.SharedHitOrder is int sharedHit && sharedHit < order)
+                break;
+            foreach (var (reference, _) in values)
+            {
+                var (col, row) = coords[reference];
+                if (bounds.FirstColumn <= col && col <= bounds.LastColumn
+                    && bounds.FirstRow <= row && row <= bounds.LastRow)
+                {
+                    if (replacements.TryGetValue((col, row), out var replacement) && replacement == bounds)
+                        continue;
+                    throw new ArgumentException("editing members of array/data-table formulas is unsupported");
+                }
+            }
+        }
+        if (scan.SharedHitOrder is not null)
+            throw new ArgumentException("editing members of shared formula groups is unsupported");
+    }
+
+    private string RebuildSheetDataInner(
+        string xml,
+        int contentStart,
+        int contentEnd,
+        bool sheetDataSelfClosing,
+        XlsxSheetScan scan,
+        Dictionary<string, UpdaterRows.CellEdit> targets,
+        Dictionary<string, (int Column, int Row)> coords,
+        Dictionary<string, (string? Kind, string Content)> encoded,
+        string prefix)
+    {
+        var byRow = new Dictionary<int, SortedDictionary<int, (string Reference, UpdaterRows.CellEdit Edit)>>();
+        foreach (var (reference, edit) in targets)
+        {
+            var (col, row) = coords[reference];
+            int rowNumber = row + 1;
+            if (!byRow.TryGetValue(rowNumber, out var cells))
+            {
+                cells = new SortedDictionary<int, (string Reference, UpdaterRows.CellEdit Edit)>();
+                byRow[rowNumber] = cells;
+            }
+            cells[col] = (reference, edit);
+        }
+
+        var existingRows = sheetDataSelfClosing
+            ? new List<XmlElementSpan>()
+            : FindXmlElements(xml, contentStart, contentEnd, prefix, "row");
+        var rowNumbers = new List<int>(existingRows.Count);
+        int sequentialRow = 1;
+        foreach (var row in existingRows)
+        {
+            string? rowRefText = GetTagAttribute(row.OpeningTag, "r");
+            int rowNumber = rowRefText is not null
+                && int.TryParse(rowRefText, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed)
+                ? parsed
+                : sequentialRow;
+            sequentialRow = rowNumber + 1;
+            rowNumbers.Add(rowNumber);
+        }
+        var existingRowNumbers = new HashSet<int>(rowNumbers);
+
+        var builder = new StringBuilder();
+        int cursor = contentStart;
+        var pendingNewRows = byRow.Keys.Where(rowNumber => !existingRowNumbers.Contains(rowNumber))
+            .OrderBy(rowNumber => rowNumber).ToList();
+        int nextNewRow = 0;
+        for (int rowIndex = 0; rowIndex < existingRows.Count; rowIndex++)
+        {
+            var row = existingRows[rowIndex];
+            int rowNumber = rowNumbers[rowIndex];
+            builder.Append(xml, cursor, row.Start - cursor);
+            while (nextNewRow < pendingNewRows.Count && pendingNewRows[nextNewRow] < rowNumber)
+            {
+                int newRowNumber = pendingNewRows[nextNewRow++];
+                builder.Append(BuildNewRowXml(newRowNumber, byRow[newRowNumber], encoded, prefix));
+            }
+            if (byRow.TryGetValue(rowNumber, out var rowTargets))
+            {
+                builder.Append(PatchXlsxRow(xml, row, rowNumber, rowTargets, encoded, prefix));
+            }
+            else
+            {
+                builder.Append(xml, row.Start, row.End - row.Start);
+            }
+            cursor = row.End;
+        }
+        builder.Append(xml, cursor, contentEnd - cursor);
+        while (nextNewRow < pendingNewRows.Count)
+        {
+            int newRowNumber = pendingNewRows[nextNewRow++];
+            builder.Append(BuildNewRowXml(newRowNumber, byRow[newRowNumber], encoded, prefix));
+        }
+        return builder.ToString();
+    }
+
+    private string PatchXlsxRow(
+        string xml,
+        XmlElementSpan row,
+        int rowNumber,
+        SortedDictionary<int, (string Reference, UpdaterRows.CellEdit Edit)> rowTargets,
+        Dictionary<string, (string? Kind, string Content)> encoded,
+        string prefix)
+    {
+        var pending = new SortedDictionary<int, (string Reference, UpdaterRows.CellEdit Edit)>(rowTargets);
+        string openingTag = Regex.Replace(row.OpeningTag, "\\s+spans\\s*=\\s*(\"[^\"]*\"|'[^']*')", string.Empty);
+        bool selfClosing = row.SelfClosing;
+        if (selfClosing)
+            openingTag = openingTag[..^2] + ">";
+        var builder = new StringBuilder(openingTag);
+        int nextColumn = 0;
+        if (!selfClosing)
+        {
+            foreach (var cell in FindXmlElements(xml, row.OpenTagEnd, row.InnerEnd, prefix, "c"))
+            {
+                string? cellRefText = GetTagAttribute(cell.OpeningTag, "r");
+                int column;
+                string canonical;
+                if (cellRefText is not null && UpdaterXmlUtils.TryParseCellReference(cellRefText, out int parsedCol, out int parsedRow))
+                {
+                    column = parsedCol;
+                    canonical = UpdaterXmlUtils.ColumnToLetters(column) + parsedRow.ToString(CultureInfo.InvariantCulture);
+                }
+                else
+                {
+                    column = nextColumn;
+                    canonical = UpdaterXmlUtils.ColumnToLetters(column) + rowNumber.ToString(CultureInfo.InvariantCulture);
+                }
+                nextColumn = column + 1;
+
+                foreach (int newColumn in pending.Keys.Where(candidate => candidate < column).ToList())
+                {
+                    var (newRef, newEdit) = pending[newColumn];
+                    builder.Append(BuildXlsxCellXml(newRef, newEdit, encoded, prefix, null));
+                    pending.Remove(newColumn);
+                }
+
+                if (pending.TryGetValue(column, out var target))
+                {
+                    pending.Remove(column);
+                    string oldCellXml = xml[cell.Start..cell.End];
+                    builder.Append(BuildXlsxCellXml(target.Reference, target.Edit, encoded, prefix, oldCellXml));
+                }
+                else
+                {
+                    builder.Append(xml, cell.Start, cell.End - cell.Start);
+                }
+            }
+        }
+        foreach (var (column, (reference, edit)) in pending)
+        {
+            _ = column;
+            builder.Append(BuildXlsxCellXml(reference, edit, encoded, prefix, null));
+        }
+        builder.Append($"</{prefix}row>");
+        return builder.ToString();
+    }
+
+    private string BuildNewRowXml(
+        int rowNumber,
+        SortedDictionary<int, (string Reference, UpdaterRows.CellEdit Edit)> cells,
+        Dictionary<string, (string? Kind, string Content)> encoded,
+        string prefix)
+    {
+        var builder = new StringBuilder();
+        builder.Append($"<{prefix}row r=\"{rowNumber.ToString(CultureInfo.InvariantCulture)}\">");
+        foreach (var (_, (reference, edit)) in cells)
+            builder.Append(BuildXlsxCellXml(reference, edit, encoded, prefix, null));
+        builder.Append($"</{prefix}row>");
+        return builder.ToString();
+    }
+
+    private static string BuildXlsxCellXml(
+        string reference,
+        UpdaterRows.CellEdit edit,
+        Dictionary<string, (string? Kind, string Content)> encodedValues,
+        string prefix,
+        string? oldCellXml)
+    {
+        if (edit.Keep)
+        {
+            if (oldCellXml is null)
+            {
+                string styleAttr = edit.Style is { } style ? $" s=\"{style}\"" : string.Empty;
+                return $"<{prefix}c r=\"{reference}\"{styleAttr}/>";
+            }
+            int openingEnd = oldCellXml.IndexOf('>');
+            string opening = oldCellXml[..(openingEnd + 1)];
+            if (edit.Style is { } keepStyle)
+                opening = UpdaterXmlUtils.ReplaceTagAttribute(opening, "s", keepStyle.ToString(CultureInfo.InvariantCulture));
+            return opening + oldCellXml[(openingEnd + 1)..];
+        }
+
+        var (kind, content) = encodedValues[reference];
+        var attrs = new List<(string Name, string Value)>();
+        if (oldCellXml is not null)
+        {
+            int openingEnd = oldCellXml.IndexOf('>');
+            foreach (var (name, value) in ParseTagAttributes(oldCellXml[..(openingEnd + 1)]))
+                attrs.Add((name, value));
+        }
+        void SetAttr(string name, string value)
+        {
+            int existing = attrs.FindIndex(attr => attr.Name == name);
+            if (existing >= 0)
+                attrs[existing] = (name, value);
+            else
+                attrs.Add((name, value));
+        }
+        SetAttr("r", reference);
+        attrs.RemoveAll(attr => attr.Name is "t" or "cm");
+        if (edit.Style is { } cellStyle)
+            SetAttr("s", cellStyle.ToString(CultureInfo.InvariantCulture));
+        if (kind is not null)
+            SetAttr("t", kind);
+
+        string openingTag = $"<{prefix}c"
+            + string.Concat(attrs.Select(attr => $" {attr.Name}=\"{EscapeXmlAttributeValue(attr.Value)}\""))
+            + ">";
+        string preservedInner = string.Empty;
+        if (oldCellXml is not null && !oldCellXml.EndsWith("/>", StringComparison.Ordinal))
+        {
+            int openingEnd = oldCellXml.IndexOf('>');
+            int closeIndex = oldCellXml.LastIndexOf("</", StringComparison.Ordinal);
+            if (closeIndex > openingEnd)
+            {
+                preservedInner = oldCellXml[(openingEnd + 1)..closeIndex];
+                foreach (string tag in new[] { "f", "v", "is" })
+                {
+                    preservedInner = Regex.Replace(
+                        preservedInner,
+                        $"<{Regex.Escape(prefix)}{tag}(\\s[^>]*)?(?:/>|>[\\s\\S]*?</{Regex.Escape(prefix)}{tag}>)",
+                        string.Empty);
+                }
+            }
+        }
+        return openingTag + content + preservedInner + $"</{prefix}c>";
+    }
+
+    private static string EscapeXmlAttributeValue(string value)
+        => value.Replace("&", "&amp;", StringComparison.Ordinal)
+            .Replace("<", "&lt;", StringComparison.Ordinal)
+            .Replace(">", "&gt;", StringComparison.Ordinal)
+            .Replace("\"", "&quot;", StringComparison.Ordinal);
+
+    private static string EscapeFormulaText(string value)
+        => value.Replace("&", "&amp;", StringComparison.Ordinal)
+            .Replace("<", "&lt;", StringComparison.Ordinal)
+            .Replace(">", "&gt;", StringComparison.Ordinal);
+
+    private static void CheckCellFormulaText(string text)
+    {
+        XmlTextRules.CheckXmlText(text, "formula");
+        if (text.Length > 8192)
+            throw new ArgumentException("formula exceeds Excel's 8192-character limit");
+    }
+
+    private static void CheckCellTextLimit(string text)
+    {
+        XmlTextRules.CheckXmlText(text, "cell text");
+        if (text.Length > 32767)
+        {
+            throw new ArgumentException(
+                $"cell text exceeds Excel's 32767-character limit ({text.Length} UTF-16 code units)");
+        }
+    }
+
+    private (string? Kind, string Content) EncodeCellXmlValue(object? value, string prefix)
+    {
+        if (value is null)
+            return (null, string.Empty);
+        if (value is ArrayFormula arrayFormula)
+        {
+            CheckCellFormulaText(arrayFormula.Text);
+            return (null, $"<{prefix}f t=\"array\" ref=\"{EscapeXmlAttributeValue(arrayFormula.Ref)}\">{EscapeFormulaText(arrayFormula.Text)}</{prefix}f>");
+        }
+        if (value is DataTableFormula dataTable)
+        {
+            var attributes = new List<string> { "t=\"dataTable\"", $"ref=\"{EscapeXmlAttributeValue(dataTable.Ref)}\"" };
+            if (dataTable.Dt2D) attributes.Add("dt2D=\"1\"");
+            if (dataTable.Dtr) attributes.Add("dtr=\"1\"");
+            if (dataTable.Del1) attributes.Add("del1=\"1\"");
+            if (dataTable.Del2) attributes.Add("del2=\"1\"");
+            if (dataTable.Ca) attributes.Add("ca=\"1\"");
+            if (dataTable.R1 is not null) attributes.Add($"r1=\"{EscapeXmlAttributeValue(dataTable.R1)}\"");
+            if (dataTable.R2 is not null) attributes.Add($"r2=\"{EscapeXmlAttributeValue(dataTable.R2)}\"");
+            return (null, $"<{prefix}f {string.Join(" ", attributes)}/>");
+        }
+        if (value is Formula formula)
+        {
+            CheckCellFormulaText(formula.Text);
+            object? cached = formula.Value;
+            string? kind = cached is string ? "str" : null;
+            if (cached is string cachedText)
+                CheckCellTextLimit(cachedText);
+            string content = $"<{prefix}f>{EscapeFormulaText(formula.Text)}</{prefix}f>";
+            if (cached is not null)
+            {
+                string text = cached switch
+                {
+                    string s => UpdaterXmlUtils.EscapeXlsxText(s),
+                    bool b => b ? "True" : "False",
+                    DateTime dt => dt.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture),
+                    DateTimeOffset dto => dto.DateTime.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture),
+                    DateOnly d => d.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+                    float f => f.ToString("R", CultureInfo.InvariantCulture),
+                    double dbl => dbl.ToString("R", CultureInfo.InvariantCulture),
+                    decimal dec => dec.ToString(CultureInfo.InvariantCulture),
+                    _ => Convert.ToString(cached, CultureInfo.InvariantCulture) ?? string.Empty,
+                };
+                content += $"<{prefix}v>{EscapeFormulaText(text)}</{prefix}v>";
+            }
+            return (kind, content);
+        }
+        if (value is bool boolean)
+            return ("b", $"<{prefix}v>{(boolean ? 1 : 0)}</{prefix}v>");
+        if (value is DateTime dateTime)
+            return (null, $"<{prefix}v>{ToExcelDateSerial(dateTime).ToString("G17", CultureInfo.InvariantCulture)}</{prefix}v>");
+        if (value is DateTimeOffset dateTimeOffset)
+            return (null, $"<{prefix}v>{ToExcelDateSerial(dateTimeOffset.DateTime).ToString("G17", CultureInfo.InvariantCulture)}</{prefix}v>");
+        if (value is DateOnly dateOnly)
+            return (null, $"<{prefix}v>{ToExcelDateSerial(dateOnly.ToDateTime(TimeOnly.MinValue)).ToString("G17", CultureInfo.InvariantCulture)}</{prefix}v>");
+        if (value is sbyte or byte or short or ushort or int or uint or long or ulong or float or double or decimal)
+        {
+            double number = Convert.ToDouble(value, CultureInfo.InvariantCulture);
+            if (!double.IsFinite(number))
+                throw new ArgumentException("numeric cell values must be finite");
+            string text = value switch
+            {
+                float f => f.ToString("R", CultureInfo.InvariantCulture),
+                double dbl => dbl.ToString("R", CultureInfo.InvariantCulture),
+                decimal dec => dec.ToString(CultureInfo.InvariantCulture),
+                _ => Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty,
+            };
+            return (null, $"<{prefix}v>{text}</{prefix}v>");
+        }
+        if (value is CellRichText richText)
+            return ("inlineStr", $"<{prefix}is>{richText.RunsXml(prefix)}</{prefix}is>");
+        if (value is string textValue)
+        {
+            CheckCellTextLimit(textValue);
+            string escaped = EscapeFormulaText(EscapeXlsxTextValue(textValue));
+            return ("inlineStr", $"<{prefix}is><{prefix}t xml:space=\"preserve\">{escaped}</{prefix}t></{prefix}is>");
+        }
+        throw new ArgumentException($"unsupported cell value: {value.GetType().Name}");
+    }
+
+    private static readonly Regex XstringPattern = new("_x([0-9A-Fa-f]{4})_", RegexOptions.CultureInvariant);
+
+    private static string EscapeXlsxTextValue(string value)
+        => value.IndexOf('_') < 0 ? value : XstringPattern.Replace(value, "_x005F_x$1_");
+
+    private readonly record struct XmlElementSpan(int Start, int OpenTagEnd, int InnerEnd, int End, bool SelfClosing, string OpeningTag);
+
+    private static int FindTagEnd(string xml, int start)
+    {
+        char quote = '\0';
+        for (int i = start; i < xml.Length; i++)
+        {
+            char c = xml[i];
+            if (quote != '\0')
+            {
+                if (c == quote)
+                    quote = '\0';
+            }
+            else if (c is '"' or '\'')
+            {
+                quote = c;
+            }
+            else if (c == '>')
+            {
+                return i + 1;
+            }
+        }
+        throw new InvalidDataException("Unterminated XML tag.");
+    }
+
+    private static List<XmlElementSpan> FindXmlElements(string xml, int start, int end, string prefix, string localName)
+    {
+        var result = new List<XmlElementSpan>();
+        string openNeedle = "<" + prefix + localName;
+        int position = start;
+        while (position < end)
+        {
+            int tagStart = xml.IndexOf(openNeedle, position, StringComparison.Ordinal);
+            if (tagStart < 0 || tagStart >= end)
+                break;
+            int afterName = tagStart + openNeedle.Length;
+            if (afterName < xml.Length && xml[afterName] is not (' ' or '\t' or '\r' or '\n' or '/' or '>'))
+            {
+                position = afterName;
+                continue;
+            }
+            int openTagEnd = FindTagEnd(xml, tagStart);
+            string openingTag = xml[tagStart..openTagEnd];
+            bool selfClosing = openingTag.EndsWith("/>", StringComparison.Ordinal);
+            int innerEnd;
+            int elementEnd;
+            if (selfClosing)
+            {
+                innerEnd = openTagEnd;
+                elementEnd = openTagEnd;
+            }
+            else
+            {
+                string closeTag = $"</{prefix}{localName}>";
+                innerEnd = xml.IndexOf(closeTag, openTagEnd, StringComparison.Ordinal);
+                if (innerEnd < 0 || innerEnd > end)
+                    throw new InvalidDataException($"XML element '{localName}' is not closed.");
+                elementEnd = innerEnd + closeTag.Length;
+            }
+            result.Add(new XmlElementSpan(tagStart, openTagEnd, innerEnd, elementEnd, selfClosing, openingTag));
+            position = elementEnd;
+        }
+        return result;
+    }
+
+    private static string? FindChildElementOpeningTag(string innerXml, string prefix, string localName)
+    {
+        string needle = "<" + prefix + localName;
+        int index = innerXml.IndexOf(needle, StringComparison.Ordinal);
+        if (index < 0)
+            return null;
+        int afterName = index + needle.Length;
+        if (afterName < innerXml.Length && innerXml[afterName] is not (' ' or '\t' or '\r' or '\n' or '/' or '>'))
+            return null;
+        int end = FindTagEnd(innerXml, index);
+        return innerXml[index..end];
+    }
+
+    private static List<(string Name, string Value)> ParseTagAttributes(string tag)
+    {
+        var attrs = new List<(string, string)>();
+        foreach (Match match in Regex.Matches(tag, "([\\w:.-]+)\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')",
+            RegexOptions.CultureInvariant))
+        {
+            attrs.Add((match.Groups[1].Value, match.Groups[2].Success ? match.Groups[2].Value : match.Groups[3].Value));
+        }
+        return attrs;
+    }
+
+    private static string? GetTagAttribute(string tag, string name)
+    {
+        foreach (Match match in Regex.Matches(tag, "([\\w:.-]+)\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')",
+            RegexOptions.CultureInvariant))
+        {
+            string attrName = match.Groups[1].Value;
+            string local = attrName[(attrName.LastIndexOf(':') + 1)..];
+            if (string.Equals(local, name, StringComparison.Ordinal))
+                return match.Groups[2].Success ? match.Groups[2].Value : match.Groups[3].Value;
+        }
+        return null;
     }
 
     private StreamedSheetData WriteSheetDataFile(
