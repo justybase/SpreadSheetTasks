@@ -1,5 +1,7 @@
 using System.Collections;
 using System.Data;
+using System.Data.Common;
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 
 namespace SpreadSheetTasks;
@@ -223,5 +225,168 @@ internal sealed class UpdaterRows
 
         for (int i = 0; i < headers.Count; i++)
             ArgumentNullException.ThrowIfNull(headers[i]);
+    }
+}
+
+/// <summary>
+/// Streams an <see cref="IEnumerable{T}"/> of rows through the
+/// <see cref="IDataReader"/> replace paths (which stage large inputs).
+/// The field count is the header count when supplied, otherwise the first
+/// row's length (peeked); shorter rows are padded with nulls and longer
+/// rows are truncated to the field count.
+/// </summary>
+internal sealed class EnumerableRowsReader : DbDataReader
+{
+    private readonly IEnumerator<object?[]> _rows;
+    private object?[]? _current;
+    private bool _hasBuffered;
+    private bool _ended;
+    private bool _disposed;
+
+    internal EnumerableRowsReader(IEnumerable<object?[]> rows, int? fieldCount)
+    {
+        _rows = rows.GetEnumerator();
+        if (fieldCount is { } count)
+        {
+            _fieldCount = count;
+        }
+        else if (_rows.MoveNext())
+        {
+            _current = _rows.Current;
+            _hasBuffered = true;
+            _fieldCount = _current?.Length ?? 0;
+        }
+        else
+        {
+            _ended = true;
+            _fieldCount = 0;
+        }
+    }
+
+    private readonly int _fieldCount;
+
+    public override int FieldCount => _fieldCount;
+
+    public override bool HasRows => _hasBuffered || !_ended;
+
+    public override bool IsClosed => _disposed;
+
+    public override int Depth => 0;
+
+    public override int RecordsAffected => -1;
+
+    public override object this[int ordinal] => GetValue(ordinal);
+
+    public override object this[string name] => GetValue(GetOrdinal(name));
+
+    public override bool Read()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_hasBuffered)
+        {
+            _hasBuffered = false;
+            return true;
+        }
+        if (_ended)
+            return false;
+        if (_rows.MoveNext())
+        {
+            _current = _rows.Current;
+            return true;
+        }
+        _current = null;
+        _ended = true;
+        return false;
+    }
+
+    public override bool NextResult() => false;
+
+    public override object GetValue(int ordinal)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        object?[] row = _current ?? throw new InvalidOperationException("No current row; call Read first.");
+        if ((uint)ordinal >= (uint)_fieldCount)
+            throw new IndexOutOfRangeException(nameof(ordinal));
+        object? value = ordinal < row.Length ? row[ordinal] : null;
+        return value ?? DBNull.Value;
+    }
+
+    public override int GetValues(object[] values)
+    {
+        ArgumentNullException.ThrowIfNull(values);
+        int count = Math.Min(values.Length, _fieldCount);
+        for (int i = 0; i < count; i++)
+            values[i] = GetValue(i);
+        return count;
+    }
+
+    public override bool IsDBNull(int ordinal) => GetValue(ordinal) is DBNull;
+
+    public override string GetName(int ordinal)
+    {
+        if ((uint)ordinal >= (uint)_fieldCount)
+            throw new IndexOutOfRangeException(nameof(ordinal));
+        return "C" + ordinal.ToString(CultureInfo.InvariantCulture);
+    }
+
+    public override int GetOrdinal(string name)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        for (int i = 0; i < _fieldCount; i++)
+        {
+            if (string.Equals(GetName(i), name, StringComparison.OrdinalIgnoreCase))
+                return i;
+        }
+        throw new IndexOutOfRangeException(name);
+    }
+
+    public override string GetDataTypeName(int ordinal) => typeof(object).Name;
+
+    [return: DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicProperties | DynamicallyAccessedMemberTypes.PublicFields)]
+    public override Type GetFieldType(int ordinal) => typeof(object);
+
+    public override bool GetBoolean(int ordinal) => (bool)GetValue(ordinal);
+
+    public override byte GetByte(int ordinal) => (byte)GetValue(ordinal);
+
+    public override long GetBytes(int ordinal, long dataOffset, byte[] buffer, int bufferOffset, int length)
+        => throw new NotSupportedException();
+
+    public override char GetChar(int ordinal) => (char)GetValue(ordinal);
+
+    public override long GetChars(int ordinal, long dataOffset, char[] buffer, int bufferOffset, int length)
+        => throw new NotSupportedException();
+
+    public override DateTime GetDateTime(int ordinal) => (DateTime)GetValue(ordinal);
+
+    public override decimal GetDecimal(int ordinal) => (decimal)GetValue(ordinal);
+
+    public override double GetDouble(int ordinal) => (double)GetValue(ordinal);
+
+    public override float GetFloat(int ordinal) => (float)GetValue(ordinal);
+
+    public override Guid GetGuid(int ordinal) => (Guid)GetValue(ordinal);
+
+    public override short GetInt16(int ordinal) => (short)GetValue(ordinal);
+
+    public override int GetInt32(int ordinal) => (int)GetValue(ordinal);
+
+    public override long GetInt64(int ordinal) => (long)GetValue(ordinal);
+
+    public override string GetString(int ordinal) => (string)GetValue(ordinal);
+
+    public override DataTable? GetSchemaTable() => null;
+
+    public override IEnumerator GetEnumerator() => throw new NotSupportedException();
+
+    protected override void Dispose(bool disposing)
+    {
+        if (!_disposed)
+        {
+            _disposed = true;
+            if (disposing)
+                _rows.Dispose();
+        }
+        base.Dispose(disposing);
     }
 }

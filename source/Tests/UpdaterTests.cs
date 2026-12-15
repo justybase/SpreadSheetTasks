@@ -99,6 +99,68 @@ public class UpdaterTests
     [Theory]
     [InlineData(".xlsx")]
     [InlineData(".xlsb")]
+    public void ReplaceSheetData_StreamsEnumerableRows(string extension)
+    {
+        string source = SylvanInteropTestHelpers.CreateTempExcelPath(extension);
+        string output = SylvanInteropTestHelpers.CreateTempExcelPath(extension);
+        try
+        {
+            using (var writer = ExcelWriter.CreateWriter(source))
+            {
+                writer.AddSheet("Data");
+                writer.WriteSheet(new object?[][] { ["Old", 1] }, headers: false);
+            }
+
+            int pulled = 0;
+            IEnumerable<object?[]> Rows()
+            {
+                object?[][] data =
+                [
+                    ["Alice", 10],
+                    ["Bob"],
+                    ["Carol", 30, "extra-truncated"],
+                ];
+                foreach (object?[] row in data)
+                {
+                    pulled++;
+                    yield return row;
+                }
+            }
+
+            if (extension == ".xlsx")
+            {
+                using var updater = new XlsxUpdater(source);
+                updater.ReplaceSheetData("Data", Rows(), new ReplaceSheetDataOptions { Headers = ["Name", "Amount"] });
+                updater.Save(output);
+            }
+            else
+            {
+                using var updater = new XlsbUpdater(source);
+                updater.ReplaceSheetData("Data", Rows(), new ReplaceSheetDataOptions { Headers = ["Name", "Amount"] });
+                updater.Save(output);
+            }
+            Assert.Equal(3, pulled);
+
+            using var reader = new XlsxOrXlsbReadOrEdit();
+            reader.Open(output);
+            var rows = reader.GetRowsOfSheet("Data").ToList();
+            Assert.Equal(4, rows.Count);
+            Assert.Equal("Alice", rows[1][0]);
+            Assert.Equal(10L, rows[1][1]);
+            Assert.Equal("Bob", rows[2][0]);
+            Assert.True(rows[2][1] is null or DBNull);
+            Assert.Equal("Carol", rows[3][0]);
+        }
+        finally
+        {
+            File.Delete(source);
+            File.Delete(output);
+        }
+    }
+
+    [Theory]
+    [InlineData(".xlsx")]
+    [InlineData(".xlsb")]
     public void ReplaceSheetData_ToArrayAndGeneralFallback_DoNotChangeSource(string extension)
     {
         string source = SylvanInteropTestHelpers.CreateTempExcelPath(extension);

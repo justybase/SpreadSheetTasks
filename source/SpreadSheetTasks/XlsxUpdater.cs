@@ -136,6 +136,20 @@ public sealed class XlsxUpdater : IDisposable
     }
 
     /// <summary>
+    /// Replaces worksheet data streamed from an enumerable of rows (one pass;
+    /// larger inputs are staged like the IDataReader path). The field count
+    /// is the header count when <see cref="ReplaceSheetDataOptions.Headers"/>
+    /// is supplied, otherwise the first row's length; shorter rows are padded
+    /// with nulls and longer rows truncated.
+    /// </summary>
+    public void ReplaceSheetData(string sheetName, IEnumerable<object?[]> rows, ReplaceSheetDataOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(rows);
+        using var reader = new EnumerableRowsReader(rows, options?.Headers?.Count);
+        ReplaceSheetData(sheetName, reader, options);
+    }
+
+    /// <summary>
     /// Saves the updated workbook. When no path is supplied, the source file is
     /// replaced safely through a temporary file.
     /// </summary>
