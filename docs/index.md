@@ -764,6 +764,34 @@ writer.WriteSheet(rows, new SheetOptions
 });
 ```
 
+### Pivot tables (XLSX)
+
+`XlsxWriter` creates compact-layout pivot tables over an `ExcelTable`
+written by the same `WriteSheet` call, through `SheetOptions.Pivots`. The
+pivot aggregates the table's rows as they stream past, renders its own
+cells, and writes a pivot cache with `saveData="0"` and
+`refreshOnLoad="1"`, so Excel rebuilds the report from the source table on
+open. One row field, at most one column field, page (filter) fields above
+the pivot, and any number of value fields (`sum`, `count`, `average`,
+`min`, `max`, with captions and number formats) are supported. Without
+`Sheet` the pivot lands on the source sheet below the data; with `Sheet`
+(or a sheet-qualified `location`) it lands on that sheet, which must be
+written after the source sheet.
+
+```csharp
+var sales = new ExcelTable("SalesTable", "A1:C4");
+writer.WriteSheet(rows, new SheetOptions
+{
+    Tables = [sales],
+    Pivots =
+    [
+        new PivotTable(sales, rows: "Region", columns: "Quarter",
+            values: [new PivotValue("Sales", numberFormat: "#,##0")],
+            location: "Summary!B3", sheet: "Summary"),
+    ],
+});
+```
+
 ### Formulas
 
 Wrap formula text in `Formula`; a plain string is always text, so a leading

@@ -8,6 +8,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Pivot table creation in `XlsxWriter` (`SheetOptions.Pivots` with
+  `PivotTable`/`PivotValue` models mirroring xlspy): streaming aggregation
+  over a same-call table, compact-layout rendering (same-sheet below the
+  data or cross-sheet overlay), and pivot cache/table parts with
+  `refreshOnLoad` (XLSB creation planned). Cache definitions are
+  byte-identical to xlspy and table definitions identical modulo the
+  custom number-format id; rendered values match.
 - Command-line tool (`source/Cli`, `SpreadSheetTasks.Cli`): `inspect`,
   `sheets`, `validate`, `convert --values-only`, `extract`
   (csv/jsonl/json, `--formulas`, `--limit`, `--all-sheets`, atomic writes),

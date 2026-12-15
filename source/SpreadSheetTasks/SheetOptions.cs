@@ -173,6 +173,13 @@ public sealed class SheetOptions
     /// cell's live value). Supported by both writers.
     /// </summary>
     public IReadOnlyList<Shape>? Shapes { get; init; }
+
+    /// <summary>
+    /// Compact-layout pivot tables over a table written by the same
+    /// <c>WriteSheet</c> call. Supported by <c>XlsxWriter</c> (the source
+    /// table must be listed in <see cref="Tables"/> of the same call).
+    /// </summary>
+    public IReadOnlyList<PivotTable>? Pivots { get; init; }
 }
 
 /// <summary>Validated, format-independent form of <see cref="SheetOptions"/>.</summary>
@@ -195,6 +202,7 @@ internal sealed class ResolvedSheetOptions
     public required SheetThreadedComment[] ThreadedComments { get; init; }
     public required SparklineGroup[] Sparklines { get; init; }
     public required Shape[] Shapes { get; init; }
+    public required PivotTable[] Pivots { get; init; }
     public PrintSettings? PrintSettings { get; init; }
     public SheetProtection? SheetProtection { get; init; }
     public (int XSplit, int YSplit, string TopLeftCell, string ActivePane)? Freeze { get; init; }
@@ -223,6 +231,7 @@ internal sealed class ResolvedSheetOptions
         if (ConditionalFormats.Length > 0) yield return nameof(SheetOptions.ConditionalFormats);
         if (Sparklines.Length > 0) yield return nameof(SheetOptions.Sparklines);
         if (Shapes.Length > 0) yield return nameof(SheetOptions.Shapes);
+        if (Pivots.Length > 0) yield return nameof(SheetOptions.Pivots);
     }
 
     public static ResolvedSheetOptions Resolve(SheetOptions options)
@@ -499,6 +508,11 @@ internal sealed class ResolvedSheetOptions
 
         SparklineGroup[] sparklines = SparklineParts.Normalize(options.Sparklines);
         Shape[] shapes = ShapeParts.Normalize(options.Shapes);
+        PivotTable[] pivots = options.Pivots is null
+            ? []
+            : options.Pivots.Any(pivot => pivot is null)
+                ? throw new ArgumentException("pivots must be PivotTable instances", nameof(options.Pivots))
+                : options.Pivots.ToArray();
 
         return new ResolvedSheetOptions
         {
@@ -519,6 +533,7 @@ internal sealed class ResolvedSheetOptions
             ThreadedComments = threadedComments,
             Sparklines = sparklines,
             Shapes = shapes,
+            Pivots = pivots,
             PrintSettings = options.PrintSettings,
             SheetProtection = options.SheetProtection,
             Freeze = freeze,
