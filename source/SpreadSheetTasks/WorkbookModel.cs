@@ -601,7 +601,11 @@ public sealed class Workbook : IDisposable
             foreach (Worksheet sheet in _sheets)
             {
                 if (bySheet.TryGetValue(sheet.Name, out var charts))
+                {
+                    foreach (ChartInfo chart in charts)
+                        chart.AcceptEdits();
                     sheet.SetCharts(charts);
+                }
             }
         }
         catch (Exception ex) when (ex is InvalidDataException or IOException or System.Xml.XmlException or KeyNotFoundException)
@@ -1598,6 +1602,37 @@ public sealed class Workbook : IDisposable
         List<NamedStyle> pendingNamedStyles = _namedStyles
             .Where(style => !_persistedNamedStyles.Contains(style.Name))
             .ToList();
+        void ApplyChartEdits(Worksheet sheet,
+            Action<string, string?> setTitle,
+            Action<string, int, string, string> setFormula,
+            Action<string, int, string> setSeriesTitle,
+            Action<string> removeChart)
+        {
+            foreach (string chartName in sheet.RemovedCharts)
+                removeChart(chartName);
+            foreach (ChartInfo chart in sheet.Charts)
+            {
+                if (!string.Equals(chart.Title, chart.OriginalTitle, StringComparison.Ordinal))
+                    setTitle(chart.Name, chart.Title);
+                if (chart.Series.Count != chart.OriginalSeries.Count)
+                    throw new UnsupportedFeatureException($"adding or removing series of chart '{chart.Name}' is not supported yet");
+                for (int i = 0; i < chart.Series.Count; i++)
+                {
+                    ChartSeriesInfo current = chart.Series[i];
+                    ChartSeriesInfo original = chart.OriginalSeries[i];
+                    if (!string.Equals(current.TitleFormula, original.TitleFormula, StringComparison.Ordinal) && current.TitleFormula is not null)
+                        setFormula(chart.Name, i, "title", current.TitleFormula);
+                    if (!string.Equals(current.ValuesFormula, original.ValuesFormula, StringComparison.Ordinal) && current.ValuesFormula is not null)
+                        setFormula(chart.Name, i, "values", current.ValuesFormula);
+                    if (!string.Equals(current.CategoriesFormula, original.CategoriesFormula, StringComparison.Ordinal) && current.CategoriesFormula is not null)
+                        setFormula(chart.Name, i, "categories", current.CategoriesFormula);
+                    if (!string.Equals(current.XValuesFormula, original.XValuesFormula, StringComparison.Ordinal) && current.XValuesFormula is not null)
+                        setFormula(chart.Name, i, "xvalues", current.XValuesFormula);
+                    if (!string.Equals(current.TitleText, original.TitleText, StringComparison.Ordinal) && current.TitleText is not null)
+                        setSeriesTitle(chart.Name, i, current.TitleText);
+                }
+            }
+        }
         using IDisposable updater = _isXlsb
             ? new XlsbUpdater(_sourcePath)
             : (IDisposable)new XlsxUpdater(_sourcePath);
@@ -1634,6 +1669,11 @@ public sealed class Workbook : IDisposable
                     if (timeline.Start != timeline.OriginalStart || timeline.End != timeline.OriginalEnd)
                         xlsxUpdater.SetTimelineBounds(timeline.Name, timeline.Start, timeline.End);
                 }
+                ApplyChartEdits(sheet,
+                    (chartName, title) => xlsxUpdater.SetChartTitle(chartName, title),
+                    (chartName, index, kind, formula) => xlsxUpdater.SetChartSeriesFormula(chartName, index, kind, formula),
+                    (chartName, index, text) => xlsxUpdater.SetChartSeriesTitle(chartName, index, text),
+                    chartName => xlsxUpdater.RemoveChart(chartName));
                 foreach ((string oldName, string newName) in sheet.RenamedPivots)
                     xlsxUpdater.RenamePivotTable(oldName, newName);
                 foreach (string pivotName in sheet.RemovedPivots)
@@ -1691,6 +1731,11 @@ public sealed class Workbook : IDisposable
                     if (timeline.Start != timeline.OriginalStart || timeline.End != timeline.OriginalEnd)
                         xlsbUpdater.SetTimelineBounds(timeline.Name, timeline.Start, timeline.End);
                 }
+                ApplyChartEdits(sheet,
+                    (chartName, title) => xlsbUpdater.SetChartTitle(chartName, title),
+                    (chartName, index, kind, formula) => xlsbUpdater.SetChartSeriesFormula(chartName, index, kind, formula),
+                    (chartName, index, text) => xlsbUpdater.SetChartSeriesTitle(chartName, index, text),
+                    chartName => xlsbUpdater.RemoveChart(chartName));
                 foreach ((string oldName, string newName) in sheet.RenamedPivots)
                     xlsbUpdater.RenamePivotTable(oldName, newName);
                 foreach (string pivotName in sheet.RemovedPivots)
@@ -2199,14 +2244,23 @@ public sealed class HyperlinkInfo
     public string? Display { get; init; }
 }
 
-/// <summary>One series of a loaded chart.</summary>
+/// <summary>One series of a loaded chart (formulas/title editable; written on save when changed).</summary>
 public sealed class ChartSeriesInfo
 {
-    public string? TitleFormula { get; init; }
-    public string? TitleText { get; init; }
-    public string? ValuesFormula { get; init; }
-    public string? CategoriesFormula { get; init; }
-    public string? XValuesFormula { get; init; }
+    public string? TitleFormula { get; set; }
+    public string? TitleText { get; set; }
+    public string? ValuesFormula { get; set; }
+    public string? CategoriesFormula { get; set; }
+    public string? XValuesFormula { get; set; }
+
+    internal ChartSeriesInfo Copy() => new()
+    {
+        TitleFormula = TitleFormula,
+        TitleText = TitleText,
+        ValuesFormula = ValuesFormula,
+        CategoriesFormula = CategoriesFormula,
+        XValuesFormula = XValuesFormula,
+    };
 }
 
 /// <summary>A chart loaded from the file (hosted on <see cref="Worksheet.Charts"/>).</summary>
@@ -2217,8 +2271,23 @@ public sealed class ChartInfo
 
     /// <summary>Chart type: bar, barh, line, area, pie, doughnut, scatter or radar.</summary>
     public required string ChartType { get; init; }
-    public string? Title { get; init; }
-    public IReadOnlyList<ChartSeriesInfo> Series { get; init; } = [];
+
+    /// <summary>Chart title text (editable; written on save when changed, null clears).</summary>
+    public string? Title { get; set; }
+
+    /// <summary>Series (editable formulas/title; adding or removing series is not supported yet).</summary>
+    public IReadOnlyList<ChartSeriesInfo> Series { get; set; } = [];
+
+    internal string? OriginalName { get; set; }
+    internal string? OriginalTitle { get; set; }
+    internal List<ChartSeriesInfo> OriginalSeries { get; set; } = [];
+
+    internal void AcceptEdits()
+    {
+        OriginalName = Name;
+        OriginalTitle = Title;
+        OriginalSeries = Series.Select(s => s.Copy()).ToList();
+    }
 }
 
 /// <summary>
@@ -2284,6 +2353,21 @@ public sealed class Worksheet
     public IReadOnlyList<ChartInfo> Charts => _charts;
 
     internal void SetCharts(List<ChartInfo> charts) => _charts = charts;
+
+    private readonly List<string> _removedCharts = [];
+
+    internal IReadOnlyList<string> RemovedCharts => _removedCharts;
+
+    /// <summary>Removes a chart from this worksheet on save (part, drawing frame and relationships).</summary>
+    public void RemoveChart(string chartName)
+    {
+        ArgumentNullException.ThrowIfNull(chartName);
+        ChartInfo? chart = _charts.FirstOrDefault(c => string.Equals(c.Name, chartName, StringComparison.Ordinal));
+        if (chart is null)
+            throw new KeyNotFoundException($"Chart '{chartName}' was not found on worksheet '{Name}'.");
+        _charts.Remove(chart);
+        _removedCharts.Add(chart.OriginalName ?? chart.Name);
+    }
 
     private readonly List<(string OldName, string NewName)> _renamedSlicers = [];
     private readonly List<string> _removedSlicers = [];
@@ -2608,6 +2692,9 @@ public sealed class Worksheet
             slicer.AcceptEdits();
         foreach (TimelineInfo timeline in _timelines)
             timeline.AcceptEdits();
+        _removedCharts.Clear();
+        foreach (ChartInfo chart in _charts)
+            chart.AcceptEdits();
     }
 
     private static bool ValuesEqual(object? left, object? right)

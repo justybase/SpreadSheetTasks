@@ -4649,6 +4649,64 @@ public sealed class XlsbUpdater : IDisposable
         throw new InvalidDataException($"XlsbUpdater: timeline cache '{found.CacheName}' was not found.");
     }
 
+    /// <summary>Sets a chart's title text (null clears it).</summary>
+    public void SetChartTitle(string chartName, string? title)
+    {
+        ThrowIfDisposed();
+        ChartEditing.SetChartTitle(_package, _sheetNameToPath, chartName, title);
+    }
+
+    /// <summary>Sets one series formula of a chart ("values", "categories", "xvalues", "yvalues" or "title").</summary>
+    public void SetChartSeriesFormula(string chartName, int seriesIndex, string kind, string formula)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(formula);
+        ChartEditing.SetSeriesFormula(_package, _sheetNameToPath, chartName, seriesIndex, kind, formula);
+    }
+
+    /// <summary>Sets a series' literal title text.</summary>
+    public void SetChartSeriesTitle(string chartName, int seriesIndex, string text)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(text);
+        ChartEditing.SetSeriesTitleText(_package, _sheetNameToPath, chartName, seriesIndex, text);
+    }
+
+    /// <summary>
+    /// Removes a chart: its part, drawing frame, drawing relationship and
+    /// content-type override.
+    /// </summary>
+    public void RemoveChart(string chartName)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(chartName);
+        var located = ChartEditing.FindChart(_package, _sheetNameToPath, chartName);
+        var removedParts = new List<string> { located.ChartPart };
+        string chartRels = CommentPartEditing.RelationshipsPathFor(located.ChartPart);
+        if (_package.Contains(chartRels))
+            removedParts.Add(chartRels);
+
+        var updates = new Dictionary<string, byte[]>();
+        string drawingDirectory = located.DrawingPart[..located.DrawingPart.LastIndexOf('/')];
+        string drawingFile = located.DrawingPart[(located.DrawingPart.LastIndexOf('/') + 1)..];
+        string drawingRelsPath = $"{drawingDirectory}/_rels/{drawingFile}.rels";
+        XDocument drawingRels = CommentPartEditing.LoadRelationships(_package.GetPart(drawingRelsPath));
+        XElement drawingRelsRoot = drawingRels.Root!;
+        XNamespace drawingRelsNs = drawingRelsRoot.Name.Namespace;
+        foreach (XElement rel in drawingRelsRoot.Elements(drawingRelsNs + "Relationship").ToList())
+        {
+            string target = rel.Attribute("Target")?.Value ?? string.Empty;
+            if (string.Equals(XlsxUpdater.NormalizePartTarget(drawingDirectory, target), located.ChartPart, StringComparison.Ordinal))
+                rel.Remove();
+        }
+        updates[drawingRelsPath] = UpdaterXmlUtils.SaveXDocument(drawingRels);
+
+        ChartEditing.RemoveChartFrame(_package, located, chartName);
+        RemoveContentTypeOverrides(updates, removedParts);
+        InvalidateCalculation(updates, removedParts);
+        ApplyParts(updates, removedParts);
+    }
+
     /// <summary>
     /// Removes a pivot table: its part (and its cache part and workbook cache
     /// entry when no other pivot uses the cache), the sheet/workbook

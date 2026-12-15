@@ -676,6 +676,71 @@ public class WorkbookModelTests
         }
     }
 
+    [Theory]
+    [InlineData(".xlsx")]
+    [InlineData(".xlsb")]
+    public void Workbook_EditAndRemoveChart_RoundTrips(string extension)
+    {
+        string path = SylvanInteropTestHelpers.CreateTempExcelPath(extension);
+        string output = SylvanInteropTestHelpers.CreateTempExcelPath(extension);
+        try
+        {
+            using (var writer = ExcelWriter.CreateWriter(path))
+            {
+                writer.AddSheet("Data");
+                writer.WriteSheet(new object?[][]
+                {
+                    ["Quarter", "Sales", "Lit"],
+                    ["Q1", 10, 5],
+                    ["Q2", 30, 12],
+                    ["Q3", 20, 9],
+                }, new SheetOptions
+                {
+                    Charts =
+                    [
+                        new Chart(
+                            "bar",
+                            [
+                                new ChartSeries("B2:B4", titleCell: "B1", categories: "A2:A4"),
+                                new ChartSeries("C2:C4", title: "Lit", categories: "A2:A4"),
+                            ],
+                            title: "Sales",
+                            anchor: "E2"),
+                    ],
+                }, headers: false);
+            }
+
+            using (var workbook = Workbook.Load(path))
+            {
+                ChartInfo chart = workbook["Data"].Charts[0];
+                chart.Title = "Revenue";
+                chart.Series[0].ValuesFormula = "'Data'!$B$2:$B$3";
+                chart.Series[1].TitleText = "Lit2";
+                workbook.Save(output);
+            }
+
+            using (var workbook = Workbook.Load(output))
+            {
+                ChartInfo chart = Assert.Single(workbook["Data"].Charts);
+                Assert.Equal("Revenue", chart.Title);
+                Assert.Contains("$B$3", chart.Series[0].ValuesFormula);
+                Assert.Equal("Lit2", chart.Series[1].TitleText);
+                workbook["Data"].RemoveChart(chart.Name);
+                workbook.Save();
+            }
+
+            using var reloaded = Workbook.Load(output);
+            Assert.Empty(reloaded["Data"].Charts);
+            using var archive = System.IO.Compression.ZipFile.OpenRead(output);
+            Assert.DoesNotContain(archive.Entries, e => e.FullName.StartsWith("xl/charts/", StringComparison.Ordinal));
+        }
+        finally
+        {
+            File.Delete(path);
+            File.Delete(output);
+        }
+    }
+
     [Fact]
     public void Workbook_SaveInPlace_OverwritesSource()
     {

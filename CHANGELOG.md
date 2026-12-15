@@ -11,6 +11,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Stream-based writers spool to a temporary file and publish to the
   caller's stream only on successful save, so failed writes leave the
   target stream untouched (matching the path writers' staged publish).
+- Chart editing on loaded workbooks: chart titles and series
+  formulas/title text are written on save when changed, and
+  `Worksheet.RemoveChart` removes chart parts/frames/relationships.
 - Loaded charts on the Workbook model: `Worksheet.Charts` (`ChartInfo`
   with type, title, anchor and series formulas) parsed in both formats.
 - Streaming sheet replacement from one-pass enumerables:
