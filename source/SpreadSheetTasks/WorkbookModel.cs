@@ -810,6 +810,11 @@ public sealed class Workbook : IDisposable
         {
             foreach (NamedStyle style in pendingNamedStyles)
                 xlsxUpdater.AddNamedStyle(style);
+            foreach (Worksheet sheet in _sheets)
+            {
+                foreach (string pivotName in sheet.RemovedPivots)
+                    xlsxUpdater.RemovePivotTable(pivotName);
+            }
             ApplySheetStructure(
                 name => xlsxUpdater.RemoveSheet(name),
                 (from, to) => xlsxUpdater.RenameSheet(from, to),
@@ -831,6 +836,11 @@ public sealed class Workbook : IDisposable
         {
             foreach (NamedStyle style in pendingNamedStyles)
                 xlsbUpdater.AddNamedStyle(style);
+            foreach (Worksheet sheet in _sheets)
+            {
+                foreach (string pivotName in sheet.RemovedPivots)
+                    xlsbUpdater.RemovePivotTable(pivotName);
+            }
             ApplySheetStructure(
                 name => xlsbUpdater.RemoveSheet(name),
                 (from, to) => xlsbUpdater.RenameSheet(from, to),
@@ -1060,6 +1070,26 @@ public sealed class Worksheet
 
     internal void SetPivots(List<PivotInfo> pivots) => _pivots = pivots;
 
+    private readonly List<string> _removedPivots = [];
+
+    internal IReadOnlyList<string> RemovedPivots => _removedPivots;
+
+    /// <summary>
+    /// Removes a pivot table hosted on this worksheet: on save its parts,
+    /// relationships and workbook cache entry are removed and the rendered
+    /// range is cleared. Pivots referenced by slicers are refused by the
+    /// updaters. Removing the same pivot twice throws.
+    /// </summary>
+    public void RemovePivot(string pivotName)
+    {
+        ArgumentNullException.ThrowIfNull(pivotName);
+        PivotInfo? pivot = _pivots.FirstOrDefault(p => string.Equals(p.Name, pivotName, StringComparison.Ordinal));
+        if (pivot is null)
+            throw new KeyNotFoundException($"Pivot table '{pivotName}' was not found on worksheet '{Name}'.");
+        _pivots.Remove(pivot);
+        _removedPivots.Add(pivot.Name);
+    }
+
     /// <summary>Name under which the sheet exists in the source file; null for a sheet added to the model.</summary>
     internal string? OriginalName { get; private set; }
 
@@ -1231,6 +1261,7 @@ public sealed class Worksheet
         foreach (var (key, value) in _cells)
             _original[key] = value;
         OriginalName = Name;
+        _removedPivots.Clear();
     }
 
     private static bool ValuesEqual(object? left, object? right)

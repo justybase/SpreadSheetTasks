@@ -3727,6 +3727,198 @@ public sealed class XlsbUpdater : IDisposable
         UpdateCells(sheetName, cells, xfStyles);
     }
 
+    /// <summary>
+    /// Removes a pivot table: its part (and its cache part and workbook cache
+    /// entry when no other pivot uses the cache), the sheet/workbook
+    /// relationships and content-type overrides, and clears the rendered
+    /// pivot range. Pivots referenced by slicer caches are refused.
+    /// </summary>
+    public void RemovePivotTable(string pivotName)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(pivotName);
+
+        string? pivotPart = null;
+        int cacheId = -1;
+        (int FirstRow, int LastRow, int FirstColumn, int LastColumn)? bounds = null;
+        foreach (string part in _package.PartNames)
+        {
+            if (!Regex.IsMatch(part, @"^xl/pivotTables/[^/]+\.bin$", RegexOptions.CultureInvariant))
+                continue;
+            byte[] bytes = _package.GetPart(part);
+            foreach (var record in XlsbFormulaContext.ReadRecords(bytes))
+            {
+                if (record.Id == 0x118 && record.DataEnd - record.DataStart >= 32)
+                {
+                    int id = (int)BitConverter.ToUInt32(bytes, record.DataStart + 28);
+                    uint count = BitConverter.ToUInt32(bytes, record.DataStart + 32);
+                    int available = (record.DataEnd - record.DataStart - 36) / 2;
+                    string name = System.Text.Encoding.Unicode.GetString(bytes, record.DataStart + 36, (int)Math.Min(count, (uint)available) * 2);
+                    if (string.Equals(name, pivotName, StringComparison.Ordinal))
+                    {
+                        pivotPart = part;
+                        cacheId = id;
+                    }
+                }
+                else if (record.Id == 0x13A && record.DataEnd - record.DataStart >= 16 && pivotPart == part)
+                {
+                    bounds = (
+                        (int)BitConverter.ToUInt32(bytes, record.DataStart),
+                        (int)BitConverter.ToUInt32(bytes, record.DataStart + 4),
+                        (int)BitConverter.ToUInt32(bytes, record.DataStart + 8),
+                        (int)BitConverter.ToUInt32(bytes, record.DataStart + 12));
+                }
+            }
+            if (pivotPart is not null)
+                break;
+        }
+        if (pivotPart is null)
+            throw new KeyNotFoundException($"XlsbUpdater: pivot table '{pivotName}' was not found.");
+
+        byte[] pivotNameBytes = System.Text.Encoding.Unicode.GetBytes(pivotName);
+        foreach (string part in _package.PartNames)
+        {
+            if (!Regex.IsMatch(part, @"^xl/slicerCaches/[^/]+\.bin$", RegexOptions.CultureInvariant))
+                continue;
+            byte[] bytes = _package.GetPart(part);
+            if (bytes.AsSpan().IndexOf(pivotNameBytes) >= 0)
+            {
+                throw new UnsupportedFeatureException(
+                    $"XlsbUpdater: pivot table '{pivotName}' is referenced by a slicer cache; removing it is not supported yet");
+            }
+        }
+
+        var removedParts = new List<string> { pivotPart };
+        string pivotRelsPath = CommentPartEditing.RelationshipsPathFor(pivotPart);
+        if (_package.Contains(pivotRelsPath))
+            removedParts.Add(pivotRelsPath);
+        var updates = new Dictionary<string, byte[]>();
+
+        bool cacheStillUsed = false;
+        foreach (string part in _package.PartNames)
+        {
+            if (part == pivotPart || !Regex.IsMatch(part, @"^xl/pivotTables/[^/]+\.bin$", RegexOptions.CultureInvariant))
+                continue;
+            byte[] bytes = _package.GetPart(part);
+            foreach (var record in XlsbFormulaContext.ReadRecords(bytes))
+            {
+                if (record.Id == 0x118 && record.DataEnd - record.DataStart >= 32
+                    && (int)BitConverter.ToUInt32(bytes, record.DataStart + 28) == cacheId)
+                {
+                    cacheStillUsed = true;
+                }
+            }
+        }
+
+        // Workbook cache entry + cache part (when unused afterwards).
+        if (!cacheStillUsed && cacheId >= 0)
+        {
+            byte[] workbook = _package.GetPart("xl/workbook.bin");
+            var wbRecords = XlsbFormulaContext.ReadRecords(workbook);
+            string? cachePart = null;
+            using (var wbRelsStream = new MemoryStream(_package.GetPart("xl/_rels/workbook.bin.rels"), writable: false))
+            {
+                XDocument wbRels = XDocument.Load(wbRelsStream);
+                XElement wbRelsRoot = wbRels.Root!;
+                XNamespace wbRelsNs = wbRelsRoot.Name.Namespace;
+                foreach (var record in wbRecords)
+                {
+                    if (record.Id != 0x182 || record.DataEnd - record.DataStart < 8
+                        || (int)BitConverter.ToUInt32(workbook, record.DataStart) != cacheId)
+                    {
+                        continue;
+                    }
+                    uint count = BitConverter.ToUInt32(workbook, record.DataStart + 4);
+                    int available = (record.DataEnd - record.DataStart - 8) / 2;
+                    string relId = System.Text.Encoding.Unicode.GetString(workbook, record.DataStart + 8, (int)Math.Min(count, (uint)available) * 2);
+                    foreach (XElement rel in wbRelsRoot.Elements(wbRelsNs + "Relationship").ToList())
+                    {
+                        if (string.Equals(rel.Attribute("Id")?.Value, relId, StringComparison.Ordinal))
+                        {
+                            cachePart = XlsxUpdater.NormalizePartTarget("xl", rel.Attribute("Target")?.Value ?? string.Empty);
+                            rel.Remove();
+                        }
+                    }
+                }
+                updates["xl/_rels/workbook.bin.rels"] = UpdaterXmlUtils.SaveXDocument(wbRels);
+            }
+            using var rebuilt = new MemoryStream();
+            for (int i = 0; i < wbRecords.Count; i++)
+            {
+                var record = wbRecords[i];
+                if (record.Id == 0x182 && record.DataEnd - record.DataStart >= 4
+                    && (int)BitConverter.ToUInt32(workbook, record.DataStart) == cacheId)
+                {
+                    if (i + 1 < wbRecords.Count && wbRecords[i + 1].Id == 0x183)
+                        i++;
+                    continue;
+                }
+                rebuilt.Write(workbook, record.HeaderStart, record.DataEnd - record.HeaderStart);
+            }
+            updates["xl/workbook.bin"] = rebuilt.ToArray();
+            if (cachePart is not null && _package.Contains(cachePart))
+                removedParts.Add(cachePart);
+        }
+
+        // Host sheet relationship.
+        string? hostSheet = null;
+        foreach (var (sheetName, sheetPath) in _sheetNameToPath)
+        {
+            string relsPath = CommentPartEditing.RelationshipsPathFor(sheetPath);
+            byte[]? relsBytes = _package.TryGetPart(relsPath);
+            if (relsBytes is null)
+                continue;
+            XDocument rels = CommentPartEditing.LoadRelationships(relsBytes);
+            XElement relsRoot = rels.Root!;
+            XNamespace relsNs = relsRoot.Name.Namespace;
+            string directory = sheetPath[..sheetPath.LastIndexOf('/')];
+            bool changed = false;
+            foreach (XElement rel in relsRoot.Elements(relsNs + "Relationship").ToList())
+            {
+                string target = rel.Attribute("Target")?.Value ?? string.Empty;
+                if (string.Equals(XlsxUpdater.NormalizePartTarget(directory, target), pivotPart, StringComparison.Ordinal))
+                {
+                    rel.Remove();
+                    hostSheet = sheetName;
+                    changed = true;
+                }
+            }
+            if (changed)
+            {
+                updates[relsPath] = UpdaterXmlUtils.SaveXDocument(rels);
+                break;
+            }
+        }
+
+        XDocument types = CommentPartEditing.LoadContentTypes(_package.GetPart("[Content_Types].xml"));
+        XElement typesRoot = types.Root!;
+        XNamespace typesNs = typesRoot.Name.Namespace;
+        var removedNames = new HashSet<string>(removedParts.Select(p => "/" + p), StringComparer.Ordinal);
+        foreach (XElement element in typesRoot.Elements(typesNs + "Override").ToList())
+        {
+            if (removedNames.Contains(element.Attribute("PartName")?.Value ?? string.Empty))
+                element.Remove();
+        }
+        updates["[Content_Types].xml"] = UpdaterXmlUtils.SaveXDocument(types);
+
+        InvalidateCalculation(updates, removedParts);
+        ApplyParts(updates, removedParts);
+
+        if (hostSheet is not null && bounds is { } range)
+        {
+            long cellCount = (long)(range.LastRow - range.FirstRow + 1) * (range.LastColumn - range.FirstColumn + 1);
+            if (cellCount > 1_000_000)
+                throw new InvalidDataException("XlsbUpdater: pivot location is too large to clear.");
+            var cleared = new Dictionary<string, object?>();
+            for (int r = range.FirstRow; r <= range.LastRow; r++)
+            {
+                for (int c = range.FirstColumn; c <= range.LastColumn; c++)
+                    cleared[$"{UpdaterXmlUtils.ColumnToLetters(c)}{r + 1}"] = null;
+            }
+            UpdateCells(hostSheet, cleared);
+        }
+    }
+
     private void ThrowIfDisposed()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);

@@ -221,6 +221,62 @@ public class WorkbookModelTests
         }
     }
 
+    [Theory]
+    [InlineData(".xlsx")]
+    [InlineData(".xlsb")]
+    public void Workbook_RemovePivot_RoundTrips(string extension)
+    {
+        string path = SylvanInteropTestHelpers.CreateTempExcelPath(extension);
+        string output = SylvanInteropTestHelpers.CreateTempExcelPath(extension);
+        try
+        {
+            var table = new ExcelTable("SalesTable", "A1:C4");
+            using (var writer = ExcelWriter.CreateWriter(path))
+            {
+                writer.AddSheet("Data");
+                writer.WriteSheet(new object?[][]
+                {
+                    ["Region", "When", "Sales"],
+                    ["North", new DateTime(2024, 1, 15), 1300],
+                    ["South", new DateTime(2024, 6, 20), 1600],
+                    ["North", new DateTime(2024, 11, 5), 1400],
+                }, new SheetOptions
+                {
+                    Tables = [table],
+                    Pivots =
+                    [
+                        new PivotTable(table, rows: "Region",
+                            values: [new PivotValue("Sales")], location: "A6", name: "ByRegion"),
+                    ],
+                }, headers: false);
+            }
+
+            using (var workbook = Workbook.Load(path))
+            {
+                Assert.Throws<KeyNotFoundException>(() => workbook["Data"].RemovePivot("Nope"));
+                workbook["Data"].RemovePivot("ByRegion");
+                Assert.Empty(workbook["Data"].Pivots);
+                workbook.Save(output);
+            }
+
+            using (var archive = System.IO.Compression.ZipFile.OpenRead(output))
+            {
+                Assert.DoesNotContain(archive.Entries, e => e.FullName.StartsWith("xl/pivotTables/", StringComparison.Ordinal));
+                Assert.DoesNotContain(archive.Entries, e => e.FullName.StartsWith("xl/pivotCache/", StringComparison.Ordinal));
+            }
+
+            using var reloaded = Workbook.Load(output);
+            Assert.Empty(reloaded["Data"].Pivots);
+            Assert.Equal("North", reloaded["Data"]["A2"]);
+            Assert.Null(reloaded["Data"]["A6"]);
+        }
+        finally
+        {
+            File.Delete(path);
+            File.Delete(output);
+        }
+    }
+
     [Fact]
     public void Workbook_SaveInPlace_OverwritesSource()
     {

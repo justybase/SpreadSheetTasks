@@ -8,6 +8,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Pivot removal on loaded workbooks: `Worksheet.RemovePivot` staged to
+  `XlsxUpdater.RemovePivotTable`/`XlsbUpdater.RemovePivotTable` (parts,
+  relationships, content types and workbook cache entry removed, rendered
+  range cleared).
 - Loaded pivot definitions on the Workbook model: `Worksheet.Pivots`
   (`PivotInfo` with name, cache, location, source, field layout and data
   fields) parsed from pivot parts in both XLSX and XLSB on `Load`.

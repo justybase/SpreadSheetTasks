@@ -1485,6 +1485,207 @@ public sealed class XlsxUpdater : IDisposable
         RebuildSheetIndex(order, null);
     }
 
+    /// <summary>
+    /// Removes a pivot table: its part (and its cache part and workbook entry
+    /// when no other pivot uses the cache), the sheet/workbook relationships
+    /// and content-type overrides, and clears the rendered pivot range.
+    /// Pivots referenced by slicer caches are refused.
+    /// </summary>
+    public void RemovePivotTable(string pivotName)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(pivotName);
+
+        string? pivotPart = null;
+        int cacheId = -1;
+        string? locationRef = null;
+        foreach (string part in _package.PartNames)
+        {
+            if (!Regex.IsMatch(part, @"^xl/pivotTables/[^/]+\.xml$", RegexOptions.CultureInvariant))
+                continue;
+            var doc = UpdaterXmlUtils.LoadDocument(_package.GetPart(part));
+            XmlElement? root = UpdaterXmlUtils.FirstDescendant(doc, "pivotTableDefinition");
+            if (root is not null && string.Equals(UpdaterXmlUtils.GetAttribute(root, "name"), pivotName, StringComparison.Ordinal))
+            {
+                pivotPart = part;
+                cacheId = int.TryParse(UpdaterXmlUtils.GetAttribute(root, "cacheId"), NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed) ? parsed : -1;
+                locationRef = UpdaterXmlUtils.FirstDescendant(root, "location") is { } loc
+                    ? UpdaterXmlUtils.GetAttribute(loc, "ref")
+                    : null;
+                break;
+            }
+        }
+        if (pivotPart is null)
+            throw new KeyNotFoundException($"XlsxUpdater: pivot table '{pivotName}' was not found.");
+
+        foreach (string part in _package.PartNames)
+        {
+            if (!Regex.IsMatch(part, @"^xl/slicerCaches/[^/]+\.xml$", RegexOptions.CultureInvariant))
+                continue;
+            string xml = Encoding.UTF8.GetString(_package.GetPart(part));
+            if (xml.Contains($"name=\"{pivotName}\"", StringComparison.Ordinal))
+            {
+                throw new UnsupportedFeatureException(
+                    $"XlsxUpdater: pivot table '{pivotName}' is referenced by a slicer cache; removing it is not supported yet");
+            }
+        }
+
+        string? hostSheet = null;
+        string? hostRelsPath = null;
+        string? hostRelId = null;
+        foreach (var (sheetName, sheetPath) in _sheetNameToPath)
+        {
+            string relsPath = CommentPartEditing.RelationshipsPathFor(sheetPath);
+            byte[]? relsBytes = _package.TryGetPart(relsPath);
+            if (relsBytes is null)
+                continue;
+            XDocument relsDoc = CommentPartEditing.LoadRelationships(relsBytes);
+            XElement relsRoot = relsDoc.Root!;
+            XNamespace relsNs = relsRoot.Name.Namespace;
+            string directory = sheetPath[..sheetPath.LastIndexOf('/')];
+            foreach (XElement rel in relsRoot.Elements(relsNs + "Relationship"))
+            {
+                string target = rel.Attribute("Target")?.Value ?? string.Empty;
+                if (string.Equals(NormalizePartTarget(directory, target), pivotPart, StringComparison.Ordinal))
+                {
+                    hostSheet = sheetName;
+                    hostRelsPath = relsPath;
+                    hostRelId = rel.Attribute("Id")?.Value;
+                    rel.Remove();
+                    _package.SetPart(relsPath, UpdaterXmlUtils.SaveXDocument(relsDoc));
+                    break;
+                }
+            }
+            if (hostSheet is not null)
+                break;
+        }
+
+        bool cacheStillUsed = false;
+        foreach (string part in _package.PartNames)
+        {
+            if (part == pivotPart || !Regex.IsMatch(part, @"^xl/pivotTables/[^/]+\.xml$", RegexOptions.CultureInvariant))
+                continue;
+            var doc = UpdaterXmlUtils.LoadDocument(_package.GetPart(part));
+            XmlElement? root = UpdaterXmlUtils.FirstDescendant(doc, "pivotTableDefinition");
+            if (root is not null
+                && int.TryParse(UpdaterXmlUtils.GetAttribute(root, "cacheId"), NumberStyles.Integer, CultureInfo.InvariantCulture, out int otherId)
+                && otherId == cacheId)
+            {
+                cacheStillUsed = true;
+                break;
+            }
+        }
+
+        var removedParts = new List<string> { pivotPart };
+        string pivotRelsPath = CommentPartEditing.RelationshipsPathFor(pivotPart);
+        if (_package.Contains(pivotRelsPath))
+            removedParts.Add(pivotRelsPath);
+        var updates = new Dictionary<string, byte[]>();
+        if (!cacheStillUsed && cacheId >= 0)
+        {
+            var workbookDoc = UpdaterXmlUtils.LoadDocument(_package.GetPart("xl/workbook.xml"));
+            XmlElement? pivotCaches = UpdaterXmlUtils.FirstDescendant(workbookDoc, "pivotCaches");
+            XmlElement? cacheElement = null;
+            string? cacheRelId = null;
+            if (pivotCaches is not null)
+            {
+                foreach (XmlElement element in UpdaterXmlUtils.Descendants(pivotCaches, "pivotCache"))
+                {
+                    if (int.TryParse(UpdaterXmlUtils.GetAttribute(element, "cacheId"), NumberStyles.Integer, CultureInfo.InvariantCulture, out int id) && id == cacheId)
+                    {
+                        cacheElement = element;
+                        cacheRelId = UpdaterXmlUtils.GetAttribute(element, "r:id");
+                        if (string.IsNullOrEmpty(cacheRelId))
+                        {
+                            foreach (XmlAttribute attr in element.Attributes)
+                            {
+                                if (attr.LocalName == "id")
+                                    cacheRelId = attr.Value;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            if (cacheElement is not null)
+            {
+                cacheElement.ParentNode?.RemoveChild(cacheElement);
+                if (pivotCaches is not null && !UpdaterXmlUtils.Descendants(pivotCaches, "pivotCache").Any())
+                    pivotCaches.ParentNode?.RemoveChild(pivotCaches);
+                updates["xl/workbook.xml"] = UpdaterXmlUtils.SaveDocument(workbookDoc);
+
+                const string wbRelsPath = "xl/_rels/workbook.xml.rels";
+                XDocument wbRels = CommentPartEditing.LoadRelationships(_package.GetPart(wbRelsPath));
+                XElement wbRelsRoot = wbRels.Root!;
+                XNamespace wbRelsNs = wbRelsRoot.Name.Namespace;
+                string? cachePartPath = null;
+                foreach (XElement rel in wbRelsRoot.Elements(wbRelsNs + "Relationship").ToList())
+                {
+                    if (string.Equals(rel.Attribute("Id")?.Value, cacheRelId, StringComparison.Ordinal))
+                    {
+                        string target = rel.Attribute("Target")?.Value ?? string.Empty;
+                        cachePartPath = NormalizePartTarget("xl", target);
+                        rel.Remove();
+                    }
+                }
+                updates[wbRelsPath] = UpdaterXmlUtils.SaveXDocument(wbRels);
+                if (cachePartPath is not null && _package.Contains(cachePartPath))
+                {
+                    removedParts.Add(cachePartPath);
+                    _pivotCachePaths.Remove(cachePartPath);
+                    if (cacheRelId is not null)
+                        _relationshipTargets.Remove(cacheRelId);
+                }
+            }
+        }
+
+        XDocument types = CommentPartEditing.LoadContentTypes(_package.GetPart("[Content_Types].xml"));
+        RemovePartOverrides(types, removedParts);
+        updates["[Content_Types].xml"] = UpdaterXmlUtils.SaveXDocument(types);
+
+        RecalculateXlsx(updates, removedParts);
+        ApplyParts(updates, removedParts);
+
+        if (hostSheet is not null && locationRef is not null)
+        {
+            var bounds = A1Reference.ParseRangeBounds(locationRef);
+            long cellCount = (long)(bounds.LastRow - bounds.FirstRow + 1) * (bounds.LastColumn - bounds.FirstColumn + 1);
+            if (cellCount > 1_000_000)
+                throw new InvalidDataException($"XlsxUpdater: pivot location '{locationRef}' is too large to clear.");
+            var cleared = new Dictionary<string, object?>();
+            for (int r = bounds.FirstRow; r <= bounds.LastRow; r++)
+            {
+                for (int c = bounds.FirstColumn; c <= bounds.LastColumn; c++)
+                    cleared[$"{UpdaterXmlUtils.ColumnToLetters(c)}{r + 1}"] = null;
+            }
+            UpdateCells(hostSheet, cleared);
+        }
+        _ = hostRelId;
+        _ = hostRelsPath;
+    }
+
+    internal static string NormalizePartTarget(string baseDirectory, string target)
+    {
+        if (target.StartsWith('/'))
+            return target[1..];
+        var parts = new List<string>(baseDirectory.Split('/', StringSplitOptions.RemoveEmptyEntries));
+        foreach (string segment in target.Split('/'))
+        {
+            if (segment is "." or "")
+                continue;
+            if (segment == "..")
+            {
+                if (parts.Count > 0)
+                    parts.RemoveAt(parts.Count - 1);
+            }
+            else
+            {
+                parts.Add(segment);
+            }
+        }
+        return string.Join('/', parts);
+    }
+
     /// <summary>Renames a sheet and rewrites references to it in formulas, defined names, hyperlinks and charts.</summary>
     public void RenameSheet(string oldName, string newName)
     {
