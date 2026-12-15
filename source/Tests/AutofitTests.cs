@@ -164,6 +164,33 @@ public class AutofitTests
     }
 
     [Fact]
+    public void XlsxWriter_Autofit_FontFamiliesMatchXlspy()
+    {
+        string path = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsx");
+        try
+        {
+            using (var writer = new XlsxWriter(path, InMemoryMode: false))
+            {
+                writer.AddSheet("Data");
+                writer.WriteSheet(new object?[][]
+                {
+                    [
+                        new StyledCell("MMMMMM", new CellStyle { Font = new Font(name: "Arial") }),
+                        new StyledCell("MMMMMM", new CellStyle { Font = new Font(name: "Arial", bold: true) }),
+                        new StyledCell("Region", new CellStyle { Font = new Font(name: "Arial", size: 14) }),
+                        new StyledCell("Region", new CellStyle { Font = new Font(name: "Bookman Old Style") }),
+                    ],
+                }, headers: false);
+            }
+            Assert.Equal([10.57, 12.29, 10.14, 9.71], ReadXlsxColWidths(path));
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
     public void XlsbWriter_Autofit_WidthsMatchXlspyAndOmitDefault()
     {
         string path = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsb");

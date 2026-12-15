@@ -519,10 +519,15 @@ namespace SpreadSheetTasks
             _newTypes = new TypeCode[_columnCount];
 
             var rdr = _dataColReader._dataReader ?? throw new InvalidOperationException("No IDataReader available. This overload requires an IDataReader source.");
+            Font? headerFont = _headerStyle is null ? null : StyleResolver.ResolveFont(_headerStyle);
             for (int l = 1; l <= _columnCount; l++)
             {
                 double tempWidth = TextWidths.MeasureColumnWidth(
-                    rdr.GetName(l - 1), bold: true, extraPixels: doAutofilter ? 16 : 0);
+                    rdr.GetName(l - 1), bold: true,
+                    italic: headerFont?.Italic == true,
+                    sizePoints: headerFont?.Size ?? 11.0,
+                    extraPixels: doAutofilter ? 16 : 0,
+                    fontFamily: headerFont?.Name);
                 if (tempWidth > _MAX_WIDTH)
                 {
                     tempWidth = _MAX_WIDTH;

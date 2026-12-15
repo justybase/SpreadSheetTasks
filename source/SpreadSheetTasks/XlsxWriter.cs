@@ -1528,10 +1528,15 @@ namespace SpreadSheetTasks
                 if (TryToSpecifyWidthForMemoryMode && _dataColReader._dataReader != null)
                 {
                     var rdr = _dataColReader._dataReader;
+                    Font? headerFont = _headerStyle is null ? null : StyleResolver.ResolveFont(_headerStyle);
                     for (int l = 1; l <= ColumnCount; l++)
                     {
                         double tempWidth = TextWidths.MeasureColumnWidth(
-                            rdr.GetName(l - 1), bold: true, extraPixels: doAutofilter ? 16 : 0);
+                            rdr.GetName(l - 1), bold: true,
+                            italic: headerFont?.Italic == true,
+                            sizePoints: headerFont?.Size ?? 11.0,
+                            extraPixels: doAutofilter ? 16 : 0,
+                            fontFamily: headerFont?.Name);
                         if (tempWidth > _MAX_WIDTH)
                         {
                             tempWidth = _MAX_WIDTH;
@@ -2096,7 +2101,8 @@ namespace SpreadSheetTasks
                         bool bold = boldedStyle || resolvedFont?.Bold == true;
                         double width = TextWidths.MeasureColumnWidth(stringValue, bold,
                             italic: resolvedFont?.Italic == true,
-                            sizePoints: resolvedFont?.Size ?? 11.0);
+                            sizePoints: resolvedFont?.Size ?? 11.0,
+                            fontFamily: resolvedFont?.Name);
                         if (_colWidthsArray[column] < width)
                         {
                             _colWidthsArray[column] = width;

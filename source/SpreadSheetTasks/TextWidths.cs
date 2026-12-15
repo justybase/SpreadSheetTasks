@@ -4,14 +4,14 @@ using System.Text;
 namespace SpreadSheetTasks;
 
 /// <summary>
-/// Excel-accurate automatic column widths measured with Calibri advances at
-/// 96 DPI (see <see cref="CalibriMetrics"/>: design units, per-size GDI
-/// hinting, fallback fonts, ascent-based margin and italic slant), plus
-/// Excel AutoFit's margin/spare pixel, converted to column-width characters
-/// (one unit is the width of the digit 0 in Calibri 11, 7 pixels) including
-/// the 5-pixel cell padding stored in the file. Mirrors xlspy's <c>_widths</c>
-/// measurement for Calibri regular/bold/italic at any size; other families
-/// are not yet measured (Calibri only).
+/// Excel-accurate automatic column widths measured with GDI advances at
+/// 96 DPI (see <see cref="FontMetrics"/>: Calibri, Arial, Times New Roman
+/// and Courier New design units with per-size hinting, fallback fonts,
+/// ascent-based margin and italic slant; unknown families measure as
+/// widened Calibri), plus Excel AutoFit's margin/spare pixel, converted to
+/// column-width characters (one unit is the width of the digit 0 in
+/// Calibri 11, 7 pixels) including the 5-pixel cell padding stored in the
+/// file. Mirrors xlspy's <c>_widths</c> measurement.
 /// </summary>
 internal static class TextWidths
 {
@@ -35,16 +35,17 @@ internal static class TextWidths
     /// drop-down button, 16px) is added to the column pixels.
     /// </summary>
     internal static double MeasureColumnWidth(string? text, bool bold, bool italic = false,
-        double sizePoints = 11.0, int extraPixels = 0)
+        double sizePoints = 11.0, int extraPixels = 0, string? fontFamily = null)
     {
         if (string.IsNullOrEmpty(text))
             return 0;
+        int family = FontMetrics.ResolveFamily(fontFamily);
         int pixels = PixelSize(sizePoints);
-        int textPixels = TextPixels(text, bold, italic, pixels);
+        int textPixels = TextPixels(text, family, bold, italic, pixels);
         if (textPixels == 0 && extraPixels == 0)
             return 0;
-        int margin = CalibriMetrics.MarginPixels(CalibriMetrics.DigitAdvance(bold, italic, pixels));
-        int slant = CalibriMetrics.ItalicSlant(bold, italic, pixels);
+        int margin = FontMetrics.MarginPixels(FontMetrics.DigitAdvance(family, bold, italic, pixels));
+        int slant = FontMetrics.ItalicSlant(family, bold, italic, pixels);
         int measured = textPixels + slant;
         int columnPixels = Math.Max(measured + margin, measured * 29 / 28 + margin - 2) + SparePixels + extraPixels;
         double chars = Math.Max(DefaultWidthChars, columnPixels / DigitPixels);
@@ -57,21 +58,24 @@ internal static class TextWidths
     /// rendering, numbers by the widest General-format room, formulas by
     /// their cached value, hyperlinks by their display text.
     /// </summary>
-    internal static double MeasureValue(object? value, bool bold = false, bool italic = false, double sizePoints = 11.0)
+    internal static double MeasureValue(object? value, bool bold = false, bool italic = false,
+        double sizePoints = 11.0, string? fontFamily = null)
     {
         return value switch
         {
             null or DBNull => 0,
-            string text => MeasureColumnWidth(text, bold, italic, sizePoints),
-            bool => MeasureColumnWidth("PRAWDA", bold, italic, sizePoints),
-            DateTime => MeasureColumnWidth("12/31/2024 23:45", bold, italic, sizePoints),
-            DateOnly => MeasureColumnWidth("12/31/2024", bold, italic, sizePoints),
-            Formula formula => formula.ArrayRef is null ? MeasureValue(formula.Value, bold, italic, sizePoints) : 0,
-            Hyperlink hyperlink => MeasureColumnWidth(hyperlink.Text, bold, italic, sizePoints),
-            CellRichText rich => MeasureColumnWidth(rich.ToString(), bold, italic, sizePoints),
+            string text => MeasureColumnWidth(text, bold, italic, sizePoints, fontFamily: fontFamily),
+            bool => MeasureColumnWidth("PRAWDA", bold, italic, sizePoints, fontFamily: fontFamily),
+            DateTime => MeasureColumnWidth("12/31/2024 23:45", bold, italic, sizePoints, fontFamily: fontFamily),
+            DateOnly => MeasureColumnWidth("12/31/2024", bold, italic, sizePoints, fontFamily: fontFamily),
+            Formula formula => formula.ArrayRef is null
+                ? MeasureValue(formula.Value, bold, italic, sizePoints, fontFamily)
+                : 0,
+            Hyperlink hyperlink => MeasureColumnWidth(hyperlink.Text, bold, italic, sizePoints, fontFamily: fontFamily),
+            CellRichText rich => MeasureColumnWidth(rich.ToString(), bold, italic, sizePoints, fontFamily: fontFamily),
             sbyte or byte or short or ushort or int or uint or long or ulong or float or double or decimal
-                => MeasureColumnWidth(GeneralRoomText(value), bold, italic, sizePoints),
-            _ => MeasureColumnWidth(value.ToString(), bold, italic, sizePoints),
+                => MeasureColumnWidth(GeneralRoomText(value), bold, italic, sizePoints, fontFamily: fontFamily),
+            _ => MeasureColumnWidth(value.ToString(), bold, italic, sizePoints, fontFamily: fontFamily),
         };
     }
 
@@ -92,22 +96,22 @@ internal static class TextWidths
         return text.Replace('.', '0').Replace("E-", "E+", StringComparison.Ordinal);
     }
 
-    /// <summary>Pixel width of one line of text at 96 DPI in Calibri.</summary>
-    internal static int TextPixels(string text, bool bold, bool italic, int pixels)
+    /// <summary>Pixel width of one line of text at 96 DPI.</summary>
+    internal static int TextPixels(string text, int family, bool bold, bool italic, int pixels)
     {
         int total = 0;
         foreach (Rune rune in text.EnumerateRunes())
         {
             if (rune.Value is '\n' or '\r')
                 continue;
-            total += RunePixels(rune, bold, italic, pixels);
+            total += RunePixels(rune, family, bold, italic, pixels);
         }
         return total;
     }
 
-    private static int RunePixels(Rune rune, bool bold, bool italic, int pixels)
+    private static int RunePixels(Rune rune, int family, bool bold, bool italic, int pixels)
     {
-        int advance = CalibriMetrics.Advance(rune.Value, bold, italic, pixels);
+        int advance = FontMetrics.Advance(rune.Value, family, bold, italic, pixels);
         if (advance >= 0)
             return advance;
         // Characters the font and its fallbacks lack: marks and controls take
@@ -124,7 +128,7 @@ internal static class TextWidths
             return (pixels * 16 + 14) / 15;
         if (IsHalfWidth(cp))
             return (pixels * 8 + 14) / 15;
-        return CalibriMetrics.DigitAdvance(bold, italic, pixels);
+        return FontMetrics.DigitAdvance(family, bold, italic, pixels);
     }
 
     private static bool IsWide(int cp) =>
