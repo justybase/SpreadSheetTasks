@@ -1778,6 +1778,16 @@ public sealed partial class XlsxOrXlsbReadOrEdit : ExcelReaderAbstract, IDisposa
         if (_isFirstRow)
         {
             _isFirstRow = false;
+            if (_columnsCntFromFirstRow < 0)
+            {
+                // No cell was read on this sheet (completely empty sheet):
+                // _columnsCntFromFirstRow was never determined, so resizing
+                // would throw. End the sheet like the EOF branch above.
+                _biffReader.Dispose();
+                _sheetStream?.Dispose();
+                _isFirstRow = true; // RESET
+                return false;
+            }
             Array.Resize(ref innerRow, _columnsCntFromFirstRow);
         }
         if (_rowWidth > FieldCount)

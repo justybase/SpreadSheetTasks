@@ -164,4 +164,134 @@ public class WorkbookModelTests
             listener.Close();
         }
     }
+
+    [Theory]
+    [InlineData(".xlsx")]
+    [InlineData(".xlsb")]
+    public void Workbook_SheetManagement_RoundTrips(string extension)
+    {
+        string path = CreateWorkbook(extension);
+        string output = SylvanInteropTestHelpers.CreateTempExcelPath(extension);
+        try
+        {
+            using (var workbook = Workbook.Load(path))
+            {
+                workbook.RenameSheet("Lists", "Items");
+                Worksheet extra = workbook.AddSheet("Extra", index: 1);
+                extra["A1"] = "extra-value";
+                workbook.MoveSheet(extra, 2);
+                workbook[1]["A2"] = "changed";
+                workbook.Save(output);
+            }
+
+            using (var workbook = Workbook.Load(output))
+            {
+                Assert.Equal(["Data", "Items", "Extra"], workbook.Sheets.Select(sheet => sheet.Name).ToArray());
+                Assert.Equal("changed", workbook["Items"]["A2"]);
+                Assert.Equal("extra-value", workbook["Extra"]["A1"]);
+                workbook.RemoveSheet("Extra");
+                workbook.Save();
+            }
+
+            using (var reloaded = Workbook.Load(output))
+            {
+                Assert.Equal(["Data", "Items"], reloaded.Sheets.Select(sheet => sheet.Name).ToArray());
+            }
+            using var sourceReader = new XlsxOrXlsbReadOrEdit();
+            sourceReader.Open(path);
+            Assert.Equal(["Data", "Lists"], sourceReader.GetSheetNames().ToArray());
+        }
+        finally
+        {
+            File.Delete(path);
+            File.Delete(output);
+        }
+    }
+
+    [Theory]
+    [InlineData(".xlsx")]
+    [InlineData(".xlsb")]
+    public void Workbook_RenameSwap_RoundTrips(string extension)
+    {
+        string path = CreateWorkbook(extension);
+        string output = SylvanInteropTestHelpers.CreateTempExcelPath(extension);
+        try
+        {
+            using (var workbook = Workbook.Load(path))
+            {
+                workbook.RenameSheet("Data", "TmpSwap");
+                workbook.RenameSheet("Lists", "Data");
+                workbook.RenameSheet("TmpSwap", "Lists");
+                workbook[1]["A1"] = "swapped";
+                workbook.Save(output);
+            }
+
+            using var reloaded = Workbook.Load(output);
+            Assert.Equal(["Lists", "Data"], reloaded.Sheets.Select(sheet => sheet.Name).ToArray());
+            Assert.Equal("swapped", reloaded[1]["A1"]);
+            Assert.Equal("Region", reloaded["Lists"]["A1"]);
+            Assert.Equal("two", reloaded["Data"]["A2"]);
+        }
+        finally
+        {
+            File.Delete(path);
+            File.Delete(output);
+        }
+    }
+
+    [Theory]
+    [InlineData(".xlsx")]
+    [InlineData(".xlsm")]
+    [InlineData(".xlsb")]
+    public void Workbook_Create_SaveAndEdit(string extension)
+    {
+        string path = SylvanInteropTestHelpers.CreateTempExcelPath(extension);
+        try
+        {
+            using (var workbook = Workbook.Create())
+            {
+                Assert.Throws<InvalidOperationException>(() => workbook.Save(path));
+                Worksheet data = workbook.AddSheet("Data");
+                data["A1"] = "Region";
+                data["B2"] = 42;
+                workbook.AddSheet("Blank");
+                workbook.Save(path);
+                data["B2"] = 43;
+                workbook.Save();
+            }
+
+            using var reloaded2 = Workbook.Load(path);
+            Assert.Equal(["Data", "Blank"], reloaded2.Sheets.Select(sheet => sheet.Name).ToArray());
+            Assert.Equal("Region", reloaded2["Data"]["A1"]);
+            Assert.Equal(43L, reloaded2["Data"]["B2"]);
+            Assert.Equal(1, reloaded2["Blank"].MaxRow);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void Workbook_SheetValidation()
+    {
+        string path = CreateWorkbook(".xlsx");
+        try
+        {
+            using var workbook = Workbook.Load(path);
+            Assert.Throws<ArgumentException>(() => workbook.AddSheet("Data"));
+            Assert.Throws<ArgumentException>(() => workbook.AddSheet("Bad/Name"));
+            Assert.Throws<ArgumentException>(() => workbook.AddSheet(new string('x', 32)));
+            Assert.Throws<ArgumentException>(() => workbook.RenameSheet("Data", "Lists"));
+            Assert.Throws<KeyNotFoundException>(() => workbook.RemoveSheet("Nope"));
+
+            using var created = Workbook.Create();
+            created.AddSheet("Only");
+            Assert.Throws<InvalidOperationException>(() => created.RemoveSheet("Only"));
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
 }

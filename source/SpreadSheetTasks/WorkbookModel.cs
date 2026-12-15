@@ -12,16 +12,26 @@ namespace SpreadSheetTasks;
 public sealed class Workbook : IDisposable
 {
     private string? _sourcePath;
-    private readonly bool _isXlsb;
+    private bool _isXlsb;
+    private bool _isNew;
     private readonly List<Worksheet> _sheets;
+    private List<string> _originalSheetOrder;
     private bool _disposed;
 
-    private Workbook(string? sourcePath, bool isXlsb, List<Worksheet> sheets)
+    private Workbook(string? sourcePath, bool isXlsb, List<Worksheet> sheets, bool isNew = false)
     {
         _sourcePath = sourcePath;
         _isXlsb = isXlsb;
         _sheets = sheets;
+        _isNew = isNew;
+        _originalSheetOrder = isNew ? [] : sheets.Select(sheet => sheet.Name).ToList();
     }
+
+    /// <summary>
+    /// Creates an empty, unsaved workbook. Add worksheets with
+    /// <see cref="AddSheet"/> and persist with <c>Save(path)</c> (.xlsx, .xlsm or .xlsb).
+    /// </summary>
+    public static Workbook Create() => new(null, false, [], isNew: true);
 
     /// <summary>Loads a workbook (XLSX, XLSM or XLSB; http/https URIs read-only) into memory.</summary>
     public static Workbook Load(string path)
@@ -100,13 +110,89 @@ public sealed class Workbook : IDisposable
     }
 
     /// <summary>
-    /// Saves changed cells through the format updater (everything else in
-    /// the package is preserved). Without a path, the source file is
-    /// overwritten through the updater's atomic publish.
+    /// Adds a worksheet with the given name (optionally at a zero-based
+    /// position) and returns it. The sheet is created in the file on save.
+    /// </summary>
+    public Worksheet AddSheet(string name, int? index = null)
+    {
+        ThrowIfDisposed();
+        ValidateSheetName(name);
+        if (_sheets.Any(sheet => string.Equals(sheet.Name, name, StringComparison.OrdinalIgnoreCase)))
+            throw new ArgumentException($"A worksheet named '{name}' already exists.", nameof(name));
+        var sheet = new Worksheet(name);
+        int position = index is null ? _sheets.Count : Math.Clamp(index.Value, 0, _sheets.Count);
+        _sheets.Insert(position, sheet);
+        return sheet;
+    }
+
+    /// <summary>Removes a worksheet from the model (and from the file on save).</summary>
+    public void RemoveSheet(string name)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(name);
+        Worksheet sheet = this[name];
+        if (_sheets.Count == 1)
+            throw new InvalidOperationException("A workbook must keep at least one worksheet.");
+        _sheets.Remove(sheet);
+    }
+
+    /// <summary>Removes a worksheet from the model (and from the file on save).</summary>
+    public void RemoveSheet(Worksheet sheet)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(sheet);
+        if (_sheets.Count == 1)
+            throw new InvalidOperationException("A workbook must keep at least one worksheet.");
+        if (!_sheets.Remove(sheet))
+            throw new ArgumentException("The worksheet does not belong to this workbook.", nameof(sheet));
+    }
+
+    /// <summary>
+    /// Renames a worksheet; formulas and defined names referencing the old
+    /// name are rewritten by the updater on save.
+    /// </summary>
+    public void RenameSheet(string oldName, string newName)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(oldName);
+        ValidateSheetName(newName);
+        Worksheet sheet = this[oldName];
+        if (_sheets.Any(other => !ReferenceEquals(other, sheet)
+            && string.Equals(other.Name, newName, StringComparison.OrdinalIgnoreCase)))
+        {
+            throw new ArgumentException($"A worksheet named '{newName}' already exists.", nameof(newName));
+        }
+        sheet.Rename(newName);
+    }
+
+    /// <summary>Moves a worksheet to a zero-based position (applied on save).</summary>
+    public void MoveSheet(Worksheet sheet, int newIndex)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(sheet);
+        int oldIndex = _sheets.IndexOf(sheet);
+        if (oldIndex < 0)
+            throw new ArgumentException("The worksheet does not belong to this workbook.", nameof(sheet));
+        int position = Math.Clamp(newIndex, 0, _sheets.Count - 1);
+        _sheets.RemoveAt(oldIndex);
+        _sheets.Insert(position, sheet);
+    }
+
+    /// <summary>
+    /// Saves staged sheet operations (add/remove/rename/reorder) and changed
+    /// cells through the format updater (everything else in the package is
+    /// preserved). Without a path, the source file is overwritten through
+    /// the updater's atomic publish. A workbook from <see cref="Create"/>
+    /// requires a path and is written through the streaming writers.
     /// </summary>
     public void Save(string? path = null)
     {
         ThrowIfDisposed();
+        if (_isNew)
+        {
+            SaveNew(path);
+            return;
+        }
         if (_sourcePath is null)
         {
             throw new NotSupportedException(
@@ -115,22 +201,41 @@ public sealed class Workbook : IDisposable
         using IDisposable updater = _isXlsb
             ? new XlsbUpdater(_sourcePath)
             : (IDisposable)new XlsxUpdater(_sourcePath);
-        foreach (Worksheet sheet in _sheets)
+        if (updater is XlsxUpdater xlsxUpdater)
         {
-            Dictionary<string, object?> changes = sheet.ChangedCells();
-            if (changes.Count == 0)
-                continue;
-            if (updater is XlsxUpdater xlsxUpdater)
-                xlsxUpdater.UpdateCells(sheet.Name, changes);
-            else if (updater is XlsbUpdater xlsbUpdater)
-                xlsbUpdater.UpdateCells(sheet.Name, changes);
+            ApplySheetStructure(
+                name => xlsxUpdater.RemoveSheet(name),
+                (from, to) => xlsxUpdater.RenameSheet(from, to),
+                (name, index) => xlsxUpdater.AddSheet(name, index),
+                () => xlsxUpdater.GetSheetNames(),
+                order => xlsxUpdater.ReorderSheets(order));
+            foreach (Worksheet sheet in _sheets)
+            {
+                Dictionary<string, object?> changes = sheet.ChangedCells();
+                if (changes.Count > 0)
+                    xlsxUpdater.UpdateCells(sheet.Name, changes);
+            }
+            xlsxUpdater.Save(path);
         }
-        if (updater is XlsxUpdater xlsxSaver)
-            xlsxSaver.Save(path);
-        else if (updater is XlsbUpdater xlsbSaver)
-            xlsbSaver.Save(path);
+        else if (updater is XlsbUpdater xlsbUpdater)
+        {
+            ApplySheetStructure(
+                name => xlsbUpdater.RemoveSheet(name),
+                (from, to) => xlsbUpdater.RenameSheet(from, to),
+                (name, index) => xlsbUpdater.AddSheet(name, index),
+                () => xlsbUpdater.GetSheetNames(),
+                order => xlsbUpdater.ReorderSheets(order));
+            foreach (Worksheet sheet in _sheets)
+            {
+                Dictionary<string, object?> changes = sheet.ChangedCells();
+                if (changes.Count > 0)
+                    xlsbUpdater.UpdateCells(sheet.Name, changes);
+            }
+            xlsbUpdater.Save(path);
+        }
         foreach (Worksheet sheet in _sheets)
             sheet.AcceptChanges();
+        _originalSheetOrder = _sheets.Select(sheet => sheet.Name).ToList();
         if (path is not null)
         {
             // Saving to a path rebinds the model to the new file, so a later
@@ -138,6 +243,107 @@ public sealed class Workbook : IDisposable
             // to the original source.
             _sourcePath = Path.GetFullPath(path);
         }
+    }
+
+    private void SaveNew(string? path)
+    {
+        if (path is null)
+        {
+            throw new InvalidOperationException(
+                "A workbook created with Workbook.Create() has no source file; call Save(path) with a destination (.xlsx, .xlsm or .xlsb).");
+        }
+        if (_sheets.Count == 0)
+            throw new InvalidOperationException("A workbook must contain at least one worksheet before it can be saved.");
+        string fullPath = Path.GetFullPath(path);
+        string extension = Path.GetExtension(fullPath);
+        bool isXlsb = string.Equals(extension, ".xlsb", StringComparison.OrdinalIgnoreCase);
+        bool isXlsxLike = string.Equals(extension, ".xlsx", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(extension, ".xlsm", StringComparison.OrdinalIgnoreCase);
+        if (!isXlsb && !isXlsxLike)
+        {
+            throw new ArgumentException(
+                $"Unsupported workbook extension '{extension}'; expected '.xlsx', '.xlsm' or '.xlsb'.", nameof(path));
+        }
+        using (ExcelWriter writer = isXlsb ? new XlsbWriter(fullPath) : new XlsxWriter(fullPath))
+        {
+            foreach (Worksheet sheet in _sheets)
+            {
+                writer.AddSheet(sheet.Name);
+                writer.WriteSheet(sheet.GetValues(), headers: false);
+            }
+        }
+        _sourcePath = fullPath;
+        _isXlsb = isXlsb;
+        _isNew = false;
+        foreach (Worksheet sheet in _sheets)
+            sheet.AcceptChanges();
+        _originalSheetOrder = _sheets.Select(sheet => sheet.Name).ToList();
+    }
+
+    /// <summary>
+    /// Reconciles the updater's sheet list with the model's: removals first,
+    /// then renames (two-phase through temporary names so swaps work),
+    /// additions at their model positions, and a final reorder when needed.
+    /// </summary>
+    private void ApplySheetStructure(
+        Action<string> removeSheet,
+        Action<string, string> renameSheet,
+        Func<string, int?, string> addSheet,
+        Func<IReadOnlyList<string>> sheetNames,
+        Action<IEnumerable<string>> reorderSheets)
+    {
+        foreach (string originalName in _originalSheetOrder)
+        {
+            if (!_sheets.Any(sheet => string.Equals(sheet.OriginalName, originalName, StringComparison.Ordinal)))
+                removeSheet(originalName);
+        }
+
+        var renamed = _sheets.Where(sheet => sheet.OriginalName is not null
+            && !string.Equals(sheet.OriginalName, sheet.Name, StringComparison.Ordinal)).ToList();
+        if (renamed.Count > 0)
+        {
+            var taken = new HashSet<string>(
+                _originalSheetOrder.Concat(_sheets.Select(sheet => sheet.Name)),
+                StringComparer.OrdinalIgnoreCase);
+            var temporaries = new List<string>(renamed.Count);
+            for (int i = 0; i < renamed.Count; i++)
+            {
+                string temporary;
+                int suffix = i;
+                do
+                {
+                    temporary = $"__wb_tmp_{suffix}";
+                    suffix += renamed.Count;
+                }
+                while (taken.Contains(temporary));
+                taken.Add(temporary);
+                temporaries.Add(temporary);
+            }
+            for (int i = 0; i < renamed.Count; i++)
+                renameSheet(renamed[i].OriginalName!, temporaries[i]);
+            for (int i = 0; i < renamed.Count; i++)
+                renameSheet(temporaries[i], renamed[i].Name);
+        }
+
+        for (int i = 0; i < _sheets.Count; i++)
+        {
+            if (_sheets[i].OriginalName is null)
+                _ = addSheet(_sheets[i].Name, i);
+        }
+
+        string[] wanted = _sheets.Select(sheet => sheet.Name).ToArray();
+        if (!sheetNames().SequenceEqual(wanted, StringComparer.Ordinal))
+            reorderSheets(wanted);
+    }
+
+    internal static void ValidateSheetName(string name)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        if (name.Length > 31)
+            throw new ArgumentException("Worksheet names cannot exceed 31 characters.", nameof(name));
+        if (name.IndexOfAny(['[', ']', ':', '*', '?', '/', '\\']) >= 0)
+            throw new ArgumentException("Worksheet names cannot contain any of the characters [ ] : * ? / \\.", nameof(name));
     }
 
     public void Dispose()
@@ -163,11 +369,24 @@ public sealed class Worksheet
     internal Worksheet(string name, Dictionary<(int Row, int Column), object?> cells)
     {
         Name = name;
+        OriginalName = name;
         _cells = new Dictionary<(int, int), object?>(cells);
         _original = new Dictionary<(int, int), object?>(cells);
     }
 
-    public string Name { get; }
+    internal Worksheet(string name)
+    {
+        Name = name;
+        _cells = [];
+        _original = [];
+    }
+
+    public string Name { get; internal set; }
+
+    /// <summary>Name under which the sheet exists in the source file; null for a sheet added to the model.</summary>
+    internal string? OriginalName { get; private set; }
+
+    internal void Rename(string newName) => Name = newName;
 
     /// <summary>The cell at an A1 reference such as <c>"B2"</c>; null when empty. Setting null clears the cell.</summary>
     public object? this[string reference]
@@ -243,6 +462,7 @@ public sealed class Worksheet
         _original.Clear();
         foreach (var (key, value) in _cells)
             _original[key] = value;
+        OriginalName = Name;
     }
 
     private static bool ValuesEqual(object? left, object? right)

@@ -1475,6 +1475,26 @@ and `GetValues()` (the sheet as a null-padded jagged array from A1).
 Workbooks loaded from an `http://`/`https://` URI are read-only:
 `Save` throws `NotSupportedException`.
 
+Sheet structure is managed on the model and staged on save through the
+updaters (formulas referencing a renamed sheet are rewritten):
+
+```csharp
+workbook.AddSheet("Summary", index: 0);
+workbook.RenameSheet("Lists", "Items");
+workbook.RemoveSheet("Extra");
+workbook.MoveSheet(workbook["Items"], 0);
+workbook.Save();
+```
+
+`Workbook.Create()` builds a brand-new workbook in memory;
+`Save(path)` writes it (.xlsx/.xlsm/.xlsb) and rebinds the model to the file:
+
+```csharp
+using var created = Workbook.Create();
+created.AddSheet("Data")["A1"] = "Region";
+created.Save("new.xlsx");
+```
+
 ---
 
 ## Factory method (ExcelWriter.CreateWriter)

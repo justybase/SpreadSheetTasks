@@ -13,6 +13,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   supported), `GetValues()`/`MaxRow`/`MaxColumn`, and `Save()`/`Save(path)`
   applying only changed cells through the XLSX/XLSB updaters (save-to-path
   rebinds the model). Remote (http/https) workbooks load read-only.
+  Sheet management (`AddSheet`/`RemoveSheet`/`RenameSheet`/`MoveSheet`) is
+  staged on the model and applied through the updaters on save (two-phase
+  renames, so name swaps work), and `Workbook.Create()` creates a new
+  workbook written through the streaming writers. Also fixes the XLSB
+  reader throwing on a completely empty sheet.
 - Table/pivot slicers and timelines in `XlsbWriter`: per-sheet binary
   slicer parts, binary slicer/pivot-slicer caches, XML timeline parts,
   sheet FRT blocks, workbook cache-list FRT blocks, cache defined names in
