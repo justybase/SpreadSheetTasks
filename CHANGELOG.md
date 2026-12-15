@@ -8,6 +8,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Sheet management in `XlsbUpdater`: the same add/remove/rename/reorder/
+  states/active API over `BrtBundleSh` records — xlspy's empty-sheet
+  template byte-for-byte on add, externals XTI and local-name scope remapping
+  (removed sheets become #REF!, their local names tombstoned) on
+  remove/reorder, hyperlink-location and chart-formula rewrites on rename,
+  and part-tree cleanup (including the sheet's binary index) on removal.
+  Bundle/book-view/name/XTI payloads are byte-identical to xlspy; Excel COM
+  confirms the result.
 - Sheet management in `XlsxUpdater`: `AddSheet`, `RemoveSheet`,
   `RenameSheet` (formula/defined-name/hyperlink/chart references rewritten
   through a port of xlspy's sheet-reference renamer), `ReorderSheets`,

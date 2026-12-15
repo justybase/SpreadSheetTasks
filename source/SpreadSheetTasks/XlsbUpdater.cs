@@ -37,6 +37,7 @@ public sealed class XlsbUpdater : IDisposable
     private readonly List<string> _sheetNames = [];
     private readonly List<string> _pivotCachePaths = [];
     private readonly Dictionary<string, string> _relationshipTargets = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _chartsheetNames = new(StringComparer.Ordinal);
     private string? _sharedStringsPath;
     private string? _stylesPath;
     private Biff12UpdaterUtils.SharedStringsState? _sharedStrings;
@@ -84,6 +85,656 @@ public sealed class XlsbUpdater : IDisposable
     {
         ThrowIfDisposed();
         return _sheetNames.ToArray();
+    }
+
+    private sealed class BundleEntry
+    {
+        internal BundleEntry(int? oldIndex, uint state, uint tabId, string rid, string name)
+        {
+            OldIndex = oldIndex;
+            State = state;
+            TabId = tabId;
+            Rid = rid;
+            Name = name;
+        }
+
+        internal int? OldIndex { get; }
+        internal uint State { get; set; }
+        internal uint TabId { get; }
+        internal string Rid { get; }
+        internal string Name { get; set; }
+
+        internal byte[] Payload()
+        {
+            using var output = new MemoryStream();
+            Span<byte> word = stackalloc byte[4];
+            BinaryPrimitives.WriteUInt32LittleEndian(word, State);
+            output.Write(word);
+            BinaryPrimitives.WriteUInt32LittleEndian(word, TabId);
+            output.Write(word);
+            byte[] ridWide = XlsbFormulaContext.WideString(Rid);
+            output.Write(ridWide, 0, ridWide.Length);
+            byte[] nameWide = XlsbFormulaContext.WideString(Name);
+            output.Write(nameWide, 0, nameWide.Length);
+            return output.ToArray();
+        }
+    }
+
+    private static List<BundleEntry> ReadBundles(byte[] workbook)
+    {
+        var entries = new List<BundleEntry>();
+        foreach (var record in XlsbFormulaContext.ReadRecords(workbook))
+        {
+            if (record.Id != 0x9C)
+                continue;
+            if (record.DataEnd - record.DataStart < 8)
+                throw new InvalidDataException("XLSB sheet bundle record is cut short.");
+            uint state = BinaryPrimitives.ReadUInt32LittleEndian(workbook.AsSpan(record.DataStart, 4));
+            uint tabId = BinaryPrimitives.ReadUInt32LittleEndian(workbook.AsSpan(record.DataStart + 4, 4));
+            string rid = XlsbFormulaContext.ReadWideString(workbook, record.DataStart + 8, out int next);
+            string name = XlsbFormulaContext.ReadWideString(workbook, next, out _);
+            entries.Add(new BundleEntry(entries.Count, state, tabId, rid ?? string.Empty, name ?? string.Empty));
+        }
+        return entries;
+    }
+
+    private static uint SheetStateCode(string state) => state switch
+    {
+        "visible" => 0,
+        "hidden" => 1,
+        "veryHidden" => 2,
+        _ => throw new ArgumentException($"invalid sheet state '{state}'", nameof(state)),
+    };
+
+    private static string SheetStateName(uint code) => code switch
+    {
+        1 => "hidden",
+        2 => "veryHidden",
+        _ => "visible",
+    };
+
+    /// <summary>Sheet visibility (<c>visible</c>, <c>hidden</c> or <c>veryHidden</c>) by name.</summary>
+    public IReadOnlyDictionary<string, string> GetSheetStates()
+    {
+        ThrowIfDisposed();
+        var states = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (BundleEntry entry in ReadBundles(_package.GetPart("xl/workbook.bin")))
+            states[entry.Name] = SheetStateName(entry.State);
+        return states;
+    }
+
+    /// <summary>The index of the sheet Excel shows when the workbook opens.</summary>
+    public int GetActiveSheet()
+    {
+        ThrowIfDisposed();
+        byte[] workbook = _package.GetPart("xl/workbook.bin");
+        foreach (var record in XlsbFormulaContext.ReadRecords(workbook))
+        {
+            if (record.Id == 0x9E && record.DataEnd - record.DataStart >= 28)
+                return (int)BinaryPrimitives.ReadUInt32LittleEndian(workbook.AsSpan(record.DataStart + 24, 4));
+        }
+        return 0;
+    }
+
+    /// <summary>Makes the sheet at zero-based <paramref name="index"/> the active one.</summary>
+    public void SetActiveSheet(int index)
+    {
+        ThrowIfDisposed();
+        byte[] workbook = _package.GetPart("xl/workbook.bin");
+        List<BundleEntry> entries = ReadBundles(workbook);
+        if (index < 0 || index >= entries.Count)
+            throw new ArgumentOutOfRangeException(nameof(index), "active sheet index out of range");
+        // firstSheet clamps to the active sheet (and keeps its old value when smaller).
+        byte[] updated = PatchBookViews(workbook, pair =>
+            (Math.Min(pair.First, (uint)index), (uint)index));
+        if (!updated.AsSpan().SequenceEqual(workbook))
+            _package.SetPart("xl/workbook.bin", updated);
+    }
+
+    /// <summary>Sets a sheet to <c>visible</c>, <c>hidden</c> or <c>veryHidden</c>.</summary>
+    public void SetSheetState(string name, string state)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(name);
+        XlsxUpdater.CheckSheetState(state);
+        byte[] workbook = _package.GetPart("xl/workbook.bin");
+        List<BundleEntry> entries = ReadBundles(workbook);
+        BundleEntry? entry = entries.FirstOrDefault(candidate =>
+            string.Equals(candidate.Name, name, StringComparison.Ordinal));
+        if (entry is null)
+            throw new KeyNotFoundException($"Worksheet not found: {name}");
+        uint code = SheetStateCode(state);
+        if (entry.State == code)
+            return;
+        entry.State = code;
+        _package.SetPart("xl/workbook.bin", RewriteSheetList(workbook, entries));
+    }
+
+    /// <summary>Adds an empty worksheet at <paramref name="index"/> (default: last); returns its part path.</summary>
+    public string AddSheet(string name, int? index = null, string state = "visible")
+    {
+        ThrowIfDisposed();
+        XlsxUpdater.CheckSheetName(name, _sheetNames);
+        XlsxUpdater.CheckSheetState(state);
+        byte[] workbook = _package.GetPart("xl/workbook.bin");
+        List<BundleEntry> entries = ReadBundles(workbook);
+        string path = NextSheetPartBin();
+
+        const string relsPath = "xl/_rels/workbook.bin.rels";
+        XDocument rels = CommentPartEditing.LoadRelationships(_package.GetPart(relsPath));
+        XElement relsRoot = rels.Root!;
+        XNamespace relsNs = relsRoot.Name.Namespace;
+        var usedIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (XElement relationship in relsRoot.Elements(relsNs + "Relationship"))
+        {
+            string? id = relationship.Attribute("Id")?.Value;
+            if (id is not null)
+                usedIds.Add(id);
+        }
+        int ridNumber = 1;
+        while (usedIds.Contains($"rId{ridNumber}"))
+            ridNumber++;
+        string rid = $"rId{ridNumber}";
+        relsRoot.Add(new XElement(relsNs + "Relationship",
+            new XAttribute("Id", rid),
+            new XAttribute("Type", CommentPartEditing.OfficeRelationshipsNamespaceUri + "/worksheet"),
+            new XAttribute("Target", CommentPartEditing.RelativeTarget("xl/workbook.bin", path))));
+
+        XDocument types = CommentPartEditing.LoadContentTypes(_package.GetPart("[Content_Types].xml"));
+        _ = CommentPartEditing.AddContentTypeOverride(types, path, "application/vnd.ms-excel.worksheet");
+
+        uint tabId = (entries.Count == 0 ? 0 : entries.Max(entry => entry.TabId)) + 1;
+        var newEntry = new BundleEntry(null, SheetStateCode(state), tabId, rid, name);
+        int position = index is null ? entries.Count : Math.Clamp(index.Value, 0, entries.Count);
+        entries.Insert(position, newEntry);
+
+        var updates = new Dictionary<string, byte[]>
+        {
+            [path] = EmptySheetBin,
+            [relsPath] = UpdaterXmlUtils.SaveXDocument(rels),
+            ["[Content_Types].xml"] = UpdaterXmlUtils.SaveXDocument(types),
+            ["xl/workbook.bin"] = RewriteSheetList(workbook, entries),
+        };
+        ApplyParts(updates, []);
+        _relationshipTargets[rid] = path;
+        RebuildBinSheetIndex(entries.Select(entry => entry.Name).ToList(), (name, path));
+        return path;
+    }
+
+    /// <summary>
+    /// Removes a sheet and its part/relationships. Formula references to it
+    /// become #REF! through the externals remap and names local to it are
+    /// tombstoned. Removing a sheet that hosts pivot tables, or that a pivot
+    /// cache reads from, is refused.
+    /// </summary>
+    public void RemoveSheet(string name)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(name);
+        if (!_sheetNameToPath.TryGetValue(name, out string? path))
+            throw new KeyNotFoundException($"Worksheet not found: {name}");
+        if (_sheetNames.Count == 1)
+            throw new ArgumentException("a workbook must keep at least one sheet");
+
+        string sheetRelsPath = CommentPartEditing.RelationshipsPathFor(path);
+        if (_package.TryGetPart(sheetRelsPath) is { } sheetRelsBytes)
+        {
+            XDocument sheetRels = CommentPartEditing.LoadRelationships(sheetRelsBytes);
+            XElement sheetRelsRoot = sheetRels.Root!;
+            XNamespace sheetRelsNs = sheetRelsRoot.Name.Namespace;
+            bool hostsPivot = sheetRelsRoot.Elements(sheetRelsNs + "Relationship")
+                .Any(element => (element.Attribute("Type")?.Value ?? string.Empty)
+                    .EndsWith("/pivotTable", StringComparison.Ordinal));
+            if (hostsPivot)
+            {
+                throw new UnsupportedFeatureException(
+                    $"sheet '{name}' holds pivot tables; removing it is not supported yet");
+            }
+        }
+        foreach (string cachePart in _pivotCachePaths)
+        {
+            byte[] cache = _package.GetPart(cachePart);
+            foreach (var record in XlsbFormulaContext.ReadRecords(cache))
+            {
+                if (record.Id != 0xBB || record.DataEnd - record.DataStart < 7)
+                    continue;
+                uint characterCount = BinaryPrimitives.ReadUInt32LittleEndian(
+                    cache.AsSpan(record.DataStart + 3, 4));
+                if (characterCount > int.MaxValue
+                    || characterCount > (uint)((record.DataEnd - (record.DataStart + 7)) / 2))
+                {
+                    throw new InvalidDataException("Invalid XLSB pivot cache worksheet source.");
+                }
+                string sourceSheet = Biff12UpdaterUtils.ReadUtf16(
+                    cache, record.DataStart + 7, (int)characterCount);
+                if (string.Equals(sourceSheet, name, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new UnsupportedFeatureException(
+                        $"sheet '{name}' is the source of a pivot cache; removing it is not supported yet");
+                }
+            }
+        }
+
+        byte[] workbook = _package.GetPart("xl/workbook.bin");
+        List<BundleEntry> entries = ReadBundles(workbook);
+        BundleEntry removedEntry = entries.First(candidate =>
+            string.Equals(candidate.Name, name, StringComparison.Ordinal));
+        entries.Remove(removedEntry);
+
+        const string relsPath = "xl/_rels/workbook.bin.rels";
+        XDocument rels = CommentPartEditing.LoadRelationships(_package.GetPart(relsPath));
+        XElement relsRoot = rels.Root!;
+        XNamespace relsNs = relsRoot.Name.Namespace;
+        XElement? relationship = relsRoot.Elements(relsNs + "Relationship")
+            .FirstOrDefault(element => string.Equals(
+                element.Attribute("Id")?.Value, removedEntry.Rid, StringComparison.Ordinal));
+        relationship?.Remove();
+
+        var removedParts = new List<string>();
+        var skipRels = new HashSet<string>(StringComparer.Ordinal) { sheetRelsPath };
+        DropBinSheetPartTree(path, removedParts, skipRels);
+
+        XDocument types = CommentPartEditing.LoadContentTypes(_package.GetPart("[Content_Types].xml"));
+        foreach (string removedPart in removedParts)
+            _ = CommentPartEditing.RemoveContentTypeOverride(types, removedPart);
+
+        var updates = new Dictionary<string, byte[]>
+        {
+            [relsPath] = UpdaterXmlUtils.SaveXDocument(rels),
+            ["[Content_Types].xml"] = UpdaterXmlUtils.SaveXDocument(types),
+            ["xl/workbook.bin"] = RewriteSheetList(workbook, entries),
+        };
+        InvalidateCalculation(updates, removedParts);
+        ApplyParts(updates, removedParts);
+        _relationshipTargets.Remove(removedEntry.Rid);
+        _chartsheetNames.Remove(name);
+        RebuildBinSheetIndex(entries.Select(entry => entry.Name).ToList(), null);
+    }
+
+    /// <summary>
+    /// Renames a sheet. Formulas address sheets by index, so only the bundle
+    /// record changes (plus hyperlink locations and chart formulas that
+    /// carry the old name as text).
+    /// </summary>
+    public void RenameSheet(string oldName, string newName)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(oldName);
+        if (!_sheetNameToPath.TryGetValue(oldName, out string? oldPath))
+            throw new KeyNotFoundException($"Worksheet not found: {oldName}");
+        if (string.Equals(oldName, newName, StringComparison.Ordinal))
+            return;
+        XlsxUpdater.CheckSheetName(newName,
+            _sheetNames.Where(sheet => !string.Equals(sheet, oldName, StringComparison.Ordinal)));
+        byte[] workbook = _package.GetPart("xl/workbook.bin");
+        List<BundleEntry> entries = ReadBundles(workbook);
+        foreach (BundleEntry entry in entries)
+        {
+            if (string.Equals(entry.Name, oldName, StringComparison.Ordinal))
+                entry.Name = newName;
+        }
+
+        var updates = new Dictionary<string, byte[]>();
+        foreach (string part in _package.PartNames)
+        {
+            if (!Regex.IsMatch(part, @"^xl/charts/chart[^/]*\.xml$", RegexOptions.CultureInvariant))
+                continue;
+            string xml = Encoding.UTF8.GetString(_package.GetPart(part));
+            string updated = XlsxUpdater.RenameChartXml(xml, oldName, newName);
+            if (!string.Equals(updated, xml, StringComparison.Ordinal))
+                updates[part] = Encoding.UTF8.GetBytes(updated);
+        }
+        foreach (string part in _package.PartNames)
+        {
+            if (!Regex.IsMatch(part, @"^xl/worksheets/sheet[^/]*\.bin$", RegexOptions.CultureInvariant))
+                continue;
+            byte[] data = _package.GetPart(part);
+            byte[] updated = RenameHyperlinkLocations(data, oldName, newName);
+            if (!updated.AsSpan().SequenceEqual(data))
+                updates[part] = updated;
+        }
+        updates["xl/workbook.bin"] = RewriteSheetList(workbook, entries);
+        ApplyParts(updates, []);
+
+        _sheetNameToPath.Remove(oldName);
+        _sheetNameToPath[newName] = oldPath;
+        int nameIndex = _sheetNames.IndexOf(oldName);
+        if (nameIndex >= 0)
+            _sheetNames[nameIndex] = newName;
+        if (_chartsheetNames.Remove(oldName))
+            _chartsheetNames.Add(newName);
+    }
+
+    /// <summary>Puts the sheets in <paramref name="order"/> (every sheet name, once).</summary>
+    public void ReorderSheets(IEnumerable<string> order)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(order);
+        List<string> newOrder = order.ToList();
+        if (!newOrder.OrderBy(name => name, StringComparer.Ordinal)
+                .SequenceEqual(_sheetNames.OrderBy(name => name, StringComparer.Ordinal)))
+        {
+            throw new ArgumentException("order must list every sheet exactly once");
+        }
+        byte[] workbook = _package.GetPart("xl/workbook.bin");
+        List<BundleEntry> entries = ReadBundles(workbook);
+        var byName = new Dictionary<string, BundleEntry>(StringComparer.Ordinal);
+        foreach (BundleEntry entry in entries)
+            byName[entry.Name] = entry;
+        List<BundleEntry> newEntries = newOrder.Select(name => byName[name]).ToList();
+        List<int> oldIndexes = newEntries.Select(entry => entry.OldIndex!.Value).ToList();
+        if (oldIndexes.SequenceEqual(oldIndexes.OrderBy(value => value)))
+            return;
+        var updates = new Dictionary<string, byte[]>
+        {
+            ["xl/workbook.bin"] = RewriteSheetList(workbook, newEntries),
+        };
+        var removedParts = new List<string>();
+        InvalidateCalculation(updates, removedParts);
+        ApplyParts(updates, removedParts);
+        RebuildBinSheetIndex(newOrder, null);
+    }
+
+    private bool BinSheetPartReferenced(string part, HashSet<string> skip)
+    {
+        foreach (string name in _package.PartNames)
+        {
+            if (!name.EndsWith(".rels", StringComparison.OrdinalIgnoreCase) || skip.Contains(name))
+                continue;
+            XDocument document;
+            try
+            {
+                document = CommentPartEditing.LoadRelationships(_package.GetPart(name));
+            }
+            catch
+            {
+                return true;
+            }
+            string source = name.StartsWith("_rels/", StringComparison.Ordinal)
+                ? string.Empty
+                : name[..^5].Replace("/_rels/", "/", StringComparison.Ordinal);
+            XElement root = document.Root!;
+            XNamespace ns = root.Name.Namespace;
+            foreach (XElement relationship in root.Elements(ns + "Relationship"))
+            {
+                if (string.Equals(
+                    relationship.Attribute("TargetMode")?.Value, "External", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                string? target = relationship.Attribute("Target")?.Value;
+                if (target is not null
+                    && string.Equals(
+                        XlsbFormulaContext.ResolveSheetTarget(source, target), part, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private void DropBinSheetPartTree(string part, List<string> removed, HashSet<string> skip)
+    {
+        if (removed.Contains(part) || !_package.Contains(part))
+            return;
+        removed.Add(part);
+        string relsName = XlsbFormulaContext.SheetRelsPath(part);
+        skip.Add(relsName);
+        var targets = new List<string>();
+        if (_package.Contains(relsName))
+        {
+            XDocument document = CommentPartEditing.LoadRelationships(_package.GetPart(relsName));
+            XElement root = document.Root!;
+            XNamespace ns = root.Name.Namespace;
+            foreach (XElement relationship in root.Elements(ns + "Relationship"))
+            {
+                if (string.Equals(
+                    relationship.Attribute("TargetMode")?.Value, "External", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                string? target = relationship.Attribute("Target")?.Value;
+                if (target is not null)
+                    targets.Add(XlsbFormulaContext.ResolveSheetTarget(part, target));
+            }
+            if (!removed.Contains(relsName))
+                removed.Add(relsName);
+        }
+        foreach (string target in targets)
+        {
+            if (!removed.Contains(target) && !BinSheetPartReferenced(target, skip))
+                DropBinSheetPartTree(target, removed, skip);
+        }
+    }
+
+    private void RebuildBinSheetIndex(List<string> order, (string Name, string Path)? added)
+    {
+        var newPaths = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (string sheet in order)
+        {
+            if (added is { } addition && string.Equals(sheet, addition.Name, StringComparison.Ordinal))
+                newPaths[sheet] = addition.Path;
+            else if (_sheetNameToPath.TryGetValue(sheet, out string? existingPath))
+                newPaths[sheet] = existingPath;
+        }
+        _sheetNameToPath.Clear();
+        foreach (var (sheet, path) in newPaths)
+            _sheetNameToPath[sheet] = path;
+        _sheetNames.Clear();
+        _sheetNames.AddRange(order);
+    }
+
+    private string NextSheetPartBin()
+    {
+        int highest = 0;
+        foreach (string part in _package.PartNames)
+        {
+            Match match = Regex.Match(part, @"^xl/worksheets/sheet(\d+)\.bin$", RegexOptions.CultureInvariant);
+            if (match.Success && int.TryParse(match.Groups[1].Value, out int number))
+                highest = Math.Max(highest, number);
+        }
+        return $"xl/worksheets/sheet{highest + 1}.bin";
+    }
+
+    private byte[] RewriteSheetList(byte[] workbook, List<BundleEntry> entries)
+    {
+        List<string> oldNames = ReadBundles(workbook).Select(entry => entry.Name).ToList();
+        var mapping = new Dictionary<int, int>();
+        for (int newIndex = 0; newIndex < entries.Count; newIndex++)
+        {
+            if (entries[newIndex].OldIndex is int oldIndex)
+                mapping[oldIndex] = newIndex;
+        }
+        bool identity = mapping.Count == oldNames.Count
+            && mapping.All(pair => pair.Key == pair.Value);
+        byte[] current = workbook;
+        if (!identity)
+        {
+            var newTitles = entries.Select(entry => entry.Name).ToList();
+            XlsbFormulaContext context = CreateFormulaContext();
+            context.RemapSheetIndexes(mapping, newTitles);
+            List<string> savedTitles = _sheetNames.ToList();
+            _sheetNames.Clear();
+            _sheetNames.AddRange(newTitles);
+            try
+            {
+                current = context.WriteWorkbook(current);
+            }
+            finally
+            {
+                _sheetNames.Clear();
+                _sheetNames.AddRange(savedTitles);
+            }
+        }
+
+        using var output = new MemoryStream();
+        bool wrote = false;
+        foreach (var record in XlsbFormulaContext.ReadRecords(current))
+        {
+            if (record.Id == 0x9C)
+            {
+                if (!wrote)
+                {
+                    foreach (BundleEntry entry in entries)
+                    {
+                        byte[] recordBytes = Biff12UpdaterUtils.BuildRecord(0x9C, entry.Payload());
+                        output.Write(recordBytes, 0, recordBytes.Length);
+                    }
+                    wrote = true;
+                }
+                continue;
+            }
+            output.Write(current, record.HeaderStart, record.DataEnd - record.HeaderStart);
+        }
+        current = output.ToArray();
+
+        if (!identity)
+        {
+            int count = entries.Count;
+            current = PatchBookViews(current, pair =>
+            {
+                uint currentIndex = mapping.TryGetValue((int)pair.Current, out int mappedCurrent)
+                    ? (uint)mappedCurrent
+                    : (uint)Math.Min((int)pair.Current, count - 1);
+                uint firstIndex = mapping.TryGetValue((int)pair.First, out int mappedFirst)
+                    ? (uint)mappedFirst
+                    : 0;
+                if (entries[(int)currentIndex].State != 0)
+                {
+                    int visible = entries.FindIndex(entry => entry.State == 0);
+                    currentIndex = visible >= 0 ? (uint)visible : 0;
+                }
+                return (Math.Min(firstIndex, currentIndex), currentIndex);
+            });
+        }
+        return current;
+    }
+
+    private static byte[] PatchBookViews(
+        byte[] workbook, Func<(uint First, uint Current), (uint First, uint Current)> change)
+    {
+        using var output = new MemoryStream();
+        foreach (var record in XlsbFormulaContext.ReadRecords(workbook))
+        {
+            if (record.Id == 0x9E && record.DataEnd - record.DataStart >= 28)
+            {
+                byte[] payload = workbook[record.DataStart..record.DataEnd].ToArray();
+                uint first = BinaryPrimitives.ReadUInt32LittleEndian(payload.AsSpan(20, 4));
+                uint current = BinaryPrimitives.ReadUInt32LittleEndian(payload.AsSpan(24, 4));
+                (uint newFirst, uint newCurrent) = change((first, current));
+                BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(20, 4), newFirst);
+                BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(24, 4), newCurrent);
+                byte[] recordBytes = Biff12UpdaterUtils.BuildRecord(0x9E, payload);
+                output.Write(recordBytes, 0, recordBytes.Length);
+            }
+            else
+            {
+                output.Write(workbook, record.HeaderStart, record.DataEnd - record.HeaderStart);
+            }
+        }
+        return output.ToArray();
+    }
+
+    private static byte[] RenameHyperlinkLocations(byte[] data, string oldName, string newName)
+    {
+        using var output = new MemoryStream();
+        bool changed = false;
+        foreach (var record in XlsbFormulaContext.ReadRecords(data))
+        {
+            if (record.Id == 0x1EE)
+            {
+                byte[] payload = data[record.DataStart..record.DataEnd];
+                byte[] updated = RenameHlinkPayload(payload, oldName, newName);
+                changed |= !updated.AsSpan().SequenceEqual(payload);
+                byte[] recordBytes = Biff12UpdaterUtils.BuildRecord(0x1EE, updated);
+                output.Write(recordBytes, 0, recordBytes.Length);
+            }
+            else
+            {
+                output.Write(data, record.HeaderStart, record.DataEnd - record.HeaderStart);
+            }
+        }
+        return changed ? output.ToArray() : data;
+    }
+
+    private static byte[] RenameHlinkPayload(byte[] payload, string oldName, string newName)
+    {
+        if (payload.Length < 16)
+            return payload;
+        try
+        {
+            string relationship = XlsbFormulaContext.ReadWideString(payload, 16, out int first) ?? string.Empty;
+            string location = XlsbFormulaContext.ReadWideString(payload, first, out int second) ?? string.Empty;
+            string tooltip = XlsbFormulaContext.ReadWideString(payload, second, out int third) ?? string.Empty;
+            string display = XlsbFormulaContext.ReadWideString(payload, third, out int end) ?? string.Empty;
+            string renamedLocation = XlsxUpdater.RenameSheetReferences(location, oldName, newName);
+            string renamedDisplay = relationship.Length == 0 && string.Equals(display, location, StringComparison.Ordinal)
+                ? XlsxUpdater.RenameSheetReferences(display, oldName, newName)
+                : display;
+            if (string.Equals(renamedLocation, location, StringComparison.Ordinal)
+                && string.Equals(renamedDisplay, display, StringComparison.Ordinal))
+            {
+                return payload;
+            }
+            using var output = new MemoryStream();
+            output.Write(payload, 0, 16);
+            foreach (string value in new[] { relationship, renamedLocation, tooltip, renamedDisplay })
+            {
+                byte[] wide = XlsbFormulaContext.WideString(value);
+                output.Write(wide, 0, wide.Length);
+            }
+            output.Write(payload, end, payload.Length - end);
+            return output.ToArray();
+        }
+        catch (Exception ex) when (ex is ArgumentException or IndexOutOfRangeException or OverflowException)
+        {
+            return payload;
+        }
+    }
+
+    private static readonly byte[] EmptySheetBin = BuildEmptySheetBin();
+
+    private static byte[] BuildEmptySheetBin()
+    {
+        using var output = new MemoryStream();
+        void WriteRecord(uint id, byte[] payload)
+        {
+            byte[] recordBytes = Biff12UpdaterUtils.BuildRecord(id, payload);
+            output.Write(recordBytes, 0, recordBytes.Length);
+        }
+        static byte[] UInt32s(params uint[] values)
+        {
+            byte[] bytes = new byte[values.Length * 4];
+            for (int i = 0; i < values.Length; i++)
+                BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(i * 4, 4), values[i]);
+            return bytes;
+        }
+        WriteRecord(0x81, Array.Empty<byte>());
+        WriteRecord(0x93, Convert.FromHexString("c904020040000000000000ffffffffffffffff00000000"));
+        WriteRecord(0x94, new byte[16]);
+        WriteRecord(0x85, Array.Empty<byte>());
+        WriteRecord(0x89, Convert.FromHexString("dc0300000000000000000000000040000000640000000000000000000000"));
+        WriteRecord(0x98, UInt32s(3, 0, 0, 0, 1, 0, 0, 0, 0));
+        WriteRecord(0x8A, Array.Empty<byte>());
+        WriteRecord(0x86, Array.Empty<byte>());
+        var selectInfo = new byte[12];
+        BinaryPrimitives.WriteInt32LittleEndian(selectInfo.AsSpan(0, 4), -1);
+        BinaryPrimitives.WriteUInt16LittleEndian(selectInfo.AsSpan(4, 2), 8);
+        BinaryPrimitives.WriteUInt16LittleEndian(selectInfo.AsSpan(6, 2), 300);
+        WriteRecord(0x1E5, selectInfo);
+        WriteRecord(0x91, Array.Empty<byte>());
+        WriteRecord(0x92, Array.Empty<byte>());
+        var printOptions = new byte[2];
+        BinaryPrimitives.WriteUInt16LittleEndian(printOptions, 0x10);
+        WriteRecord(0x1DD, printOptions);
+        var margins = new byte[48];
+        double[] marginValues = [0.7, 0.7, 0.75, 0.75, 0.3, 0.3];
+        for (int i = 0; i < marginValues.Length; i++)
+            BinaryPrimitives.WriteDoubleLittleEndian(margins.AsSpan(i * 8, 8), marginValues[i]);
+        WriteRecord(0x1DC, margins);
+        WriteRecord(0x82, Array.Empty<byte>());
+        return output.ToArray();
     }
 
     /// <summary>The workbook's user defined names (built-in filter/print names excluded).</summary>
@@ -1987,8 +2638,22 @@ public sealed class XlsbUpdater : IDisposable
     private void LoadWorkbookStructure()
     {
         byte[]? relationships = _package.TryGetPart("xl/_rels/workbook.bin.rels");
+        var chartsheetRelIds = new HashSet<string>(StringComparer.Ordinal);
         if (relationships is not null)
         {
+            using (var relsStream = new MemoryStream(relationships, writable: false))
+            {
+                XDocument relsDocument = XDocument.Load(relsStream);
+                XElement relsRoot = relsDocument.Root!;
+                XNamespace relsNs = relsRoot.Name.Namespace;
+                foreach (XElement relationship in relsRoot.Elements(relsNs + "Relationship"))
+                {
+                    string type = relationship.Attribute("Type")?.Value ?? string.Empty;
+                    string? id = relationship.Attribute("Id")?.Value;
+                    if (type.EndsWith("/chartsheet", StringComparison.Ordinal) && id is not null)
+                        chartsheetRelIds.Add(id);
+                }
+            }
             var targets = UpdaterXmlUtils.ReadRelationships(relationships, "xl/workbook.bin");
             foreach (var pair in targets)
             {
@@ -2032,6 +2697,8 @@ public sealed class XlsbUpdater : IDisposable
                 throw new InvalidDataException($"The XLSB workbook contains duplicate worksheet name '{name}'.");
             _sheetNameToPath[name] = location;
             _sheetNames.Add(name);
+            if (chartsheetRelIds.Contains(relationshipId))
+                _chartsheetNames.Add(name);
         }
 
         foreach (string partName in _package.PartNames)

@@ -1494,7 +1494,9 @@ updater.SetThreadedComments("Data", new Dictionary<string, ThreadedComment?>
 });
 ```
 
-`XlsxUpdater` also manages the workbook's sheets:
+Both updaters also manage the workbook's sheets (`XlsbUpdater` over the
+binary bundle records, remapping formula sheet indexes and local defined
+names on reorder/remove):
 `AddSheet(name, index, state)` inserts an empty worksheet (returning its part
 path), `RemoveSheet(name)` drops the sheet and the parts only it used (local
 defined names go with it and later `localSheetId`s shift; sheets hosting or

@@ -1603,14 +1603,14 @@ public sealed class XlsxUpdater : IDisposable
         return match.Value;
     }
 
-    private static void CheckSheetState(string state)
+    internal static void CheckSheetState(string state)
     {
         ArgumentNullException.ThrowIfNull(state);
         if (!SheetStates.Contains(state))
             throw new ArgumentException($"invalid sheet state '{state}'", nameof(state));
     }
 
-    private static void CheckSheetName(string name, IEnumerable<string> existing)
+    internal static void CheckSheetName(string name, IEnumerable<string> existing)
     {
         ArgumentNullException.ThrowIfNull(name);
         if (name.Length is < 1 or > 31)
@@ -1957,18 +1957,23 @@ public sealed class XlsxUpdater : IDisposable
             if (!Regex.IsMatch(name, @"^xl/charts/chart[^/]*\.xml$", RegexOptions.CultureInvariant))
                 continue;
             string xml = Encoding.UTF8.GetString(_package.GetPart(name));
-            string updated = ChartFormulaRegex.Replace(xml, match =>
-            {
-                string decoded = UnescapeXmlText(match.Groups[2].Value);
-                string renamed = RenameSheetReferences(decoded, oldName, newName);
-                return string.Equals(renamed, decoded, StringComparison.Ordinal)
-                    ? match.Value
-                    : match.Groups[1].Value + EscapeFormulaText(renamed) + match.Groups[3].Value;
-            });
+            string updated = RenameChartXml(xml, oldName, newName);
             if (!string.Equals(updated, xml, StringComparison.Ordinal))
                 parts[name] = Encoding.UTF8.GetBytes(updated);
         }
         return parts;
+    }
+
+    internal static string RenameChartXml(string xml, string oldName, string newName)
+    {
+        return ChartFormulaRegex.Replace(xml, match =>
+        {
+            string decoded = UnescapeXmlText(match.Groups[2].Value);
+            string renamed = RenameSheetReferences(decoded, oldName, newName);
+            return string.Equals(renamed, decoded, StringComparison.Ordinal)
+                ? match.Value
+                : match.Groups[1].Value + EscapeFormulaText(renamed) + match.Groups[3].Value;
+        });
     }
 
     private static readonly Regex DefinedNameElementRegex = new(
@@ -1995,7 +2000,7 @@ public sealed class XlsxUpdater : IDisposable
         return string.Equals(renamed, decoded, StringComparison.Ordinal) ? text : EscapeFormulaText(renamed);
     }
 
-    private static string UnescapeXmlText(string text)
+    internal static string UnescapeXmlText(string text)
     {
         var builder = new StringBuilder(text.Length);
         int index = 0;
@@ -2064,7 +2069,7 @@ public sealed class XlsxUpdater : IDisposable
             ? name
             : "'" + name.Replace("'", "''", StringComparison.Ordinal) + "'";
 
-    private static string RenameSheetReferences(string formula, string oldName, string newName)
+    internal static string RenameSheetReferences(string formula, string oldName, string newName)
     {
         string folded = oldName.ToLowerInvariant();
         return SheetReferenceRegex.Replace(formula, match =>

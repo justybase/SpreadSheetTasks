@@ -1197,6 +1197,140 @@ public class UpdaterTests
     }
 
     [Fact]
+    public void XlsbUpdater_SheetManagement_AddRenameReorderRemove()
+    {
+        string source = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsb");
+        string output = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsb");
+        string output2 = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsb");
+        try
+        {
+            using (var writer = new XlsbWriter(source))
+            {
+                writer.SetDefinedName(new DefinedName("Rate", "Data!$A$1"));
+                writer.SetDefinedName(new DefinedName("LocalRate", "Data!$B$1", scope: "Data"));
+                writer.AddSheet("Data");
+                writer.WriteSheet(new object?[][]
+                {
+                    ["x", new Formula("Lists!A1", value: "one"), new Hyperlink("#Lists!A1")],
+                }, headers: false);
+                writer.AddSheet("Lists");
+                writer.WriteSheet(new object?[][] { ["one"] }, headers: false);
+                writer.AddSheet("Extra");
+                writer.WriteSheet(new object?[][] { ["z"] }, headers: false);
+            }
+
+            string addedPath;
+            using (var updater = new XlsbUpdater(source))
+            {
+                Assert.Throws<ArgumentException>(() => updater.AddSheet("Data"));
+                Assert.Throws<ArgumentException>(() => updater.AddSheet("Bad/Name"));
+                Assert.Throws<ArgumentOutOfRangeException>(() => updater.SetActiveSheet(3));
+
+                addedPath = updater.AddSheet("NewSheet", index: 1, state: "hidden");
+                Assert.Equal("xl/worksheets/sheet4.bin", addedPath);
+                Assert.Equal(["Data", "NewSheet", "Lists", "Extra"], updater.GetSheetNames());
+                Assert.Equal("hidden", updater.GetSheetStates()["NewSheet"]);
+
+                updater.SetSheetState("Lists", "veryHidden");
+                updater.SetActiveSheet(3);
+                Assert.Equal(3, updater.GetActiveSheet());
+
+                updater.RenameSheet("Lists", "Refs");
+                Assert.Throws<ArgumentException>(() => updater.RenameSheet("Refs", "Data"));
+
+                updater.ReorderSheets(["Extra", "Data", "NewSheet", "Refs"]);
+                Assert.Throws<ArgumentException>(() => updater.ReorderSheets(["Extra", "Data"]));
+                Assert.Equal(0, updater.GetActiveSheet());
+                updater.Save(output);
+            }
+
+            foreach (uint recordId in new uint[] { 0x81, 0x93, 0x94, 0x85, 0x89, 0x98, 0x8A, 0x86, 0x1E5, 0x91, 0x92, 0x1DD, 0x1DC, 0x82 })
+                Assert.Equal(1, CountBiffRecords(output, addedPath, recordId));
+
+            byte[] dataSheet = ReadPart(output, "xl/worksheets/sheet1.bin");
+            Assert.Contains("Refs!A1", ReadHlinkLocations(dataSheet));
+            Assert.DoesNotContain("Lists!A1", ReadHlinkLocations(dataSheet));
+
+            using (var updater = new XlsbUpdater(output))
+            {
+                Assert.Equal(["Extra", "Data", "NewSheet", "Refs"], updater.GetSheetNames());
+                var states = updater.GetSheetStates();
+                Assert.Equal("hidden", states["NewSheet"]);
+                Assert.Equal("veryHidden", states["Refs"]);
+                var names = updater.GetDefinedNames();
+                Assert.Contains(names, name => name.Name == "Rate" && name.Scope is null);
+                Assert.Contains(names, name => name.Name == "LocalRate" && name.Scope == "Data");
+                // Round-trip through the seeded formula context still resolves the renamed sheet index.
+                Assert.Contains(
+                    updater.GetDefinedNames(),
+                    name => name.Formula.Contains("Data", StringComparison.Ordinal));
+
+                updater.RemoveSheet("NewSheet");
+                updater.RemoveSheet("Extra");
+                Assert.Equal(["Data", "Refs"], updater.GetSheetNames());
+                var namesAfter = updater.GetDefinedNames();
+                Assert.Contains(namesAfter, name => name.Name == "LocalRate" && name.Scope == "Data");
+                updater.RemoveSheet("Refs");
+                Assert.Single(updater.GetSheetNames());
+                var lastSheet = Assert.Throws<ArgumentException>(() => updater.RemoveSheet("Data"));
+                Assert.Contains("at least one sheet", lastSheet.Message);
+                updater.Save(output2);
+            }
+
+            using (var archive = ZipFile.OpenRead(output2))
+            {
+                var worksheetParts = archive.Entries
+                    .Where(entry => System.Text.RegularExpressions.Regex.IsMatch(
+                        entry.FullName, @"^xl/worksheets/sheet\d+\.bin$"))
+                    .ToList();
+                Assert.Single(worksheetParts);
+            }
+
+            using var reader = new XlsxOrXlsbReadOrEdit();
+            reader.Open(output2);
+            Assert.Equal("x", reader.GetRowsOfSheet("Data").First()[0]);
+        }
+        finally
+        {
+            DeleteIfExists(source);
+            DeleteIfExists(output);
+            DeleteIfExists(output2);
+        }
+    }
+
+    private static List<string> ReadHlinkLocations(byte[] sheetBin)
+    {
+        var locations = new List<string>();
+        int position = 0;
+        while (position < sheetBin.Length)
+        {
+            uint id = ReadBiffVlq(sheetBin, ref position);
+            uint length = ReadBiffVlq(sheetBin, ref position);
+            if (id == 0x1EE && length >= 20)
+            {
+                int cursor = position + 16;
+                string relationship = ReadWideForTest(sheetBin, ref cursor);
+                string location = ReadWideForTest(sheetBin, ref cursor);
+                _ = relationship;
+                locations.Add(location);
+            }
+            position += (int)length;
+        }
+        return locations;
+    }
+
+    private static string ReadWideForTest(byte[] data, ref int cursor)
+    {
+        uint count = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(cursor, 4));
+        cursor += 4;
+        if (count == 0xFFFFFFFF)
+            return string.Empty;
+        string value = System.Text.Encoding.Unicode.GetString(data, cursor, (int)count * 2);
+        cursor += (int)count * 2;
+        return value;
+    }
+
+    [Fact]
     public void XlsbUpdater_FormulaFailures_AreAtomicAndUpdaterStaysUsable()
     {
         string source = CreateXlsbBaseWithRate();

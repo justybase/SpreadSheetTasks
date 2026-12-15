@@ -431,6 +431,78 @@ internal sealed class XlsbFormulaContext
         return false;
     }
 
+    /// <summary>
+    /// Remaps sheet indexes after sheets are added, removed or reordered:
+    /// self-referential XTI entries follow <paramref name="mapping"/> (an
+    /// entry naming a removed sheet becomes (-1,-1), i.e. #REF!), local
+    /// defined names move to their sheet's new index, and names local to a
+    /// removed sheet are tombstoned in place so formula name indexes stay
+    /// valid. <paramref name="newSheetTitles"/> are the titles in new order.
+    /// </summary>
+    public void RemapSheetIndexes(IReadOnlyDictionary<int, int> mapping, IReadOnlyList<string> newSheetTitles)
+    {
+        for (int i = 0; i < _xti.Count; i++)
+        {
+            if (_xti[i] is not XtiTuple tuple)
+                continue;
+            int link = tuple.Link;
+            int first = tuple.First;
+            int last = tuple.Last;
+            if (link >= 0 && link < _links.Count && _links[link] == 0x165 && first >= 0 && last >= 0)
+            {
+                first = mapping.TryGetValue(first, out int mappedFirst) ? mappedFirst : -1;
+                last = mapping.TryGetValue(last, out int mappedLast) ? mappedLast : -1;
+                if (first < 0 || last < 0)
+                {
+                    first = last = -1;
+                }
+                else if (first > last)
+                {
+                    (first, last) = (last, first);
+                }
+            }
+            _xti[i] = new XtiTuple(link, first, last);
+        }
+
+        IReadOnlyList<string> oldTitles = Sheets;
+        for (int index = 0; index < _names.Count; index++)
+        {
+            NameEntry entry = _names[index];
+            if (entry.Scope is null)
+                continue;
+            int oldIndex = -1;
+            for (int i = 0; i < oldTitles.Count; i++)
+            {
+                if (string.Equals(oldTitles[i], entry.Scope, StringComparison.Ordinal))
+                {
+                    oldIndex = i;
+                    break;
+                }
+            }
+            if (oldIndex < 0)
+                continue;
+            if (!mapping.TryGetValue(oldIndex, out int newIndex))
+            {
+                string placeholder = $"_xlspy_deleted_{index}_{_names.Count}";
+                entry.Name = placeholder;
+                entry.Flags = 1;
+                entry.Scope = null;
+                entry.Definition = null;
+                entry.Raw = BuildNamePayload(1, 0xFFFFFFFFu, placeholder,
+                    ParsedFormula(new byte[] { 0x1c, 0x1d }), null);
+                continue;
+            }
+            entry.Scope = newIndex < newSheetTitles.Count ? newSheetTitles[newIndex] : entry.Scope;
+            if (entry.Raw is not null && entry.Definition is null)
+            {
+                byte[] raw = entry.Raw.ToArray();
+                if (raw.Length >= 9)
+                    BinaryPrimitives.WriteUInt32LittleEndian(raw.AsSpan(5, 4), (uint)newIndex);
+                entry.Raw = raw;
+            }
+        }
+    }
+
     public void AddBuiltinName(string name, string scope, uint flags, string formula)
     {
         var definition = new DefinedName(name, formula, scope);
