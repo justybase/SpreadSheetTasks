@@ -36,6 +36,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Loaded slicer/timeline definitions on the Workbook model:
   `Worksheet.Slicers`/`Timelines` (`SlicerInfo`/`TimelineInfo`) parsed from
   slicer/timeline/cache parts in both formats, anchors from the drawing.
+- Range-sourced pivot re-rendering: definition edits on pivots built from a
+  plain range (not an Excel table) are re-rendered too, preserving the
+  range cache-source form in both formats.
 - Pivot definition editing on loaded workbooks: mutating `PivotInfo`
   field/value layout is re-rendered on save from the current source-table
   values through the creation feeder/parts builders (cache and table parts

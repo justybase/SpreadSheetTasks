@@ -254,6 +254,8 @@ internal sealed class PivotRender
     internal required int FirstDataRow { get; init; }
     internal int PivotId { get; set; }
     internal int CacheId { get; set; }
+    internal string? SourceRefOverride { get; set; }
+    internal string? SourceSheetNameOverride { get; set; }
     internal List<int?> NumFmtIds { get; set; } = [];
 
     internal PivotTable Pivot => Plan.Pivot;
@@ -986,7 +988,9 @@ internal static class PivotXml
             + "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" "
             + $"saveData=\"0\" refreshOnLoad=\"1\" createdVersion=\"8\" refreshedVersion=\"8\" "
             + $"minRefreshableVersion=\"3\" recordCount=\"{render.Records}\">"
-            + $"<cacheSource type=\"worksheet\"><worksheetSource name=\"{PivotParts.EscapeAttribute(render.Plan.Table.DisplayName)}\"/>"
+            + (render.SourceRefOverride is not null
+                ? $"<cacheSource type=\"worksheet\"><worksheetSource ref=\"{PivotParts.EscapeAttribute(render.SourceRefOverride)}\" sheet=\"{PivotParts.EscapeAttribute(render.SourceSheetNameOverride ?? string.Empty)}\"/>"
+                : $"<cacheSource type=\"worksheet\"><worksheetSource name=\"{PivotParts.EscapeAttribute(render.Plan.Table.DisplayName)}\"/>")
             + "</cacheSource>"
             + $"<cacheFields count=\"{render.ColumnNames.Count}\">{fields}</cacheFields>"
             + "</pivotCacheDefinition>";
@@ -1352,9 +1356,20 @@ internal static class PivotBinaryXml
         WriteRecord(output, 0xB9, new byte[8]);
         using (var sourcePayload = new MemoryStream())
         {
-            sourcePayload.Write([0x01, 0x00, 0x00], 0, 3);
-            byte[] nameWide = XlsbFormulaContext.WideString(render.Plan.Table.DisplayName);
-            sourcePayload.Write(nameWide, 0, nameWide.Length);
+            if (render.SourceRefOverride is not null)
+            {
+                sourcePayload.Write([0x00, 0x00, 0x02], 0, 3);
+                byte[] sheetWide = XlsbFormulaContext.WideString(render.SourceSheetNameOverride ?? string.Empty);
+                sourcePayload.Write(sheetWide, 0, sheetWide.Length);
+                var bounds = A1Reference.ParseRangeBounds(render.SourceRefOverride);
+                sourcePayload.Write(TableRules.Rfx(bounds.FirstColumn, bounds.FirstRow, bounds.LastColumn, bounds.LastRow));
+            }
+            else
+            {
+                sourcePayload.Write([0x01, 0x00, 0x00], 0, 3);
+                byte[] nameWide = XlsbFormulaContext.WideString(render.Plan.Table.DisplayName);
+                sourcePayload.Write(nameWide, 0, nameWide.Length);
+            }
             WriteRecord(output, 0xBB, sourcePayload.ToArray());
         }
         WriteRecord(output, 0xBC, Array.Empty<byte>());

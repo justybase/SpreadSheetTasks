@@ -857,6 +857,124 @@ public class WorkbookModelTests
         }
     }
 
+    private static void RewriteZipEntry(string path, string entryName, Func<byte[], byte[]> rewrite)
+    {
+        string temp = path + ".tmp";
+        using (var archive = System.IO.Compression.ZipFile.OpenRead(path))
+        using (var output = System.IO.Compression.ZipFile.Open(temp, System.IO.Compression.ZipArchiveMode.Create))
+        {
+            foreach (var entry in archive.Entries)
+            {
+                var copy = output.CreateEntry(entry.FullName);
+                using var entryStream = entry.Open();
+                using var copyStream = copy.Open();
+                if (entry.FullName == entryName)
+                {
+                    using var memory = new MemoryStream();
+                    entryStream.CopyTo(memory);
+                    byte[] rewritten = rewrite(memory.ToArray());
+                    copyStream.Write(rewritten, 0, rewritten.Length);
+                }
+                else
+                {
+                    entryStream.CopyTo(copyStream);
+                }
+            }
+        }
+        File.Move(temp, path, overwrite: true);
+    }
+
+    [Theory]
+    [InlineData(".xlsx")]
+    [InlineData(".xlsb")]
+    public void Workbook_EditRangeSourcedPivot_Rerenders(string extension)
+    {
+        string path = SylvanInteropTestHelpers.CreateTempExcelPath(extension);
+        string output = SylvanInteropTestHelpers.CreateTempExcelPath(extension);
+        try
+        {
+            var table = new ExcelTable("SalesTable", "A1:C4");
+            using (var writer = ExcelWriter.CreateWriter(path))
+            {
+                writer.AddSheet("Data");
+                writer.WriteSheet(new object?[][]
+                {
+                    ["Region", "When", "Sales"],
+                    ["North", new DateTime(2024, 1, 15), 1300],
+                    ["South", new DateTime(2024, 6, 20), 1600],
+                    ["North", new DateTime(2024, 11, 5), 1400],
+                }, new SheetOptions
+                {
+                    Tables = [table],
+                    Pivots =
+                    [
+                        new PivotTable(table, rows: "Region",
+                            values: [new PivotValue("Sales")], location: "A6", name: "ByRegion"),
+                    ],
+                }, headers: false);
+            }
+
+            // Convert the cache source from the table form to the range form
+            // (what Excel writes for a pivot built from a plain range).
+            if (extension == ".xlsx")
+            {
+                RewriteZipEntry(path, "xl/pivotCache/pivotCacheDefinition1.xml", bytes =>
+                {
+                    string xml = System.Text.Encoding.UTF8.GetString(bytes)
+                        .Replace("<worksheetSource name=\"SalesTable\"/>", "<worksheetSource ref=\"A1:C4\" sheet=\"Data\"/>", StringComparison.Ordinal);
+                    return System.Text.Encoding.UTF8.GetBytes(xml);
+                });
+            }
+            else
+            {
+                RewriteZipEntry(path, "xl/pivotCache/pivotCacheDefinition1.bin", bytes =>
+                {
+                    using var outputStream = new MemoryStream();
+                    foreach (var record in XlsbFormulaContext.ReadRecords(bytes))
+                    {
+                        if (record.Id == 0xBB)
+                        {
+                            using var payload = new MemoryStream();
+                            payload.Write([0x00, 0x00, 0x02]);
+                            byte[] sheetWide = XlsbFormulaContext.WideString("Data");
+                            payload.Write(sheetWide, 0, sheetWide.Length);
+                            byte[] rfx = TableRules.Rfx(0, 0, 2, 3);
+                            payload.Write(rfx, 0, rfx.Length);
+                            byte[] recordBytes = Biff12UpdaterUtils.BuildRecord(0xBB, payload.ToArray());
+                            outputStream.Write(recordBytes, 0, recordBytes.Length);
+                        }
+                        else
+                        {
+                            outputStream.Write(bytes, record.HeaderStart, record.DataEnd - record.HeaderStart);
+                        }
+                    }
+                    return outputStream.ToArray();
+                });
+            }
+
+            using (var workbook = Workbook.Load(path))
+            {
+                PivotInfo pivot = Assert.Single(workbook["Data"].Pivots);
+                Assert.Null(pivot.SourceTableName);
+                Assert.Equal("Data", pivot.SourceSheetName);
+                Assert.Equal("A1:C4", pivot.SourceRef);
+                pivot.Values = [new PivotValueInfo(2, "average", null)];
+                workbook.Save(output);
+            }
+
+            using var reloaded = Workbook.Load(output);
+            PivotInfo edited = Assert.Single(reloaded["Data"].Pivots);
+            Assert.Equal("average", edited.Values[0].Function);
+            Assert.Equal("A1:C4", edited.SourceRef);
+            Assert.Equal(1350.0, Convert.ToDouble(reloaded["Data"]["B7"]));
+        }
+        finally
+        {
+            File.Delete(path);
+            File.Delete(output);
+        }
+    }
+
     [Fact]
     public void Workbook_SaveInPlace_OverwritesSource()
     {

@@ -510,23 +510,42 @@ public sealed class Workbook : IDisposable
             }
         }
 
-        // Cache definitions: source table (0xBB) + field names (0xB7 wide at offset 20).
-        var caches = new Dictionary<int, (string? Table, List<string> Fields)>();
+        // Cache definitions: source (0xBB: table form [01 00 00]+wide name, or
+        // range form [00 00 02]+wide sheet name+Rfx) + field names (0xB7 wide at offset 20).
+        var caches = new Dictionary<int, (string? Table, string? Sheet, string? Ref, List<string> Fields)>();
         foreach (var (cacheId, cachePath) in cachePartByCacheId)
         {
             string? table = null;
+            string? sourceSheet = null;
+            string? sourceRef = null;
             var fields = new List<string>();
             if (ReadEntryBytes(archive, cachePath) is { } cacheBytes)
             {
                 foreach (var record in XlsbFormulaContext.ReadRecords(cacheBytes))
                 {
                     if (record.Id == 0xBB && record.DataEnd - record.DataStart > 3)
-                        (table, _) = ReadWideString(cacheBytes, record.DataStart + 3, record.DataEnd);
+                    {
+                        (string wideValue, int afterWide) = ReadWideString(cacheBytes, record.DataStart + 3, record.DataEnd);
+                        if (cacheBytes[record.DataStart] == 0 && record.DataEnd - afterWide >= 16)
+                        {
+                            uint firstRow = BitConverter.ToUInt32(cacheBytes, afterWide);
+                            uint lastRow = BitConverter.ToUInt32(cacheBytes, afterWide + 4);
+                            uint firstCol = BitConverter.ToUInt32(cacheBytes, afterWide + 8);
+                            uint lastCol = BitConverter.ToUInt32(cacheBytes, afterWide + 12);
+                            sourceSheet = wideValue;
+                            sourceRef = $"{UpdaterXmlUtils.ColumnToLetters((int)firstCol)}{firstRow + 1}:"
+                                + $"{UpdaterXmlUtils.ColumnToLetters((int)lastCol)}{lastRow + 1}";
+                        }
+                        else
+                        {
+                            table = wideValue;
+                        }
+                    }
                     else if (record.Id == 0xB7 && record.DataEnd - record.DataStart > 20)
                         fields.Add(ReadWideString(cacheBytes, record.DataStart + 20, record.DataEnd).Value);
                 }
             }
-            caches[cacheId] = (table, fields);
+            caches[cacheId] = (table, sourceSheet, sourceRef, fields);
         }
 
         var formats = new Dictionary<int, string>();
@@ -617,6 +636,8 @@ public sealed class Workbook : IDisposable
                     CacheId = cacheId,
                     LocationRef = locationRef,
                     SourceTableName = cacheInfo.Table,
+                    SourceSheetName = cacheInfo.Sheet,
+                    SourceRef = cacheInfo.Ref,
                     FieldNames = cacheInfo.Fields ?? [],
                     RowFieldIndexes = rowFields,
                     ColumnFieldIndexes = colFields,
@@ -2057,23 +2078,33 @@ public sealed class Workbook : IDisposable
             if (index < 0 || index >= pivot.FieldNames.Count)
                 throw new ArgumentException($"pivot '{pivot.Name}' field index {index} is out of range");
         }
-        if (pivot.SourceTableName is null)
+        ExcelTable excelTable;
+        Worksheet sourceSheet;
+        string sourceNameForPivot;
+        bool rangeSourced = pivot.SourceTableName is null;
+        if (rangeSourced && pivot.SourceRef is not null && pivot.SourceSheetName is not null)
+        {
+            sourceSheet = this[pivot.SourceSheetName];
+            excelTable = new ExcelTable("PivotSource", pivot.SourceRef, totalsRow: false);
+            sourceNameForPivot = "PivotSource";
+        }
+        else if (pivot.SourceTableName is not null
+            && SourceTables().TryGetValue(pivot.SourceTableName, out var sourceInfo))
+        {
+            sourceSheet = this[sourceInfo.Sheet];
+            excelTable = new ExcelTable(pivot.SourceTableName, sourceInfo.Ref, totalsRow: sourceInfo.TotalsRow);
+            sourceNameForPivot = pivot.SourceTableName;
+        }
+        else
         {
             throw new UnsupportedFeatureException(
-                $"editing pivot '{pivot.Name}' is not supported: its source is not an Excel table (source range pivots cannot be re-rendered yet)");
+                $"editing pivot '{pivot.Name}' is not supported: its source table or range was not found in the workbook");
         }
-        if (!SourceTables().TryGetValue(pivot.SourceTableName, out var sourceInfo))
-        {
-            throw new UnsupportedFeatureException(
-                $"editing pivot '{pivot.Name}' is not supported: source table '{pivot.SourceTableName}' was not found in the workbook");
-        }
-        Worksheet sourceSheet = this[sourceInfo.Sheet];
-        var excelTable = new ExcelTable(pivot.SourceTableName, sourceInfo.Ref, totalsRow: sourceInfo.TotalsRow);
         var locationBounds = A1Reference.ParseRangeBounds(pivot.LocationRef
             ?? throw new UnsupportedFeatureException($"editing pivot '{pivot.Name}' is not supported: its location is unavailable"));
         string anchor = $"{UpdaterXmlUtils.ColumnToLetters(locationBounds.FirstColumn)}{locationBounds.FirstRow + 1}";
         var pivotObject = new PivotTable(
-            pivot.SourceTableName,
+            sourceNameForPivot,
             rows: pivot.FieldNames[pivot.RowFieldIndexes[0]],
             values: pivot.Values.Select(v => new PivotValue(
                 pivot.FieldNames[v.FieldIndex], v.Function, v.Caption, v.NumberFormat)).ToArray(),
@@ -2091,7 +2122,7 @@ public sealed class Workbook : IDisposable
                     usedNames.Add(other.Name);
             }
         }
-        List<PivotPlan> plans = PivotParts.NormalizePlans([pivotObject], [excelTable], usedNames, sourceInfo.Sheet);
+        List<PivotPlan> plans = PivotParts.NormalizePlans([pivotObject], [excelTable], usedNames, sourceSheet.Name);
         var feeder = new PivotFeeder(plans[0], trackAllFields: _isXlsb);
         TableBounds bounds = excelTable.Bounds;
         for (int r = bounds.FirstRow; r <= bounds.LastRow; r++)
@@ -2101,6 +2132,11 @@ public sealed class Workbook : IDisposable
         }
         PivotRender render = feeder.Result();
         render.CacheId = pivot.CacheId;
+        if (rangeSourced)
+        {
+            render.SourceRefOverride = pivot.SourceRef;
+            render.SourceSheetNameOverride = pivot.SourceSheetName;
+        }
         return render;
     }
 
