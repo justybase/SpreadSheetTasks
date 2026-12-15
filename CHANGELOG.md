@@ -8,6 +8,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Remote read support: the reader's `Open(path)` accepts `http://` and
+  `https://` URIs, downloads the workbook and opens it from memory
+  (read-only; update mode is refused). Verified against a local HTTP
+  server for both XLSX and XLSB.
 - Pivot table creation in `XlsbWriter`: the same feeder/render as XLSX
   (tracking every field for the binary cache) writing BIFF12 cache/table
   parts (`BrtBeginPCDField` type flags and shared items, `BrtBeginSXView`

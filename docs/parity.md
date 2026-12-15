@@ -29,7 +29,7 @@ Status levels:
 | 1904 date system | L4 | L4 | Honoured on read and write paths that carry dates. |
 | Strict Open XML read | L0 | n/a | Planned (Faza 4): read support, edits refused. |
 | XLSM read / update (preserve VBA) | L1 | n/a | Reader opens `.xlsm` through the XLSX path; `XlsxUpdater` accepts `.xlsx`/`.xlsm` and preserves `xl/vbaProject.bin` byte-for-byte with its content type, workbook relationship and the macro-enabled workbook content type untouched, refusing to save a VBA-bearing package as `.xlsx`. Creating macro-enabled workbooks by embedding a VBA project is covered by the VBA embed row below. |
-| Remote (`scheme://`) locations | L0 | L0 | Planned (Faza 4): handler abstraction, core stays dependency-free; `Stream` already supported. |
+| Remote (`scheme://`) locations | L1 | L1 | Implemented (Faza 4, read side): the streaming reader's `Open(path)` accepts `http://`/`https://` URIs, downloads the package and opens it from memory through the existing stream path (format detected from package entries, so extension-less URLs work); remote workbooks are read-only (`updateMode` refused with `NotSupportedException`). Other schemes are refused as unsupported; writers and updaters stay local-file based, as in xlspy (whose remote reads go through fsspec). Verified against a local HTTP server for both formats. |
 
 ## Styles and sheet layout
 

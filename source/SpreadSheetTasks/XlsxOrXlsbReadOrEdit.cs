@@ -333,6 +333,24 @@ public sealed partial class XlsxOrXlsbReadOrEdit : ExcelReaderAbstract, IDisposa
         ArgumentNullException.ThrowIfNull(path);
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
 
+        if (path.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+            || path.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        {
+            // Remote read (Faza 4): download the package and open it from
+            // memory. Remote workbooks are read-only.
+            if (updateMode)
+                throw new NotSupportedException("Remote (http/https) workbooks cannot be opened for update.");
+            byte[] bytes;
+            using (var client = new System.Net.Http.HttpClient())
+            using (var response = client.GetAsync(path).GetAwaiter().GetResult())
+            {
+                response.EnsureSuccessStatusCode();
+                bytes = response.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult();
+            }
+            Open(new MemoryStream(bytes, writable: false), readSharedStrings, updateMode: false, encoding);
+            return;
+        }
+
         if (path.EndsWith("xlsb", StringComparison.OrdinalIgnoreCase))
         {
             _mode = Modes.xlsb;
