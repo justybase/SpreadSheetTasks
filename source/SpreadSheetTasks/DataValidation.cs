@@ -16,8 +16,8 @@ namespace SpreadSheetTasks
     /// <c>list</c>, <see cref="Formula1"/> is either a quoted literal list
     /// such as <c>"\"New,Active,Closed\""</c> or a range/formula such as
     /// <c>"Lists!$A$2:$A$9"</c>. For <c>custom</c> it is a formula that must
-    /// evaluate to true. XLSX writes the rules; XLSB refuses them until the
-    /// BIFF12 formula compiler lands (Faza 3).
+    /// evaluate to true. XLSX writes the rules; XLSB refuses them for now
+    /// (its BIFF12 emission is a later slice).
     /// </remarks>
     public sealed class DataValidation
     {

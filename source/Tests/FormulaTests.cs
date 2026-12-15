@@ -153,13 +153,52 @@ public class FormulaTests
     }
 
     [Fact]
-    public void XlsbWriter_Formula_ThrowsUnsupportedFeature()
+    public void XlsbWriter_Formula_WritesFormulaAndCachedValue()
     {
-        using var stream = new MemoryStream();
-        using var writer = new XlsbWriter(stream);
-        writer.AddSheet("Data");
-        Assert.Throws<UnsupportedFeatureException>(() =>
-            writer.WriteSheet(new object?[][] { [new Formula("A1*2", value: 2)] }, headers: false));
+        string dir = NewTempDir();
+        try
+        {
+            string path = Path.Combine(dir, "formulas.xlsb");
+            using (var writer = new XlsbWriter(path))
+            {
+                writer.AddSheet("Data");
+                writer.WriteSheet(SampleRows(), headers: false);
+            }
+
+            using var reader = new XlsxOrXlsbReadOrEdit();
+            reader.Open(path);
+            var rows = reader.GetRowsOfSheet("Data").ToList();
+            Assert.Equal(6L, rows[0][2]);
+            Assert.Equal(8L, rows[1][0]);
+            Assert.Equal("=notformula", rows[1][1]);
+            Assert.Equal(2L, rows[1][2]);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void XlsbWriter_DataTableFormula_ThrowsUnsupportedFeature()
+    {
+        string dir = NewTempDir();
+        try
+        {
+            string path = Path.Combine(dir, "datatable.xlsb");
+            File.WriteAllText(path, "SENTINEL");
+            using (var writer = new XlsbWriter(path))
+            {
+                writer.AddSheet("Data");
+                Assert.Throws<UnsupportedFeatureException>(() =>
+                    writer.WriteSheet(new object?[][] { [new DataTableFormula("A1:B2")] }, headers: false));
+            }
+            Assert.Equal("SENTINEL", File.ReadAllText(path));
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
     }
 
     [Fact]
@@ -192,6 +231,9 @@ public class FormulaTests
         Assert.Equal("SUM(A1:A2)", FormulaTextEncoder.Encode("=SUM(A1:A2)"));
         Assert.Equal("_xlfn.LET(_xlpm.x,1,_xlpm.x+1)", FormulaTextEncoder.Encode("LET(x,1,x+1)"));
         Assert.Equal("_xlfn.LAMBDA(_xlpm.x,_xlpm.x*2)", FormulaTextEncoder.Encode("LAMBDA(x,x*2)"));
+        // A closing parenthesis right after a quoted string is balanced.
+        Assert.Equal("IF(A1>0,\"yes\",\"no\")", FormulaTextEncoder.Encode("IF(A1>0,\"yes\",\"no\")"));
+        Assert.Equal("_xlfn.CONCAT(\"a\")", FormulaTextEncoder.Encode("CONCAT(\"a\")"));
     }
 
     [Fact]

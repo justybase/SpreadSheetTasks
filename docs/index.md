@@ -364,8 +364,9 @@ becomes `sum` and a formula becomes `custom`, or give explicit
 `TotalsRowFunctions` (`none`, `average`, `count`, `countNums`, `max`,
 `min`, `sum`, `stdDev`, `var`, `custom`, `label`). A table covering the same
 range as `AutoFilter` replaces the sheet-level filter. Headerless tables use
-`headerRow: false`. XLSB refuses `custom` totals formulas with
-`UnsupportedFeatureException` until the BIFF12 formula compiler lands.
+`headerRow: false`. Both writers emit `custom` totals (XLSB writes
+`BrtListTrFmla`), and formulas may use structured references such as
+`SUM(Tbl[Qty])` or `Tbl[@Qty]*2` once the table's header row has been written.
 
 ### Conditional formatting
 
@@ -406,8 +407,7 @@ Rules are grouped by `sqref` in first-seen order and get sequential
 priorities; an explicit `priority:` is reserved while automatic priorities
 skip it (duplicate priorities are rejected before rows are written). XLSX
 writes conditional formatting rules with their differential styles; XLSB
-refuses `ConditionalFormats` with `UnsupportedFeatureException` until the
-BIFF12 formula compiler lands.
+refuses `ConditionalFormats` with `UnsupportedFeatureException` for now.
 
 ### Data validation
 
@@ -556,9 +556,11 @@ writer.WriteSheet(new object?[][] { ["Amount"], [1200] }, new SheetOptions
 passed as `hashedPassword`). `selectLockedCells`/`selectUnlockedCells` mean
 "allow selection"; `new SheetProtection(enabled: false)` or
 `new WorkbookProtection(lockStructure: false)` turns protection off.
-User-defined names are XLSX-only for now: `XlsbWriter.SetDefinedName` throws
-`UnsupportedFeatureException` until the BIFF12 formula compiler lands
-(built-in filter/print names keep working in XLSB).
+Both writers emit user-defined names. XLSB compiles them to `BrtName` records
+sharing one ordered name table and XTI externals block with formulas and the
+built-in filter/print names; removing a name leaves a tombstone slot so formula
+name indexes stay stable, and a formula referencing an undefined name (or an
+unknown worksheet) fails the save without touching the target file.
 
 ### Comments
 
@@ -720,8 +722,8 @@ writer.WriteSheet(new object?[][]
 
 Legacy CSE array formulas use `ArrayFormula("C2:C5", "A2:A5*B2:B5")` (or
 `Formula(..., arrayRef: "C2:C5")`) placed in the range's top-left cell;
-What-If data tables use `DataTableFormula`. Dynamic-array spill ranges are
-not supported yet and are refused.
+What-If data tables use `DataTableFormula` (XLSX only; XLSB refuses them).
+Dynamic-array spill ranges are not supported yet and are refused.
 
 Read formula text back with `ReturnFormulas` (XLSX; shared formulas are
 expanded to each cell):
@@ -737,8 +739,12 @@ while (reader.Read())
 }
 ```
 
-XLSB formula writing and reading are refused with
-`UnsupportedFeatureException` until the BIFF12 formula compiler lands; see
+Both writers write formulas: XLSX stores the formula text, while XLSB compiles
+it to BIFF12 tokens — including `IF`/`IFERROR`/`CHOOSE` jumps, volatile
+functions, post-2007 functions and `LET`/`LAMBDA` parameters, cross-sheet and
+structured table references, and legacy array groups — byte-identical to xlspy,
+and asks Excel to recalculate on open. Reading formula text back is XLSX-only
+for now (`ReturnFormulas` refuses XLSB at open); see
 [the parity matrix](parity.md).
 
 ### Rich text
@@ -794,7 +800,7 @@ XLSX only for now; the XLSB writer refuses `Hyperlink` values.
 Writers can convert ambiguous strings on the way in. All flags are opt-in
 properties on the writer (default off); a converted cell keeps its style,
 including a `FormattedCell`'s number format. XLSB converts numbers and
-refuses formula/URL coercion.
+formulas and refuses URL coercion.
 
 ```csharp
 using var writer = new XlsxWriter("report.xlsx")

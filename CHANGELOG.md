@@ -8,6 +8,22 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Formulas, defined names and custom table totals in the XLSB writer (Faza 3):
+  a BIFF12 formula compiler ported from xlspy compiles scalar and legacy array
+  formulas (including `IF`/`IFERROR`/`CHOOSE` jumps, volatile functions, string/
+  bool/error literals, whole-row/column and cross-sheet references, post-2007
+  functions via synthetic `_xlfn.` names, `LET`/`LAMBDA` parameters and immediate
+  calls, and structured table references) to token streams byte-identical to
+  xlspy, with cached values of every scalar kind and a recalculation request in
+  `BrtCalcProp`. `SetDefinedName`/`RemoveDefinedName` now work in XLSB:
+  user, synthetic and built-in filter/print names share one ordered `BrtName`
+  table and XTI externals block, removal tombstones the slot so indexes stay
+  stable, and undefined names or unknown worksheets fail the save atomically.
+  `StringsToFormulas` converts in XLSB, and custom table totals write
+  `BrtListTrFmla`. Verified against xlspy record-for-record and with Excel COM
+  recalculation (formulas, arrays, structured references, custom totals and
+  defined names). Reading formula text from XLSB (`ReturnFormulas`) remains a
+  later slice.
 - Charts in both writers via `SheetOptions.Charts`: `Chart`, `ChartSeries`,
   `ChartAxis`, `ChartLegend`, `ChartMarker`, `DataLabels`, `Trendline` and
   `ErrorBars`. Supports bar, horizontal bar, line, area, pie, doughnut,
@@ -68,10 +84,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `ExcelWriter.SetDefinedName` / `GetDefinedNames` / `RemoveDefinedName`.
   XLSX writes global and sheet-local names after built-in filter/print names,
   replacing names case-insensitively per name+scope while preserving order;
-  a missing scope sheet fails atomically on save. XLSB user-defined names are
-  refused with `UnsupportedFeatureException` until the BIFF12 formula compiler
-  (Faza 3), while built-in filter/print names keep working. xlspy and Excel
-  COM confirm the XLSX names, hidden flag and comment.
+  a missing scope sheet fails atomically on save. XLSB writes the names as
+  `BrtName` records through the BIFF12 formula compiler (see the XLSB formulas
+  entry above). xlspy and Excel COM confirm the names, hidden flag and comment
+  in both formats.
 - Pictures in both writers via `SheetOptions.Images`: `Image` accepts a path,
   `byte[]`, `ReadOnlyMemory<byte>` or `Stream`, reads pixel dimensions from
   PNG/JPEG/GIF/BMP headers, supports a single-cell A1 anchor, optional
@@ -96,8 +112,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   is written). XLSX emits xlspy-identical formulas and attributes for all rule
   families, escaping text/formulas and placing `<conditionalFormatting>`
   between `<mergeCells>` and `<dataValidations>`. XLSB refuses
-  `ConditionalFormats` with `UnsupportedFeatureException` until the BIFF12
-  formula compiler lands (Faza 3). openpyxl and Excel COM confirm all rule
+  `ConditionalFormats` with `UnsupportedFeatureException` for now (its BIFF12
+  emission is a later slice). openpyxl and Excel COM confirm all rule
   families, priorities and differential styles.
 - `SheetOptions` for `WriteSheet` calls (XLSX and XLSB): merged cells, freeze
   panes, tab colour, zoom, grid-line/heading/zero-value/right-to-left view
@@ -112,8 +128,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `DataTableFormula`); post-2007 functions are stored with the `_xlfn.`
   prefix and `LET`/`LAMBDA` parameters with `_xlpm.`. Read formula text back
   with the reader's new `ReturnFormulas` option (shared formulas expanded
-  per cell; `ExcelDataType.Formula`). XLSB formula writing/reading refuses
-  with `UnsupportedFeatureException` until the BIFF12 compiler lands.
+  per cell; `ExcelDataType.Formula`). XLSB formula writing is covered by the
+  Faza 3 entry above; XLSB formula reading still refuses with
+  `UnsupportedFeatureException`.
 - XLSX hyperlinks: `Hyperlink` cell values with external targets
   (http/https/mailto/ftp, optional tooltip) and internal `#Sheet!A1`
   locations, written with per-sheet relationships; internal targets are
@@ -168,8 +185,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   text length and custom formulas, with operators, prompts, error messages
   and error styles. XLSX writes `<dataValidations>` with normalized operands
   (dates/times as Excel serials, leading `=` stripped); XLSB refuses the
-  option with `UnsupportedFeatureException` until the BIFF12 formula
-  compiler (Faza 3). Excel COM confirms all rule kinds round-trip.
+  option with `UnsupportedFeatureException` for now. Excel COM confirms all
+  rule kinds round-trip.
 - Excel tables (ListObjects) in both writers: `ExcelTable` describes the
   display name, A1 range, optional explicit columns, header/totals rows,
   table style flags and totals-row functions; pass tables in
@@ -181,9 +198,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `BrtTableStyleClient` with `ACUID` wrappers), sheet `BrtBeginListParts`
   and relationships. Tables covering the sheet's AutoFilter range suppress
   the duplicate sheet-level filter. Totals rows infer sum/label/custom from
-  the cells or use `TotalsRowFunctions`; XLSB refuses custom totals formulas
-  with `UnsupportedFeatureException` until the BIFF12 formula compiler
-  (tested in Excel COM for `.xlsx` and `.xlsb`).
+  the cells or use `TotalsRowFunctions`; XLSB writes custom totals via
+  `BrtListTrFmla` (tested in Excel COM for `.xlsx` and `.xlsb`).
 - Rich text cells: `CellRichText`, `TextBlock` and `InlineFont` (rich runs with
   bold/italic/underline/strike/size/color/name/vertAlign/family/charset/
   scheme/outline/shadow/condense/extend). XLSX writes `<r>` runs inline or in

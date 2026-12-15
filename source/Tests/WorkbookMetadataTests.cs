@@ -280,7 +280,7 @@ public class WorkbookMetadataTests
     }
 
     [Fact]
-    public void XlsbWriter_RefusesDefinedNamesButWritesProtectionRecords()
+    public void XlsbWriter_WritesDefinedNamesAndProtectionRecords()
     {
         string dir = NewTempDir();
         try
@@ -289,10 +289,11 @@ public class WorkbookMetadataTests
             using (var writer = new XlsbWriter(path))
             {
                 writer.AddSheet("Data");
-                Assert.Throws<UnsupportedFeatureException>(() =>
-                    writer.SetDefinedName(new DefinedName("Rate", "Data!$A$1")));
-                Assert.Throws<UnsupportedFeatureException>(() => writer.RemoveDefinedName("Rate"));
+                writer.SetDefinedName(new DefinedName("Rate", "Data!$A$1", comment: "the rate", hidden: true));
+                Assert.Single(writer.GetDefinedNames());
+                writer.RemoveDefinedName("Rate");
                 Assert.Empty(writer.GetDefinedNames());
+                writer.SetDefinedName(new DefinedName("Rate", "Data!$A$1", comment: "the rate", hidden: true));
                 writer.WriteSheet(
                     new object?[][] { ["x"] },
                     new SheetOptions
@@ -326,6 +327,37 @@ public class WorkbookMetadataTests
             Assert.Equal((ushort)1, BinaryPrimitives.ReadUInt16LittleEndian(workbook.AsSpan(bookProtection.Offset + 4, 2)));
             int bookViews = workbookRecords.Single(r => r.Id == 0x87).Offset;
             Assert.True(bookProtection.Offset < bookViews);
+
+            // The defined name is a BrtName: hidden flag, global scope, and the
+            // comment wide string after its parsed formula. The earlier
+            // set/remove leaves a tombstone record in the first slot.
+            var nameRecords = workbookRecords.Where(r => r.Id == 0x27).ToList();
+            Assert.Equal(2, nameRecords.Count);
+            static string PayloadName(byte[] workbookBytes, (int Id, int Offset, int Length) record)
+            {
+                uint length = BitConverter.ToUInt32(workbookBytes, record.Offset + 9);
+                return Encoding.Unicode.GetString(workbookBytes, record.Offset + 13, (int)length * 2);
+            }
+            Assert.Equal("_xlspy_deleted_0_1", PayloadName(workbook, nameRecords[0]));
+            var nameRecord = Assert.Single(nameRecords, r => PayloadName(workbook, r) == "Rate");
+            byte[] namePayload = workbook[nameRecord.Offset..(nameRecord.Offset + nameRecord.Length)];
+            Assert.Equal(1u, BitConverter.ToUInt32(namePayload, 0));
+            Assert.Equal(0xFFFFFFFFu, BitConverter.ToUInt32(namePayload, 5));
+            uint nameLength = BitConverter.ToUInt32(namePayload, 9);
+            Assert.Equal("Rate", Encoding.Unicode.GetString(namePayload, 13, (int)nameLength * 2));
+            int formulaOffset = 13 + (int)nameLength * 2;
+            uint tokenLength = BitConverter.ToUInt32(namePayload, formulaOffset);
+            Assert.Equal("3a0000000000000000", Convert.ToHexString(namePayload.AsSpan(formulaOffset + 4, (int)tokenLength)).ToLowerInvariant());
+            int commentOffset = formulaOffset + 4 + (int)tokenLength + 4;
+            uint commentLength = BitConverter.ToUInt32(namePayload, commentOffset);
+            Assert.Equal("the rate", Encoding.Unicode.GetString(namePayload, commentOffset + 4, (int)commentLength * 2));
+
+            // With a formula context the workbook asks Excel to recalculate.
+            var calcProp = Assert.Single(workbookRecords, r => r.Id == 0x9D);
+            Assert.Equal(26, calcProp.Length);
+            Assert.Equal(0u, BitConverter.ToUInt32(workbook, calcProp.Offset));
+            Assert.Equal(1u, BitConverter.ToUInt32(workbook, calcProp.Offset + 4));
+            Assert.Equal((ushort)0x7B, BitConverter.ToUInt16(workbook, calcProp.Offset + 24));
 
             string disabled = Path.Combine(dir, "disabled.xlsb");
             using (var writer = new XlsbWriter(disabled))

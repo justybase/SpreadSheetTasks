@@ -109,7 +109,7 @@ public sealed class SheetOptions
     /// Conditional-formatting rules (cell comparisons, formulas, color scales, data
     /// bars, icon sets, top/bottom, above-average, text, duplicate, time period and
     /// blank/error rules). XLSX writes them with their differential styles; XLSB
-    /// refuses the option until the BIFF12 formula compiler (Faza 3).
+    /// refuses the option for now (its BIFF12 emission is a later slice).
     /// </summary>
     public IReadOnlyList<ConditionalFormatRule>? ConditionalFormats { get; init; }
 

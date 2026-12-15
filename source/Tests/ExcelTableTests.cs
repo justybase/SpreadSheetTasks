@@ -786,7 +786,7 @@ public class ExcelTableTests
     }
 
     [Fact]
-    public void XlsbWriter_ExplicitTotalsFunctionsAndCustomFormulaRefused()
+    public void XlsbWriter_ExplicitTotalsFunctionsAndCustomFormula()
     {
         string dir = NewTempDir();
         try
@@ -816,11 +816,10 @@ public class ExcelTableTests
             Assert.Equal(1, BitConverter.ToInt32(table, columns[1] + 4));
 
             string custom = Path.Combine(dir, "custom.xlsb");
-            File.WriteAllText(custom, "SENTINEL");
             using (var writer = new XlsbWriter(custom))
             {
                 writer.AddSheet("Data");
-                Assert.Throws<UnsupportedFeatureException>(() => writer.WriteSheet(
+                writer.WriteSheet(
                 [
                     ["name", "qty"],
                     ["a", 2],
@@ -829,9 +828,18 @@ public class ExcelTableTests
                 ], new SheetOptions
                 {
                     Tables = [new ExcelTable("Tbl", "A1:B4", totalsRow: true)],
-                }, headers: false));
+                }, headers: false);
             }
-            Assert.Equal("SENTINEL", File.ReadAllText(custom));
+            byte[] customTable = ReadEntry(custom, "xl/tables/table1.bin");
+            var customRecords = ReadRecords(customTable);
+            var customColumns = customRecords.Where(r => r.Id == 0x15B).Select(r => r.Offset).ToList();
+            Assert.Equal(0, BitConverter.ToInt32(customTable, customColumns[0] + 4));
+            Assert.Equal(9, BitConverter.ToInt32(customTable, customColumns[1] + 4)); // ILTA_CUSTOM
+            var totalsFormula = Assert.Single(customRecords, r => r.Id == 0x160);
+            Assert.Equal((byte)0, customTable[totalsFormula.Offset]);
+            Assert.Equal(
+                "25010000000200000001c001c042010400",
+                Convert.ToHexString(customTable.AsSpan(totalsFormula.Offset + 5, 17)).ToLowerInvariant());
 
             string badPath = Path.Combine(dir, "badlabel.xlsb");
             using (var writer = new XlsbWriter(badPath))

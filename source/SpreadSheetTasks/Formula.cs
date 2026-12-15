@@ -9,9 +9,10 @@ namespace SpreadSheetTasks;
 /// </summary>
 /// <remarks>
 /// <see cref="Value"/> is the cached result readers see until Excel recalculates
-/// the workbook; without it the cell reads as empty in data-only readers.
-/// Supported by the XLSX writer today; XLSB formula encoding needs the BIFF12
-/// compiler and refuses <see cref="Formula"/> values for now.
+/// the workbook; without it the cell reads as empty in data-only readers
+/// (XLSB stores a numeric zero cache in that case, like xlspy).
+/// Supported by both the XLSX and XLSB writers; XLSB compiles the formula text
+/// to BIFF12 tokens and refuses data-table formulas.
 /// </remarks>
 public class Formula
 {
@@ -146,6 +147,9 @@ internal static class FormulaTextEncoder
                 i = SkipQuoted(text, i);
                 if (i > text.Length)
                     throw new ArgumentException($"Formula '{text}' has an unterminated quoted string.", nameof(text));
+                // SkipQuoted lands just past the closing quote; step back so the
+                // loop increment does not skip a '(' or ')' right after it.
+                i--;
                 continue;
             }
 

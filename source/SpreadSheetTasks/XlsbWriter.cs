@@ -1,5 +1,6 @@
 using System;
 using System.Buffers;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Data;
 using System.Globalization;
@@ -319,11 +320,14 @@ namespace SpreadSheetTasks
             }
         }
 
-        internal override void EnsureDefinedNamesSupported()
+        internal override void OnDefinedNameSet(DefinedName definition)
         {
-            throw new UnsupportedFeatureException(
-                "XLSB user-defined names require the BIFF12 formula compiler and are not supported yet. " +
-                "Write XLSX for them, or omit the name.");
+            GetFormulaContext().SetName(definition);
+        }
+
+        internal override void OnDefinedNameRemoved(string name, string? scope)
+        {
+            _formulaContext?.RemoveName(name, scope);
         }
 
         internal record FilterData
@@ -351,6 +355,38 @@ namespace SpreadSheetTasks
         private bool _threadedPrepared;
         private bool HasDrawings => _sheetImages.Count > 0 || _sheetCharts.Count > 0;
         private List<TableWriteState>? _activeTables;
+        private XlsbFormulaContext? _formulaContext;
+        private readonly Dictionary<int, (string Name, string[] Columns, string SheetTitle)> _tableRegistry = [];
+        private readonly record struct ArrayFormulaRange(int FirstRow, int FirstColumn, int LastRow, int LastColumn);
+        private readonly List<ArrayFormulaRange> _arrayRanges = [];
+        private readonly HashSet<int> _currentRowArrayFollowerColumns = [];
+        private Dictionary<int, CellStyle>? _currentRowStyles;
+        private string? _currentSheetTitle;
+        private int _currentAbsoluteRow;
+
+        private XlsbFormulaContext GetFormulaContext() => _formulaContext ??= new XlsbFormulaContext(
+            () => _sheetList.Select(sheet => sheet.name).ToList(),
+            GetFormulaTableCatalog);
+
+        private IReadOnlyList<XlsbTableInfo> GetFormulaTableCatalog()
+        {
+            var catalog = new SortedDictionary<int, XlsbTableInfo>();
+            foreach (var entry in _tableRegistry)
+            {
+                catalog[entry.Key] = new XlsbTableInfo(entry.Key, entry.Value.Name, entry.Value.Columns, entry.Value.SheetTitle);
+            }
+            if (_activeTables is { Count: > 0 } && _currentSheetTitle is not null)
+            {
+                foreach (TableWriteState state in _activeTables)
+                {
+                    if (state.Table.HeaderRow && state.ColumnNames is null)
+                        continue;
+                    string[] columns = state.ColumnNames ?? state.ResolveColumnNames();
+                    catalog[state.Id] = new XlsbTableInfo(state.Id, state.Table.DisplayName, columns, _currentSheetTitle);
+                }
+            }
+            return catalog.Values.ToList();
+        }
 
         private SortedSet<int> DrawingSheetIds()
         {
@@ -447,6 +483,8 @@ namespace SpreadSheetTasks
                 _sheet1Bytes[54] = 0x9C; // only first is selected
             }
             int sheetId = _sheetList[sheetCnt - 1].sheetId;
+            _currentSheetTitle = _sheetList[sheetCnt - 1].name;
+            _arrayRanges.Clear();
             if (_activeSheetOptions?.PrintSettings is { } printSettings)
             {
                 _sheetPrintSettings[sheetCnt - 1] = printSettings;
@@ -492,6 +530,7 @@ namespace SpreadSheetTasks
                     GetRowHeaderOptions(absoluteRow, out bool rowHidden, out int? rowHeightTwips, out int rowOutlineLevel, out bool rowCollapsed);
                     InitRow(absoluteRow, rowHidden, rowHeightTwips, rowOutlineLevel, rowCollapsed);
                     Dictionary<int, CellStyle>? rowStyles = GetRowStyles(rowNum, startingRow, startingColumn, _columnCount);
+                    _currentAbsoluteRow = absoluteRow;
                     WriteRow(writtenRowNum == 0 || (_areHeaders && writtenRowNum < CurrentHeaderRows), rowStyles);
                     writtenRowNum++;
 
@@ -503,10 +542,20 @@ namespace SpreadSheetTasks
                 }
                 _rowsCount = writtenRowNum - 1;
 
+                int outlineStartRow = startingRow + writtenRowNum;
+                if (_arrayRanges.Count > 0)
+                {
+                    int finalArrayRow = _arrayRanges.Max(range => range.LastRow);
+                    if (finalArrayRow >= outlineStartRow)
+                    {
+                        WriteArrayTrailingRows(outlineStartRow, finalArrayRow, startingRow, startingColumn);
+                        outlineStartRow = finalArrayRow + 1;
+                    }
+                }
+
                 if (_activeSheetOptions?.RowOutline is { } rowOutline)
                 {
-                    int nextRow = startingRow + writtenRowNum;
-                    foreach (int extraRow in rowOutline.IndicesFrom(nextRow))
+                    foreach (int extraRow in rowOutline.IndicesFrom(outlineStartRow))
                     {
                         GetRowHeaderOptions(extraRow, out bool extraHidden, out int? extraHeight, out int extraLevel, out bool extraCollapsed);
                         WriteTrailingRowHeader(extraRow, extraHidden, extraHeight, extraLevel, extraCollapsed);
@@ -611,6 +660,11 @@ namespace SpreadSheetTasks
 
                 //stream.Write(sheet1Bytes, 218, sheet1Bytes.Length - 218); // całkowity koniec
             }
+            catch
+            {
+                MarkAborted();
+                throw;
+            }
             finally
             {
                 _stream.Dispose();
@@ -621,8 +675,27 @@ namespace SpreadSheetTasks
         private void WriteRow(bool boldedStyle, Dictionary<int, CellStyle>? rowStyles)
         {
             bool wroteAnyCell = false;
+            _currentRowStyles = rowStyles;
+            _currentRowArrayFollowerColumns.Clear();
             for (int column = 0; column < _columnCount; column++)
             {
+                int absoluteColumn = column + _currentStartingColumn;
+                if (_currentRowArrayFollowerColumns.Contains(column))
+                    continue;
+                ArrayFormulaRange? activeArray = FindPriorArrayRange(_currentAbsoluteRow, absoluteColumn);
+                if (activeArray is ArrayFormulaRange priorArray)
+                {
+                    object? followerRaw = _dataColReader.GetValue(column);
+                    object? followerCache = UnwrapArrayCache(followerRaw);
+                    int followerStyle = rowStyles is not null && rowStyles.TryGetValue(column, out CellStyle? rangeStyle)
+                        ? RegisterStyle(rangeStyle)
+                        : 0;
+                    WriteArrayFollowerRecord(
+                        priorArray.FirstRow, priorArray.FirstColumn, absoluteColumn, followerStyle, followerCache);
+                    wroteAnyCell = true;
+                    continue;
+                }
+
                 CellStyle? cellStyle = null;
                 rowStyles?.TryGetValue(column, out cellStyle);
 
@@ -654,10 +727,17 @@ namespace SpreadSheetTasks
                 }
 
                 wroteAnyCell = true;
-                if (rawVal is Formula or DataTableFormula)
+                if (rawVal is DataTableFormula)
                 {
                     throw new UnsupportedFeatureException(
-                        "Writing formulas to XLSB is not supported yet (the BIFF12 formula compiler is planned); write XLSX, or pass the cached value only.");
+                        "an XLSB workbook cannot store a data-table formula; write it to XLSX");
+                }
+
+                if (rawVal is Formula directFormula)
+                {
+                    int formulaStyle = FormulaStyleXf(directFormula, cellStyle, boldedStyle);
+                    WriteFormulaCell(directFormula, column, _currentAbsoluteRow, formulaStyle);
+                    continue;
                 }
 
                 if (rawVal is Hyperlink)
@@ -792,6 +872,25 @@ namespace SpreadSheetTasks
                 
             }
 
+            int extraArrayStart = _currentStartingColumn + _columnCount;
+            int extraArrayEnd = -1;
+            foreach (ArrayFormulaRange range in _arrayRanges)
+            {
+                if (range.FirstRow < _currentAbsoluteRow && _currentAbsoluteRow <= range.LastRow
+                    && range.LastColumn >= extraArrayStart)
+                {
+                    extraArrayEnd = Math.Max(extraArrayEnd, range.LastColumn);
+                }
+            }
+            for (int absoluteColumn = extraArrayStart; absoluteColumn <= extraArrayEnd; absoluteColumn++)
+            {
+                ArrayFormulaRange? extraArray = FindPriorArrayRange(_currentAbsoluteRow, absoluteColumn);
+                if (extraArray is not ArrayFormulaRange extraRange)
+                    continue;
+                WriteArrayFollowerRecord(extraRange.FirstRow, extraRange.FirstColumn, absoluteColumn, 0, null);
+                wroteAnyCell = true;
+            }
+
             if (!wroteAnyCell)
             {
                 WriteBlank(0, boldedStyle ? XfStyleBoldHeader : 0);
@@ -869,10 +968,16 @@ namespace SpreadSheetTasks
 
         private void WriteFormattedCellXlsb(object val, int xfIndex, int column)
         {
-            if (val is Formula or DataTableFormula)
+            if (val is DataTableFormula)
             {
                 throw new UnsupportedFeatureException(
-                    "Writing formulas to XLSB is not supported yet (the BIFF12 formula compiler is planned); write XLSX, or pass the cached value only.");
+                    "an XLSB workbook cannot store a data-table formula; write it to XLSX");
+            }
+
+            if (val is Formula formattedFormula)
+            {
+                WriteFormulaCell(formattedFormula, column, _currentAbsoluteRow, xfIndex);
+                return;
             }
 
             if (val is Hyperlink)
@@ -932,6 +1037,302 @@ namespace SpreadSheetTasks
             else
             {
                 WriteString(val?.ToString() ?? "", column, bolded: false, styleOverride: xfIndex);
+            }
+        }
+
+        private int FormulaStyleXf(Formula formula, CellStyle? cellStyle, bool boldedStyle)
+        {
+            if (cellStyle is not null)
+            {
+                int numFmtOverride = formula.Value switch
+                {
+                    DateTime dateTime => dateTime.TimeOfDay == TimeSpan.Zero ? NumFmtIdDate : NumFmtIdDateTime,
+                    DateTimeOffset dateTimeOffset => dateTimeOffset.TimeOfDay == TimeSpan.Zero ? NumFmtIdDate : NumFmtIdDateTime,
+                    DateOnly => NumFmtIdDate,
+                    _ => 0,
+                };
+                return RegisterStyle(cellStyle, numFmtOverride);
+            }
+            if (formula.Value is DateTime dateValue)
+                return dateValue.TimeOfDay == TimeSpan.Zero ? XfStyleDate : XfStyleDateTime;
+            if (formula.Value is DateTimeOffset offsetValue)
+                return offsetValue.TimeOfDay == TimeSpan.Zero ? XfStyleDate : XfStyleDateTime;
+            if (formula.Value is DateOnly)
+                return XfStyleDate;
+            // xlspy's XLSB formula hook writes style 0 without a range style
+            // (the header bold xf is not applied to formula cells).
+            _ = boldedStyle;
+            return 0;
+        }
+
+        private static bool RangesOverlap(ArrayFormulaRange left, ArrayFormulaRange right)
+            => left.FirstRow <= right.LastRow && right.FirstRow <= left.LastRow
+                && left.FirstColumn <= right.LastColumn && right.FirstColumn <= left.LastColumn;
+
+        private ArrayFormulaRange? FindPriorArrayRange(int absoluteRow, int absoluteColumn)
+        {
+            foreach (ArrayFormulaRange range in _arrayRanges)
+            {
+                if (range.FirstRow < absoluteRow && absoluteRow <= range.LastRow
+                    && absoluteColumn >= range.FirstColumn && absoluteColumn <= range.LastColumn)
+                {
+                    return range;
+                }
+            }
+            return null;
+        }
+
+        private static object? UnwrapArrayCache(object? raw)
+        {
+            object? value = TableRules.UnwrapCell(raw);
+            if (value is Formula or DataTableFormula)
+                throw new ArgumentException("overlapping array formulas");
+            return value;
+        }
+
+        private void WriteFormulaCell(Formula formula, int column, int absoluteRow, int styleXf)
+        {
+            int absoluteColumn = column + _currentStartingColumn;
+            XlsbFormulaContext context = GetFormulaContext();
+            string normalized = FormulaTextEncoder.Encode(formula.Text);
+
+            if (formula.ArrayRef is { } arrayRef)
+            {
+                var bounds = A1Reference.ParseRangeBounds(arrayRef);
+                if (bounds.FirstColumn != absoluteColumn || bounds.FirstRow != absoluteRow)
+                {
+                    throw new ArgumentException(
+                        $"Array formula '{arrayRef}' must be placed in its top-left cell " +
+                        $"({UpdaterXmlUtils.ColumnToLetters(absoluteColumn)}{absoluteRow + 1}).");
+                }
+                var range = new ArrayFormulaRange(bounds.FirstRow, bounds.FirstColumn, bounds.LastRow, bounds.LastColumn);
+                foreach (ArrayFormulaRange existing in _arrayRanges)
+                {
+                    if (RangesOverlap(existing, range))
+                        throw new ArgumentException("overlapping array formulas");
+                }
+
+                byte[] group = XlsbFormulaCompiler.Compile(
+                    normalized,
+                    context,
+                    sheet: _currentSheetTitle,
+                    originColumn: bounds.FirstColumn,
+                    originRow: bounds.FirstRow);
+                byte[] anchorTokens = new byte[5];
+                anchorTokens[0] = 0x01;
+                BinaryPrimitives.WriteUInt32LittleEndian(anchorTokens.AsSpan(1, 4), (uint)absoluteRow);
+                byte[] anchorExtra = new byte[4];
+                BinaryPrimitives.WriteUInt32LittleEndian(anchorExtra, (uint)absoluteColumn);
+                byte[] anchorParsed = XlsbFormulaContext.ParsedFormula(anchorTokens, anchorExtra);
+                WriteFormulaRecord(absoluteColumn, styleXf, formula.Value, anchorParsed);
+
+                using (var payload = new MemoryStream())
+                {
+                    Span<byte> header = stackalloc byte[16];
+                    BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(0, 4), (uint)bounds.FirstRow);
+                    BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(4, 4), (uint)bounds.LastRow);
+                    BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(8, 4), (uint)bounds.FirstColumn);
+                    BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(12, 4), (uint)bounds.LastColumn);
+                    payload.Write(header);
+                    payload.WriteByte(0x01);
+                    payload.Write(group, 0, group.Length);
+                    WriteBrtRecordToRowBuffer(0x1AA, payload.ToArray());
+                }
+                _arrayRanges.Add(range);
+
+                for (int followerColumn = bounds.FirstColumn + 1; followerColumn <= bounds.LastColumn; followerColumn++)
+                {
+                    int relative = followerColumn - _currentStartingColumn;
+                    object? cache = null;
+                    int followerStyle = 0;
+                    if (relative >= 0 && _currentRowStyles is not null
+                        && _currentRowStyles.TryGetValue(relative, out CellStyle? rangeStyle))
+                    {
+                        followerStyle = RegisterStyle(rangeStyle);
+                    }
+                    if (relative >= 0 && relative < _columnCount)
+                    {
+                        cache = UnwrapArrayCache(_dataColReader.GetValue(relative));
+                    }
+                    WriteArrayFollowerRecord(
+                        bounds.FirstRow, bounds.FirstColumn, followerColumn, followerStyle, cache);
+                    if (relative >= 0)
+                        _currentRowArrayFollowerColumns.Add(relative);
+                }
+                return;
+            }
+
+            byte[] parsed = XlsbFormulaCompiler.Compile(
+                normalized,
+                context,
+                sheet: _currentSheetTitle,
+                originColumn: absoluteColumn,
+                originRow: absoluteRow);
+            WriteFormulaRecord(absoluteColumn, styleXf, formula.Value, parsed);
+        }
+
+        private void WriteArrayFollowerRecord(
+            int sourceRow,
+            int sourceColumn,
+            int targetAbsoluteColumn,
+            int style,
+            object? cache)
+        {
+            byte[] tokens = new byte[5];
+            tokens[0] = 0x01;
+            BinaryPrimitives.WriteUInt32LittleEndian(tokens.AsSpan(1, 4), (uint)sourceRow);
+            byte[] extra = new byte[4];
+            BinaryPrimitives.WriteUInt32LittleEndian(extra, (uint)sourceColumn);
+            WriteFormulaRecord(
+                targetAbsoluteColumn,
+                style,
+                cache,
+                XlsbFormulaContext.ParsedFormula(tokens, extra));
+        }
+
+        private void WriteBrtRecordToRowBuffer(uint recordId, byte[] payload)
+        {
+            WriteVarintToRowBuffer(recordId);
+            WriteVarintToRowBuffer((uint)payload.Length);
+            WriteToRowBuffer(payload);
+        }
+
+        private void WriteFormulaRecord(int absoluteColumn, int style, object? rawValue, byte[] parsed)
+        {
+            if (rawValue is null or DBNull)
+            {
+                Span<byte> zero = stackalloc byte[8];
+                BinaryPrimitives.WriteDoubleLittleEndian(zero, 0.0);
+                WriteFormulaRecordWithCache(0x0009, absoluteColumn, style, zero, parsed);
+                return;
+            }
+            if (rawValue is DateTime dateTime)
+            {
+                rawValue = dateTime.ToOADate();
+            }
+            else if (rawValue is DateTimeOffset dateTimeOffset)
+            {
+                rawValue = dateTimeOffset.DateTime.ToOADate();
+            }
+            else if (rawValue is DateOnly dateOnly)
+            {
+                rawValue = dateOnly.ToDateTime(TimeOnly.MinValue).ToOADate();
+            }
+            if (rawValue is string text)
+            {
+                ValidateCellText(text);
+                byte[] wide = XlsbFormulaContext.WideString(text);
+                WriteFormulaRecordWithCache(0x0008, absoluteColumn, style, wide, parsed);
+                return;
+            }
+            if (rawValue is bool boolean)
+            {
+                WriteFormulaRecordWithCache(0x000A, absoluteColumn, style, new byte[] { (byte)(boolean ? 1 : 0) }, parsed);
+                return;
+            }
+            if (rawValue is sbyte or byte or short or ushort or int or uint or long or ulong
+                or float or double or decimal)
+            {
+                double number = Convert.ToDouble(rawValue, CultureInfo.InvariantCulture);
+                if (!double.IsFinite(number))
+                {
+                    ThrowIfNonFinite(number);
+                    byte code = number == 0 || double.IsNaN(number) ? (byte)36 : (byte)7;
+                    WriteFormulaRecordWithCache(0x000B, absoluteColumn, style, new byte[] { code }, parsed);
+                    return;
+                }
+                Span<byte> numberBytes = stackalloc byte[8];
+                BinaryPrimitives.WriteDoubleLittleEndian(numberBytes, number);
+                WriteFormulaRecordWithCache(0x0009, absoluteColumn, style, numberBytes, parsed);
+                return;
+            }
+            throw new ArgumentException(
+                $"unsupported XLSB formula cached value '{rawValue.GetType().Name}'");
+        }
+
+        private void WriteFormulaRecordWithCache(
+            int recordId,
+            int absoluteColumn,
+            int style,
+            ReadOnlySpan<byte> cache,
+            byte[] parsed)
+        {
+            using var payload = new MemoryStream();
+            Span<byte> header = stackalloc byte[8];
+            BinaryPrimitives.WriteInt32LittleEndian(header.Slice(0, 4), absoluteColumn);
+            BinaryPrimitives.WriteInt32LittleEndian(header.Slice(4, 4), style);
+            payload.Write(header);
+            payload.Write(cache);
+            payload.WriteByte(0x01);
+            payload.WriteByte(0x00);
+            payload.Write(parsed, 0, parsed.Length);
+            WriteBrtRecordToRowBuffer((uint)recordId, payload.ToArray());
+        }
+
+        private void WriteRowHeaderWithSpan(
+            int rowNumber,
+            bool hidden,
+            int? heightTwips,
+            int outlineLevel,
+            bool collapsed,
+            uint firstColumn,
+            uint lastColumn)
+        {
+            Span<byte> buff = stackalloc byte[27];
+            buff[0] = 0; // BrtRowHdr
+            buff[1] = 25;
+            BitConverter.TryWriteBytes(buff[2..], rowNumber);
+            ushort height = (ushort)(heightTwips ?? 300);
+            BitConverter.TryWriteBytes(buff[10..], height);
+            buff[13] = BuildRowHeaderFlags(hidden, heightTwips.HasValue, outlineLevel, collapsed);
+            buff[15] = 1; // ccolspan
+            BitConverter.TryWriteBytes(buff[19..], firstColumn);
+            BitConverter.TryWriteBytes(buff[23..], lastColumn);
+            WriteToRowBuffer(buff);
+        }
+
+        private void WriteArrayTrailingRows(int firstExtraRow, int finalRow, int startingRow, int startingColumn)
+        {
+            for (int extraRow = firstExtraRow; extraRow <= finalRow; extraRow++)
+            {
+                var active = new List<ArrayFormulaRange>();
+                foreach (ArrayFormulaRange range in _arrayRanges)
+                {
+                    if (range.FirstRow <= extraRow && extraRow <= range.LastRow)
+                        active.Add(range);
+                }
+                GetRowHeaderOptions(extraRow, out bool hidden, out int? height, out int level, out bool collapsed);
+                int maxColumn = active.Count > 0 ? active.Max(range => range.LastColumn) : 0;
+                int minColumn = active.Count > 0 ? active.Min(range => range.FirstColumn) : 0;
+                uint firstColumn = (uint)Math.Min((int)_startCol, minColumn);
+                WriteRowHeaderWithSpan(
+                    extraRow, hidden, height, level, collapsed,
+                    firstColumn,
+                    active.Count > 0 ? (uint)maxColumn : 0u);
+                if (active.Count == 0)
+                    continue;
+
+                int width = Math.Max(_columnCount, maxColumn - startingColumn + 1);
+                Dictionary<int, CellStyle>? styles = GetRowStyles(extraRow - startingRow, startingRow, startingColumn, width);
+                var followers = new SortedDictionary<int, (int SourceRow, int SourceColumn)>();
+                foreach (ArrayFormulaRange range in active)
+                {
+                    for (int column = range.FirstColumn; column <= range.LastColumn; column++)
+                        followers[column] = (range.FirstRow, range.FirstColumn);
+                }
+                foreach (var follower in followers)
+                {
+                    int relative = follower.Key - startingColumn;
+                    int style = styles is not null && styles.TryGetValue(relative, out CellStyle? cellStyle)
+                        ? RegisterStyle(cellStyle)
+                        : 0;
+                    WriteArrayFollowerRecord(
+                        follower.Value.SourceRow,
+                        follower.Value.SourceColumn,
+                        follower.Key,
+                        style,
+                        null);
+                }
             }
         }
 
@@ -1194,7 +1595,8 @@ namespace SpreadSheetTasks
             {
                 string[] names = state.ResolveColumnNames();
                 var totals = state.ResolveTotalsChoices();
-                _tablesBin[state.Id] = BuildTableBin(state, names, totals);
+                _tableRegistry[state.Id] = (state.Table.DisplayName, names, _currentSheetTitle ?? string.Empty);
+                _tablesBin[state.Id] = BuildTableBin(state, names, totals, _currentSheetTitle);
             }
         }
 
@@ -1212,10 +1614,11 @@ namespace SpreadSheetTasks
             _ => 0,
         };
 
-        private static byte[] BuildTableBin(
+        private byte[] BuildTableBin(
             TableWriteState state,
             string[] names,
-            (string Function, string? Label, string? Formula)[] totals)
+            (string Function, string? Label, string? Formula)[] totals,
+            string? sheetTitle)
         {
             ExcelTable table = state.Table;
             TableBounds bounds = state.Bounds;
@@ -1265,12 +1668,6 @@ namespace SpreadSheetTasks
                 (string Function, string? Label, string? Formula) choice =
                     i < totals.Length ? totals[i] : ("none", null, null);
                 int ilta = TotalsIlta(choice.Function);
-                if (ilta == 9)
-                {
-                    throw new UnsupportedFeatureException(
-                        $"Table '{table.DisplayName}': custom totals formulas are not supported for XLSB output yet " +
-                        "(the BIFF12 formula compiler is planned); write XLSX, or use a built-in totals function.");
-                }
                 using var columnPayload = new MemoryStream();
                 using (var columnWriter = new BinaryWriter(columnPayload, Encoding.UTF8, leaveOpen: true))
                 {
@@ -1290,6 +1687,25 @@ namespace SpreadSheetTasks
                     }
                 }
                 TableRules.WriteBrtRecord(output, 0x15B, columnPayload.ToArray());
+                if (ilta == 9)
+                {
+                    if (choice.Formula is null)
+                    {
+                        throw new ArgumentException(
+                            $"table '{table.DisplayName}': the totals formula needs a formula context");
+                    }
+                    string normalized = FormulaTextEncoder.Encode(choice.Formula);
+                    byte[] parsed = XlsbFormulaCompiler.Compile(
+                        normalized,
+                        GetFormulaContext(),
+                        sheet: sheetTitle,
+                        originColumn: bounds.FirstColumn + i,
+                        originRow: bounds.LastRow);
+                    using var totalsPayload = new MemoryStream();
+                    totalsPayload.WriteByte(0x00);
+                    totalsPayload.Write(parsed, 0, parsed.Length);
+                    TableRules.WriteBrtRecord(output, 0x160, totalsPayload.ToArray());
+                }
                 TableRules.WriteBrtRecord(output, 0x15C, Array.Empty<byte>());
             }
             TableRules.WriteBrtRecord(output, 0x15A, Array.Empty<byte>());
@@ -1583,8 +1999,8 @@ namespace SpreadSheetTasks
         {
             if (StringsToFormulas && text.Length > 1 && text[0] == '=')
             {
-                throw new UnsupportedFeatureException(
-                    "Writing formulas to XLSB is not supported yet (the BIFF12 formula compiler is planned); write XLSX.");
+                WriteFormulaCell(new Formula(text), column, _currentAbsoluteRow, styleNum);
+                return true;
             }
 
             if (StringsToNumbers && TryParsePlainDecimal(text, out object number))
@@ -2436,7 +2852,7 @@ namespace SpreadSheetTasks
                 sw.Write(_workbookBinMiddle);
                 WriteDefinedNames(sw);
 
-                sw.Write(_workbookBinEnd);
+                sw.Write(_formulaContext is not null ? BuildRecalculationWorkbookEnd() : _workbookBinEnd);
             }
 
             for (int i = 0; i < _sheetList.Count; i++)
@@ -2731,8 +3147,76 @@ namespace SpreadSheetTasks
         ];
         private static readonly byte[] _magicFilterExcel2016Fix2 = [0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF];
         
+        private static byte[] BuildRecalculationWorkbookEnd()
+        {
+            byte[] end = (byte[])_workbookBinEnd.Clone();
+            // BrtCalcProp is the leading record of the template (id 0x9D, length 26):
+            // the 0x9D id takes two varint bytes and the length one, so its payload starts at 3.
+            const int payload = 3;
+            BinaryPrimitives.WriteUInt32LittleEndian(end.AsSpan(payload, 4), 0u);
+            BinaryPrimitives.WriteUInt32LittleEndian(end.AsSpan(payload + 4, 4), 1u);
+            ushort flags = BinaryPrimitives.ReadUInt16LittleEndian(end.AsSpan(payload + 24, 2));
+            BinaryPrimitives.WriteUInt16LittleEndian(end.AsSpan(payload + 24, 2), (ushort)(flags | 0x0001 | 0x0010));
+            return end;
+        }
+
+        private void RegisterFormulaContextBuiltinNames(XlsbFormulaContext context)
+        {
+            if (_autofilterIsOn && _filteredDict is { Count: > 0 } filters)
+            {
+                foreach (FilterData filter in filters)
+                {
+                    int sheetIndex = filter.SheetIndex;
+                    if (sheetIndex < 0 || sheetIndex >= _sheetList.Count)
+                        continue;
+                    string title = _sheetList[sheetIndex].name;
+                    string first = $"${UpdaterXmlUtils.ColumnToLetters(filter.StartColumn)}${filter.StartRow + 1}";
+                    string last = $"${UpdaterXmlUtils.ColumnToLetters(filter.EndColumn)}${filter.EndRow + 1}";
+                    string formula = $"{PrintSettingsWriter.QuoteSheetName(title)}!{first}:{last}";
+                    context.AddBuiltinName("_FilterDatabase", title, 0x21, formula);
+                }
+            }
+            foreach (int sheetIndex in _sheetPrintSettings.Keys.OrderBy(index => index))
+            {
+                if (sheetIndex < 0 || sheetIndex >= _sheetList.Count)
+                    continue;
+                string title = _sheetList[sheetIndex].name;
+                PrintSettings settings = _sheetPrintSettings[sheetIndex];
+                if (settings.PrintArea is not null)
+                {
+                    context.AddBuiltinName(
+                        "Print_Area",
+                        title,
+                        0x20,
+                        PrintSettingsWriter.PrintAreaName(title, settings.PrintArea));
+                }
+                if (settings.RepeatRows is not null || settings.RepeatColumns is not null)
+                {
+                    string? formula = PrintSettingsWriter.PrintTitlesName(title, settings);
+                    if (formula is not null)
+                        context.AddBuiltinName("Print_Titles", title, 0x20, formula);
+                }
+            }
+        }
+
         private void WriteDefinedNames(BinaryWriter sw)
         {
+            if (_formulaContext is not null)
+            {
+                RegisterFormulaContextBuiltinNames(_formulaContext);
+                List<byte[]> payloads = _formulaContext.BuildNamePayloads();
+                byte[] contextExternals = _formulaContext.BuildExternalsRecords();
+                if (contextExternals.Length > 0)
+                    sw.Write(contextExternals);
+                foreach (byte[] payload in payloads)
+                {
+                    using var record = new MemoryStream();
+                    TableRules.WriteBrtRecord(record, 0x27, payload);
+                    sw.Write(record.ToArray());
+                }
+                return;
+            }
+
             var names = new List<(uint Flags, int ScopeSheet, string Name, byte[] Tokens)>();
             var xtiSheets = new List<int>();
 

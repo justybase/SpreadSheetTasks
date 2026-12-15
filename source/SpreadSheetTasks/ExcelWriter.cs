@@ -185,12 +185,19 @@ namespace SpreadSheetTasks
         {
         }
 
+        internal virtual void OnDefinedNameSet(DefinedName definition)
+        {
+        }
+
+        internal virtual void OnDefinedNameRemoved(string name, string? scope)
+        {
+        }
+
         /// <summary>
         /// Adds a global or sheet-scoped defined name, replacing an existing name
         /// with the same name (ignoring case) and scope. A name scoped by
         /// <see cref="DefinedName.Scope"/> is checked against the sheet titles when
-        /// the workbook is saved. XLSX supports this; XLSB refuses until the BIFF12
-        /// formula compiler lands.
+        /// the workbook is saved. Supported by both the XLSX and XLSB writers.
         /// </summary>
         public void SetDefinedName(DefinedName definition)
         {
@@ -203,10 +210,12 @@ namespace SpreadSheetTasks
                     && string.Equals(existing.Scope, definition.Scope, StringComparison.Ordinal))
                 {
                     _definedNames[i] = definition;
+                    OnDefinedNameSet(definition);
                     return;
                 }
             }
             _definedNames.Add(definition);
+            OnDefinedNameSet(definition);
         }
 
         /// <summary>The defined names set on this writer so far, in insertion order.</summary>
@@ -227,9 +236,13 @@ namespace SpreadSheetTasks
                     && string.Equals(existing.Scope, scope, StringComparison.Ordinal))
                 {
                     _definedNames.RemoveAt(i);
+                    OnDefinedNameRemoved(name, scope);
                     return;
                 }
             }
+            // A formula may already have referenced (but not defined) this name;
+            // the XLSB writer still tombstones its placeholder slot.
+            OnDefinedNameRemoved(name, scope);
         }
 
         /// <summary>
@@ -1209,7 +1222,7 @@ namespace SpreadSheetTasks
 
         /// <summary>
         /// Input coercion, off by default: a string starting with <c>=</c> is
-        /// written as a formula instead of text. (XLSX only; XLSB refuses.)
+        /// written as a formula instead of text.
         /// </summary>
         public bool StringsToFormulas { get; set; }
 

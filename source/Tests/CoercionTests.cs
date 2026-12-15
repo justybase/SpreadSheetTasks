@@ -247,12 +247,24 @@ public class CoercionTests
     }
 
     [Fact]
-    public void XlsbStringsToFormulas_ThrowsUnsupported()
+    public void XlsbStringsToFormulas_WritesFormula()
     {
-        using var stream = new MemoryStream();
-        using var writer = new XlsbWriter(stream) { StringsToFormulas = true };
-        writer.AddSheet("Data");
-        Assert.Throws<UnsupportedFeatureException>(() =>
-            writer.WriteSheet(new object?[][] { ["=A1*2"] }, headers: false));
+        string dir = NewTempDir();
+        try
+        {
+            string path = Path.Combine(dir, "strings-formulas.xlsb");
+            using (var writer = new XlsbWriter(path) { StringsToFormulas = true })
+            {
+                writer.AddSheet("Data");
+                writer.WriteSheet(new object?[][] { [2, "=A1*2"] }, headers: false);
+            }
+
+            // A formula string becomes a BrtFmlaNumber with a zero cache,
+            // because the string carries no cached value.
+            var rows = ReadAll(path);
+            Assert.Equal(2L, rows[0][0]);
+            Assert.Equal(0L, rows[0][1]);
+        }
+        finally { Directory.Delete(dir, recursive: true); }
     }
 }
