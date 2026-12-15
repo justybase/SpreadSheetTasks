@@ -8,6 +8,16 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Classic cell comments in both writers: `Comment` (text, author, display
+  width/height in pixels) through `SheetOptions.Comments`, keyed by
+  single-cell A1 references with the same normalization, duplicate,
+  merged-cell and input validation as xlspy. XLSX and XLSB write
+  `xl/comments/commentN.xml`/`.bin` and VML note shapes
+  (`commentsDrawingN.vml`), with relationships after tables/hyperlinks/
+  drawing and `<legacyDrawing>`/`BrtLegacyDrawing` before table parts. The
+  XLSB comment binary (including deterministic per-part/cell UUIDs) matches
+  xlspy byte-for-byte. Verified with xlspy's reader in both formats, openpyxl
+  for XLSX, and Excel COM (note texts, authors and VML dimensions).
 - Worksheet and workbook protection in both writers: `SheetProtection`
   (`enabled`, `selectLockedCells`, `selectUnlockedCells`, `password`,
   `hashedPassword`) through `SheetOptions.SheetProtection`, and

@@ -341,6 +341,7 @@ namespace SpreadSheetTasks
         internal readonly MediaParts _mediaParts = new();
         private readonly Dictionary<int, List<Image>> _sheetImages = [];
         private readonly Dictionary<int, List<string>> _sheetImageMedia = [];
+        private readonly Dictionary<int, List<SheetComment>> _sheetComments = [];
         private bool HasDrawings => _sheetImages.Count > 0;
         private List<TableWriteState>? _activeTables;
 
@@ -424,6 +425,7 @@ namespace SpreadSheetTasks
             }
             BeginSheetTables(sheetId);
             BeginSheetImages(sheetId);
+            BeginSheetComments(sheetId);
             var newEntry = _excelArchiveFile.CreateEntry(_sheetList[sheetCnt - 1].pathInArchive);
             _stream = new BufferedStream(newEntry.Open(), 65_536);
             try
@@ -540,6 +542,14 @@ namespace SpreadSheetTasks
                     int tableCount = _sheetTables.TryGetValue(sheetId, out var drawingTableEntries) ? drawingTableEntries.Count : 0;
                     string drawingRel = $"rId{2 + tableCount}";
                     TableRules.WriteBrtRecord(_stream, 0x226, TableRules.NullableWideString(drawingRel));
+                }
+                if (_sheetComments.TryGetValue(sheetId, out List<SheetComment>? sheetCommentEntries) && sheetCommentEntries.Count > 0)
+                {
+                    int tableCount = _sheetTables.TryGetValue(sheetId, out var commentTableEntries) ? commentTableEntries.Count : 0;
+                    bool hasDrawing = _sheetImages.TryGetValue(sheetId, out List<Image>? commentImages) && commentImages.Count > 0;
+                    string vmlRel = $"rId{3 + tableCount + (hasDrawing ? 1 : 0)}";
+                    byte[] legacyDrawing = CommentParts.BuildXlsbLegacyDrawingRecord(vmlRel);
+                    _stream.Write(legacyDrawing, 0, legacyDrawing.Length);
                 }
                 if (_sheetTables.TryGetValue(sheetId, out var sheetTables) && sheetTables.Count > 0)
                 {
@@ -947,6 +957,22 @@ namespace SpreadSheetTasks
             }
         }
 
+        private void WriteCommentParts()
+        {
+            foreach (int sheetId in _sheetComments.Keys.OrderBy(id => id))
+            {
+                byte[] commentsBin = CommentParts.BuildXlsbCommentsBin(sheetId, _sheetComments[sheetId]);
+                var commentsEntry = _excelArchiveFile.CreateEntry($"xl/comments/comment{sheetId}.bin");
+                using (var commentsStream = commentsEntry.Open())
+                {
+                    commentsStream.Write(commentsBin, 0, commentsBin.Length);
+                }
+                var vmlEntry = _excelArchiveFile.CreateEntry($"xl/drawings/commentsDrawing{sheetId}.vml");
+                using var vmlWriter = new StreamWriter(vmlEntry.Open(), new UTF8Encoding(false));
+                vmlWriter.Write(CommentParts.BuildVmlXml(_sheetComments[sheetId]));
+            }
+        }
+
         private void BeginSheetImages(int sheetId)
         {
             Image[] images = _activeSheetOptions?.Images ?? [];
@@ -961,6 +987,16 @@ namespace SpreadSheetTasks
                 names.Add(_mediaParts.Name(image));
             }
             _sheetImageMedia[sheetId] = names;
+        }
+
+        private void BeginSheetComments(int sheetId)
+        {
+            SheetComment[] comments = _activeSheetOptions?.Comments ?? [];
+            if (comments.Length == 0)
+            {
+                return;
+            }
+            _sheetComments[sheetId] = new List<SheetComment>(comments);
         }
 
         private void BeginSheetTables(int sheetId)
@@ -2192,6 +2228,7 @@ namespace SpreadSheetTasks
                 tableStream.Write(tableBin, 0, tableBin.Length);
             }
             WriteDrawingParts();
+            WriteCommentParts();
             var newEntry = _excelArchiveFile.CreateEntry(@"xl/styles.bin");
             using (var str = newEntry.Open())
             {
@@ -2275,6 +2312,10 @@ namespace SpreadSheetTasks
                 sw.Write(@"<Default Extension=""rels"" ContentType=""application/vnd.openxmlformats-package.relationships+xml""/>");
                 sw.Write(@"<Default Extension=""xml"" ContentType=""application/xml""/>");
                 sw.Write(_mediaParts.ContentTypeDefaults());
+                if (_sheetComments.Count > 0)
+                {
+                    sw.Write(@"<Default Extension=""vml"" ContentType=""application/vnd.openxmlformats-officedocument.vmlDrawing""/>");
+                }
 
                 for (int i = 0; i < _sheetList.Count; i++)
                 {
@@ -2297,6 +2338,10 @@ namespace SpreadSheetTasks
                 foreach (int sheetId in _sheetImages.Keys.OrderBy(id => id))
                 {
                     sw.Write($@"<Override PartName=""/xl/drawings/drawing{sheetId}.xml"" ContentType=""application/vnd.openxmlformats-officedocument.drawing+xml""/>");
+                }
+                foreach (int sheetId in _sheetComments.Keys.OrderBy(id => id))
+                {
+                    sw.Write($@"<Override PartName=""/xl/comments/comment{sheetId}.bin"" ContentType=""application/vnd.ms-excel.comments""/>");
                 }
 
                 if (HasDocumentProperties)
@@ -2447,6 +2492,14 @@ namespace SpreadSheetTasks
                 {
                     int tableCount = _sheetTables.TryGetValue(sheetId, out var relTables) ? relTables.Count : 0;
                     sw.Write($@"<Relationship Id=""rId{2 + tableCount}"" Type=""http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing"" Target=""../drawings/drawing{sheetId}.xml""/>");
+                }
+                if (_sheetComments.TryGetValue(sheetId, out List<SheetComment>? relComments) && relComments.Count > 0)
+                {
+                    int tableCount = _sheetTables.TryGetValue(sheetId, out var relTables) ? relTables.Count : 0;
+                    bool hasDrawing = _sheetImages.TryGetValue(sheetId, out List<Image>? drawingImages) && drawingImages.Count > 0;
+                    int index = 2 + tableCount + (hasDrawing ? 1 : 0);
+                    sw.Write($@"<Relationship Id=""rId{index}"" Type=""http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments"" Target=""../comments/comment{sheetId}.bin""/>");
+                    sw.Write($@"<Relationship Id=""rId{index + 1}"" Type=""http://schemas.openxmlformats.org/officeDocument/2006/relationships/vmlDrawing"" Target=""../drawings/commentsDrawing{sheetId}.vml""/>");
                 }
                 sw.Write(@"</Relationships>");
             }

@@ -17,6 +17,7 @@
    - [Print settings](#print-settings)
    - [Images](#images)
    - [Defined names and protection](#defined-names-and-protection)
+   - [Comments](#comments)
    - [Formulas](#formulas)
    - [Rich text](#rich-text)
    - [Multi-sheet write](#multi-sheet-write)
@@ -556,6 +557,40 @@ passed as `hashedPassword`). `selectLockedCells`/`selectUnlockedCells` mean
 User-defined names are XLSX-only for now: `XlsbWriter.SetDefinedName` throws
 `UnsupportedFeatureException` until the BIFF12 formula compiler lands
 (built-in filter/print names keep working in XLSB).
+
+### Comments
+
+Classic cell notes are written by both `XlsxWriter` and `XlsbWriter` through
+`SheetOptions.Comments`, a mapping from single-cell A1 addresses to `Comment`
+values. Width and height are the note's VML display size in pixels at 96 DPI
+(default 144 x 79).
+
+```csharp
+using SpreadSheetTasks;
+
+using var writer = new XlsxWriter("notes.xlsx"); // works the same with XlsbWriter
+writer.AddSheet("Data");
+writer.WriteSheet(
+    new object?[][] { ["Amount"], [1200] },
+    new SheetOptions
+    {
+        Comments = new Dictionary<string, Comment>
+        {
+            ["A2"] = new Comment("Confirm this amount", "Jan", 240, 100),
+            ["C8"] = new Comment("Empty cell notes are allowed too", "Ola"),
+        },
+    });
+```
+
+References are normalized (`a1` and `$A$1` are duplicates and rejected);
+comments on merged cells must be anchored at the merge's top-left cell.
+Text is limited to Excel's 32 767 UTF-16 code units and supports newlines,
+Polish/Unicode characters and literal `_xHHHH_` sequences (escaped so Excel
+shows them literally). XLSX writes `xl/comments/commentN.xml` plus
+`xl/drawings/commentsDrawingN.vml`; XLSB writes `xl/comments/commentN.bin`
+plus the same VML, linked from the sheet with `BrtLegacyDrawing`. Only
+sheets with comments get these parts; relationships follow tables, hyperlinks
+and drawing relationships.
 
 ### Formulas
 

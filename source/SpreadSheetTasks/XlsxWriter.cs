@@ -24,6 +24,7 @@ namespace SpreadSheetTasks
         internal readonly MediaParts _mediaParts = new();
         private readonly Dictionary<int, List<Image>> _sheetImages = [];
         private readonly Dictionary<int, List<string>> _sheetImageMedia = [];
+        private readonly Dictionary<int, List<SheetComment>> _sheetComments = [];
         private bool HasDrawings => _sheetImages.Count > 0;
         private List<TableWriteState>? _activeTables;
         private int? _hyperlinkStyleXf;
@@ -833,6 +834,23 @@ namespace SpreadSheetTasks
             _sheetImageMedia[sheetCnt] = names;
         }
 
+        private void BeginSheetComments()
+        {
+            SheetComment[] comments = _activeSheetOptions?.Comments ?? [];
+            if (comments.Length == 0)
+            {
+                return;
+            }
+            _sheetComments[sheetCnt] = new List<SheetComment>(comments);
+        }
+
+        private int ExternalHyperlinkCount(int sheetIndex)
+        {
+            return _sheetHyperlinks.TryGetValue(sheetIndex, out var links)
+                ? links.Count(entry => !entry.Link.IsInternal)
+                : 0;
+        }
+
         private string BuildDrawingElementXml()
         {
             if (!_sheetImages.TryGetValue(sheetCnt, out List<Image>? images) || images.Count == 0)
@@ -840,11 +858,20 @@ namespace SpreadSheetTasks
                 return string.Empty;
             }
             int tableCount = _sheetTableIds.TryGetValue(sheetCnt, out List<int>? tableIds) ? tableIds.Count : 0;
-            int linkCount = _sheetHyperlinks.TryGetValue(sheetCnt, out var links)
-                ? links.Count(entry => !entry.Link.IsInternal)
-                : 0;
-            int relationId = tableCount + linkCount + 1;
+            int relationId = tableCount + ExternalHyperlinkCount(sheetCnt) + 1;
             return $"<drawing r:id=\"rId{relationId.ToString(CultureInfo.InvariantCulture)}\"/>";
+        }
+
+        private string BuildLegacyDrawingElementXml()
+        {
+            if (!_sheetComments.TryGetValue(sheetCnt, out List<SheetComment>? comments) || comments.Count == 0)
+            {
+                return string.Empty;
+            }
+            int tableCount = _sheetTableIds.TryGetValue(sheetCnt, out List<int>? tableIds) ? tableIds.Count : 0;
+            bool hasDrawing = _sheetImages.TryGetValue(sheetCnt, out List<Image>? images) && images.Count > 0;
+            int relationId = tableCount + ExternalHyperlinkCount(sheetCnt) + (hasDrawing ? 1 : 0) + 2;
+            return $"<legacyDrawing r:id=\"rId{relationId.ToString(CultureInfo.InvariantCulture)}\"/>";
         }
         private int WriteSheet(StreamWriter sheetWritter, int startingRow, int startingColumn, bool doAutofilter = false)
         {
@@ -867,6 +894,7 @@ namespace SpreadSheetTasks
             _newTypes = new TypeCode[ColumnCount];
             BeginSheetTables();
             BeginSheetImages();
+            BeginSheetComments();
 
             if (_inMemoryMode)
             {
@@ -1068,6 +1096,7 @@ namespace SpreadSheetTasks
             }
             sheetWritter.Write(PrintSettingsWriter.BuildXlsxSheetTailXml(_activeSheetOptions?.PrintSettings));
             sheetWritter.Write(BuildDrawingElementXml());
+            sheetWritter.Write(BuildLegacyDrawingElementXml());
             sheetWritter.Write(BuildTablePartsXml());
             sheetWritter.Write("</worksheet>");
             _activeTables = null;
@@ -1769,6 +1798,8 @@ namespace SpreadSheetTasks
                 sheetIndexes.Add(sheetIndex);
             foreach (int sheetIndex in _sheetImages.Keys)
                 sheetIndexes.Add(sheetIndex);
+            foreach (int sheetIndex in _sheetComments.Keys)
+                sheetIndexes.Add(sheetIndex);
             foreach (int sheetIndex in sheetIndexes)
             {
                 List<int>? tableIds = _sheetTableIds.TryGetValue(sheetIndex, out var ids) ? ids : null;
@@ -1780,7 +1811,8 @@ namespace SpreadSheetTasks
                 bool hasTables = tableIds is { Count: > 0 };
                 bool hasLinks = external is { Count: > 0 };
                 bool hasDrawing = _sheetImages.TryGetValue(sheetIndex, out List<Image>? images) && images.Count > 0;
-                if (!hasTables && !hasLinks && !hasDrawing)
+                bool hasComments = _sheetComments.TryGetValue(sheetIndex, out List<SheetComment>? sheetComments) && sheetComments.Count > 0;
+                if (!hasTables && !hasLinks && !hasDrawing && !hasComments)
                     continue;
                 string archiveName = _sheetList[sheetIndex].nameInArchive;
                 var entry = _excelArchiveFile.CreateEntry($"xl/worksheets/_rels/{archiveName}.xml.rels");
@@ -1807,6 +1839,13 @@ namespace SpreadSheetTasks
                 {
                     relId++;
                     writer.Write($"<Relationship Id=\"rId{relId}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing\" Target=\"../drawings/drawing{sheetIndex + 1}.xml\"/>");
+                }
+                if (hasComments)
+                {
+                    relId++;
+                    writer.Write($"<Relationship Id=\"rId{relId}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments\" Target=\"../comments/comment{sheetIndex + 1}.xml\"/>");
+                    relId++;
+                    writer.Write($"<Relationship Id=\"rId{relId}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/vmlDrawing\" Target=\"../drawings/commentsDrawing{sheetIndex + 1}.vml\"/>");
                 }
                 writer.Write("</Relationships>");
             }
@@ -1841,6 +1880,10 @@ namespace SpreadSheetTasks
                 writer.Write("<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>");
                 writer.Write("<Default Extension=\"xml\" ContentType=\"application/xml\"/>");
                 writer.Write(_mediaParts.ContentTypeDefaults());
+                if (_sheetComments.Count > 0)
+                {
+                    writer.Write("<Default Extension=\"vml\" ContentType=\"application/vnd.openxmlformats-officedocument.vmlDrawing\"/>");
+                }
                 if (HasDocumentProperties)
                 {
                     writer.Write("<Override PartName=\"/docProps/app.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.extended-properties+xml\"/>");
@@ -1868,6 +1911,10 @@ namespace SpreadSheetTasks
                 foreach (int sheetIndex in _sheetImages.Keys.OrderBy(index => index))
                 {
                     writer.Write($"<Override PartName=\"/xl/drawings/drawing{sheetIndex + 1}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.drawing+xml\"/>");
+                }
+                foreach (int sheetIndex in _sheetComments.Keys.OrderBy(index => index))
+                {
+                    writer.Write($"<Override PartName=\"/xl/comments/comment{sheetIndex + 1}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml\"/>");
                 }
                 if (HasDrawings)
                 {
@@ -2210,6 +2257,19 @@ namespace SpreadSheetTasks
                 var drawingRelsEntry = _excelArchiveFile.CreateEntry($"xl/drawings/_rels/drawing{drawingNumber}.xml.rels");
                 using var drawingRelsWriter = new StreamWriter(drawingRelsEntry.Open(), new UTF8Encoding(false));
                 drawingRelsWriter.Write(DrawingParts.BuildDrawingRelsXml(_sheetImageMedia[sheetIndex]));
+            }
+
+            foreach (int sheetIndex in _sheetComments.Keys.OrderBy(index => index))
+            {
+                int sheetNumber = sheetIndex + 1;
+                var commentsEntry = _excelArchiveFile.CreateEntry($"xl/comments/comment{sheetNumber}.xml");
+                using (var commentsWriter = new StreamWriter(commentsEntry.Open(), new UTF8Encoding(false)))
+                {
+                    commentsWriter.Write(CommentParts.BuildCommentsXml(_sheetComments[sheetIndex]));
+                }
+                var vmlEntry = _excelArchiveFile.CreateEntry($"xl/drawings/commentsDrawing{sheetNumber}.vml");
+                using var vmlWriter = new StreamWriter(vmlEntry.Open(), new UTF8Encoding(false));
+                vmlWriter.Write(CommentParts.BuildVmlXml(_sheetComments[sheetIndex]));
             }
 
             foreach (var (mediaName, mediaData) in _mediaParts.Parts)

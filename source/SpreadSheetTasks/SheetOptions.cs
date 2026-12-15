@@ -120,6 +120,14 @@ public sealed class SheetOptions
     public IReadOnlyList<Image>? Images { get; init; }
 
     /// <summary>
+    /// Classic cell notes keyed by single-cell A1 references (for example
+    /// <c>"A2"</c>). Each comment carries its text, author and VML display size;
+    /// supported by both writers. Comments on merged cells must use the
+    /// top-left cell.
+    /// </summary>
+    public IReadOnlyDictionary<string, Comment>? Comments { get; init; }
+
+    /// <summary>
     /// Print layout (page margins, paper/orientation, fit-to-page or scale,
     /// header/footer, print area, repeating titles and manual page breaks).
     /// Supported by both writers; print area and titles become built-in
@@ -150,6 +158,7 @@ internal sealed class ResolvedSheetOptions
     public required DataValidation[] DataValidations { get; init; }
     public required ConditionalFormatRule[] ConditionalFormats { get; init; }
     public required Image[] Images { get; init; }
+    public required SheetComment[] Comments { get; init; }
     public PrintSettings? PrintSettings { get; init; }
     public SheetProtection? SheetProtection { get; init; }
     public (int XSplit, int YSplit, string TopLeftCell, string ActivePane)? Freeze { get; init; }
@@ -344,6 +353,44 @@ internal sealed class ResolvedSheetOptions
             }
         }
 
+        SheetComment[] comments = [];
+        if (options.Comments is not null)
+        {
+            var mergedBounds = new (int FirstRow, int FirstColumn, int LastRow, int LastColumn)[merges.Length];
+            for (int i = 0; i < merges.Length; i++)
+            {
+                mergedBounds[i] = A1Reference.ParseRangeBounds(merges[i]);
+            }
+            var seenReferences = new HashSet<string>(StringComparer.Ordinal);
+            var commentList = new List<SheetComment>(options.Comments.Count);
+            foreach (var pair in options.Comments)
+            {
+                if (pair.Value is null)
+                {
+                    throw new ArgumentException("comment values must be Comment objects.", nameof(options.Comments));
+                }
+                string reference = CommentParts.NormalizeReference(pair.Key);
+                if (!seenReferences.Add(reference))
+                {
+                    throw new ArgumentException($"duplicate comment reference: {reference}", nameof(options.Comments));
+                }
+                var bounds = A1Reference.ParseRangeBounds(reference);
+                foreach (var merged in mergedBounds)
+                {
+                    bool inside = bounds.FirstRow >= merged.FirstRow && bounds.FirstRow <= merged.LastRow
+                        && bounds.FirstColumn >= merged.FirstColumn && bounds.FirstColumn <= merged.LastColumn;
+                    if (inside && (bounds.FirstRow != merged.FirstRow || bounds.FirstColumn != merged.FirstColumn))
+                    {
+                        throw new ArgumentException(
+                            "comments on merged cells must use the top-left cell",
+                            nameof(options.Comments));
+                    }
+                }
+                commentList.Add(new SheetComment(reference, pair.Value));
+            }
+            comments = commentList.ToArray();
+        }
+
         return new ResolvedSheetOptions
         {
             Source = options,
@@ -358,6 +405,7 @@ internal sealed class ResolvedSheetOptions
             DataValidations = dataValidations,
             ConditionalFormats = conditionalFormats,
             Images = images,
+            Comments = comments,
             PrintSettings = options.PrintSettings,
             SheetProtection = options.SheetProtection,
             Freeze = freeze,
