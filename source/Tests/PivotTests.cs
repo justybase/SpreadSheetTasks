@@ -39,7 +39,7 @@ public class PivotTests
         Assert.Throws<ArgumentException>(() => new PivotValue("Sales", "median"));
         Assert.Throws<ArgumentException>(() => new PivotValue(""));
         Assert.Throws<ArgumentException>(() => new PivotTable(
-            SalesTable(), new[] { "Region", "Quarter" }, new[] { new PivotValue("Sales") }));
+            SalesTable(), Array.Empty<string>(), new[] { new PivotValue("Sales") }));
         Assert.Throws<ArgumentException>(() => new PivotTable(
             SalesTable(), "Region", new[] { new PivotValue("Sales") }, columns: "Region"));
         Assert.Throws<ArgumentException>(() => new PivotTable(
