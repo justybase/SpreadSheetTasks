@@ -8,6 +8,16 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Threaded-comment editing in both updaters (`GetThreadedComments` /
+  `SetThreadedComments`): per-cell conversation patches (null removes) over
+  the shared XML threaded/person parts, with untouched messages preserved
+  byte-for-byte, the workbook people part rebuilt from every sheet (dropped
+  when no conversations remain), classic companion notes written through
+  each format's notes machinery, and classic-vs-threaded cell conflicts
+  refused in both directions. Threaded, persons, companion and VML parts
+  are byte-identical to xlspy in both formats (one deliberate divergence:
+  xlspy's XLSX setter loses the `<legacyDrawing>` sheet update, ours writes
+  it); Excel COM confirms the conversations, authors and replies.
 - Sheet-feature setters in both updaters: `SetMergedCells` (whole-list
   replace, overlap refused, empty clears), `SetDataValidations` (whole-list
   replace; XLSB operands compile through the BIFF12 context seeded from the

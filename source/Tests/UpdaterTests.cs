@@ -908,6 +908,186 @@ public class UpdaterTests
     }
 
     [Fact]
+    public void XlsxUpdater_ThreadedComments_CreateReplaceRemove()
+    {
+        string source = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsx");
+        string output = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsx");
+        string output2 = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsx");
+        string output3 = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsx");
+        try
+        {
+            using (var writer = new XlsxWriter(source))
+            {
+                writer.AddSheet("Data");
+                writer.WriteSheet(new object?[][] { [10, 20], [5, null] }, headers: false);
+                writer.AddSheet("Lists");
+                writer.WriteSheet(new object?[][] { ["one"], ["two"] }, headers: false);
+            }
+
+            var thread = new ThreadedComment(
+                "hello thread", "Jan", created: new DateTime(2024, 1, 2, 3, 4, 5), resolved: true);
+            thread.Reply("reply text", "Bob", created: new DateTime(2024, 1, 3, 4, 5, 6));
+            using (var updater = new XlsxUpdater(source))
+            {
+                updater.SetThreadedComments("Data", new Dictionary<string, ThreadedComment?>
+                {
+                    ["A1"] = thread,
+                    ["B2"] = new ThreadedComment("second thread", "Bob"),
+                });
+                var guard = Assert.Throws<ArgumentException>(() => updater.SetComments("Data",
+                    new Dictionary<string, Comment?> { ["A1"] = new Comment("classic", "Jan") }));
+                Assert.Contains("cannot replace a threaded comment", guard.Message);
+                updater.Save(output);
+            }
+
+            using (var updater = new XlsxUpdater(output))
+            {
+                var threads = updater.GetThreadedComments("Data");
+                Assert.Equal(2, threads.Count);
+                ThreadedComment first = threads["A1"];
+                Assert.Equal("hello thread", first.Text);
+                Assert.Equal("Jan", first.Author);
+                Assert.True(first.Resolved);
+                Assert.False(string.IsNullOrWhiteSpace(first.Id));
+                Assert.Single(first.Replies);
+                Assert.Equal("reply text", first.Replies[0].Text);
+                Assert.Equal("Bob", first.Replies[0].Author);
+                Assert.Equal(first.Id, first.Replies[0].ParentId);
+                Assert.Equal("second thread", threads["B2"].Text);
+                Assert.Empty(updater.GetComments("Data"));
+
+                updater.SetThreadedComments("Data", new Dictionary<string, ThreadedComment?>
+                {
+                    ["B2"] = null,
+                    ["A1"] = new ThreadedComment("changed thread", "Jan"),
+                });
+                updater.Save(output2);
+            }
+
+            string persons = System.Text.Encoding.UTF8.GetString(ReadPart(output2, "xl/persons/person.xml"));
+            Assert.Contains("Jan", persons);
+            Assert.DoesNotContain("Bob", persons);
+
+            using (var updater = new XlsxUpdater(output2))
+            {
+                var threads = updater.GetThreadedComments("Data");
+                Assert.Single(threads);
+                Assert.Equal("changed thread", threads["A1"].Text);
+                Assert.Empty(updater.GetComments("Data"));
+
+                updater.SetThreadedComments("Data",
+                    new Dictionary<string, ThreadedComment?> { ["A1"] = null });
+                updater.Save(output3);
+            }
+
+            using var archive = ZipFile.OpenRead(output3);
+            Assert.DoesNotContain(archive.Entries, entry => entry.FullName.Contains("threadedComments"));
+            Assert.DoesNotContain(archive.Entries, entry => entry.FullName.Contains("persons/"));
+            Assert.DoesNotContain(archive.Entries, entry => entry.FullName.Contains("comments/"));
+            using (var updater = new XlsxUpdater(output3))
+            {
+                Assert.Empty(updater.GetThreadedComments("Data"));
+                Assert.Empty(updater.GetComments("Data"));
+            }
+            string sheetXml = System.Text.Encoding.UTF8.GetString(ReadPart(output3, "xl/worksheets/sheet1.xml"));
+            Assert.DoesNotContain("<legacyDrawing", sheetXml);
+        }
+        finally
+        {
+            DeleteIfExists(source);
+            DeleteIfExists(output);
+            DeleteIfExists(output2);
+            DeleteIfExists(output3);
+        }
+    }
+
+    [Fact]
+    public void XlsbUpdater_ThreadedComments_CreateReplaceRemove()
+    {
+        string source = CreateXlsbBaseWithRate();
+        string output = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsb");
+        string output2 = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsb");
+        string output3 = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsb");
+        try
+        {
+            var thread = new ThreadedComment(
+                "hello thread", "Jan", created: new DateTime(2024, 1, 2, 3, 4, 5), resolved: true);
+            thread.Reply("reply text", "Bob", created: new DateTime(2024, 1, 3, 4, 5, 6));
+            using (var updater = new XlsbUpdater(source))
+            {
+                updater.SetThreadedComments("Data", new Dictionary<string, ThreadedComment?>
+                {
+                    ["A1"] = thread,
+                    ["B2"] = new ThreadedComment("second thread", "Bob"),
+                });
+                var guard = Assert.Throws<ArgumentException>(() => updater.SetComments("Data",
+                    new Dictionary<string, Comment?> { ["A1"] = new Comment("classic", "Jan") }));
+                Assert.Contains("cannot replace a threaded comment", guard.Message);
+                updater.Save(output);
+            }
+
+            _ = ReadPart(output, "xl/threadedComments/threadedComment1.xml");
+            _ = ReadPart(output, "xl/persons/person.xml");
+            _ = ReadPart(output, "xl/comments/comment1.bin");
+
+            using (var updater = new XlsbUpdater(output))
+            {
+                var threads = updater.GetThreadedComments("Data");
+                Assert.Equal(2, threads.Count);
+                ThreadedComment first = threads["A1"];
+                Assert.Equal("hello thread", first.Text);
+                Assert.Equal("Jan", first.Author);
+                Assert.True(first.Resolved);
+                Assert.Equal(new DateTime(2024, 1, 2, 3, 4, 5), first.Created);
+                Assert.Single(first.Replies);
+                Assert.Equal("reply text", first.Replies[0].Text);
+                Assert.Equal(first.Id, first.Replies[0].ParentId);
+                Assert.Empty(updater.GetComments("Data"));
+
+                updater.SetThreadedComments("Data", new Dictionary<string, ThreadedComment?>
+                {
+                    ["B2"] = null,
+                    ["A1"] = new ThreadedComment("changed thread", "Jan"),
+                });
+                updater.Save(output2);
+            }
+
+            string persons = System.Text.Encoding.UTF8.GetString(ReadPart(output2, "xl/persons/person.xml"));
+            Assert.Contains("Jan", persons);
+            Assert.DoesNotContain("Bob", persons);
+
+            using (var updater = new XlsbUpdater(output2))
+            {
+                var threads = updater.GetThreadedComments("Data");
+                Assert.Single(threads);
+                Assert.Equal("changed thread", threads["A1"].Text);
+
+                updater.SetThreadedComments("Data",
+                    new Dictionary<string, ThreadedComment?> { ["A1"] = null });
+                updater.Save(output3);
+            }
+
+            using var archive = ZipFile.OpenRead(output3);
+            Assert.DoesNotContain(archive.Entries, entry => entry.FullName.Contains("threadedComments"));
+            Assert.DoesNotContain(archive.Entries, entry => entry.FullName.Contains("persons/"));
+            Assert.DoesNotContain(archive.Entries, entry => entry.FullName.Contains("comments/"));
+            Assert.Equal(0, CountBiffRecords(output3, "xl/worksheets/sheet1.bin", 0x227));
+            using (var updater = new XlsbUpdater(output3))
+            {
+                Assert.Empty(updater.GetThreadedComments("Data"));
+                Assert.Empty(updater.GetComments("Data"));
+            }
+        }
+        finally
+        {
+            DeleteIfExists(source);
+            DeleteIfExists(output);
+            DeleteIfExists(output2);
+            DeleteIfExists(output3);
+        }
+    }
+
+    [Fact]
     public void XlsbUpdater_FormulaFailures_AreAtomicAndUpdaterStaysUsable()
     {
         string source = CreateXlsbBaseWithRate();

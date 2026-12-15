@@ -472,7 +472,7 @@ namespace SpreadSheetTasks
             return document.Descendants().Any(element => element.Name.LocalName == "shape");
         }
 
-        private static XElement? ParseFragmentElement(string sourceXml, string fragment)
+        internal static XElement? ParseFragmentElement(string sourceXml, string fragment)
         {
             Match rootMatch = Regex.Match(sourceXml, "<(?![?!])[^>]+>", RegexOptions.CultureInvariant);
             string declarations = string.Empty;

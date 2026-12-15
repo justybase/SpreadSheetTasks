@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
+using System.Xml.Linq;
 
 namespace SpreadSheetTasks
 {
@@ -83,6 +84,12 @@ namespace SpreadSheetTasks
 
         /// <summary>Replies to this conversation, in insertion order.</summary>
         public List<ThreadedComment> Replies { get; } = [];
+
+        /// <summary>
+        /// The workbook person this message was read with (updaters only), so
+        /// a round trip keeps the original person id instead of deriving one.
+        /// </summary>
+        internal ThreadedPerson? Person { get; set; }
 
         /// <summary>The first message followed by its replies.</summary>
         public IReadOnlyList<ThreadedComment> Messages
@@ -312,6 +319,498 @@ namespace SpreadSheetTasks
         {
             string author = comment.Author;
             return author.StartsWith("tc={", StringComparison.Ordinal) && author.EndsWith('}');
+        }
+
+        /// <summary>
+        /// Canonicalizes updater threaded-comment changes (null removes a
+        /// conversation), refusing duplicates after canonicalization and
+        /// conversations on merged cells other than their top-left cell.
+        /// </summary>
+        internal static Dictionary<string, ThreadedComment?> NormalizeThreadedChanges(
+            IReadOnlyDictionary<string, ThreadedComment?> comments,
+            IReadOnlyList<(int FirstRow, int LastRow, int FirstColumn, int LastColumn)> merges)
+        {
+            ArgumentNullException.ThrowIfNull(comments);
+            var result = new Dictionary<string, ThreadedComment?>(StringComparer.Ordinal);
+            foreach (var (key, thread) in comments)
+            {
+                string reference = CommentParts.NormalizeReference(key);
+                if (!result.TryAdd(reference, thread))
+                    throw new ArgumentException($"duplicate threaded comment reference: {reference}");
+                if (thread is not null)
+                {
+                    var bounds = A1Reference.ParseRangeBounds(reference);
+                    foreach (var merge in merges)
+                    {
+                        bool inside = bounds.FirstRow >= merge.FirstRow && bounds.FirstRow <= merge.LastRow
+                            && bounds.FirstColumn >= merge.FirstColumn && bounds.FirstColumn <= merge.LastColumn;
+                        if (inside && (bounds.FirstRow != merge.FirstRow || bounds.FirstColumn != merge.FirstColumn))
+                            throw new ArgumentException("threaded comments on merged cells must use the top-left cell");
+                    }
+                }
+            }
+            return result;
+        }
+
+        internal static Dictionary<string, ThreadedPerson> ReadPersons(byte[] bytes)
+        {
+            using var stream = new MemoryStream(bytes, writable: false);
+            XDocument document = XDocument.Load(stream);
+            XElement root = document.Root!;
+            XNamespace ns = root.Name.Namespace;
+            var people = new Dictionary<string, ThreadedPerson>(StringComparer.Ordinal);
+            foreach (XElement node in root.Elements(ns + "person"))
+            {
+                string? id = node.Attribute("id")?.Value;
+                if (string.IsNullOrEmpty(id))
+                    throw new InvalidDataException("a person entry has no id");
+                people[id] = new ThreadedPerson(
+                    CommentParts.XstringUnescape(node.Attribute("displayName")?.Value ?? string.Empty),
+                    id,
+                    CommentParts.XstringUnescape(node.Attribute("userId")?.Value ?? string.Empty),
+                    CommentParts.XstringUnescape(node.Attribute("providerId")?.Value ?? string.Empty));
+            }
+            return people;
+        }
+
+        internal static Dictionary<string, ThreadedComment> ReadThreadedComments(
+            string xml, IReadOnlyDictionary<string, ThreadedPerson> people)
+        {
+            XDocument document = XDocument.Parse(xml);
+            XElement root = document.Root!;
+            XNamespace ns = root.Name.Namespace;
+            var byReference = new Dictionary<string, List<(ThreadedComment Message, string? ParentId)>>(StringComparer.Ordinal);
+            foreach (XElement node in root.Elements(ns + "threadedComment"))
+            {
+                string? referenceAttribute = node.Attribute("ref")?.Value;
+                if (string.IsNullOrEmpty(referenceAttribute))
+                    throw new InvalidDataException("a threaded comment has no cell reference");
+                string reference;
+                try
+                {
+                    reference = CommentParts.NormalizeReference(referenceAttribute);
+                }
+                catch (ArgumentException ex)
+                {
+                    throw new InvalidDataException($"a threaded comment has an invalid cell reference '{referenceAttribute}'", ex);
+                }
+                string? messageId = node.Attribute("id")?.Value;
+                if (string.IsNullOrEmpty(messageId))
+                    throw new InvalidDataException($"a threaded comment on {reference} has no id");
+                ThreadedPerson? person = null;
+                string? personId = node.Attribute("personId")?.Value;
+                if (personId is not null)
+                    people.TryGetValue(personId, out person);
+                string author = person?.DisplayName ?? "Unknown";
+                XElement? textElement = node.Element(ns + "text");
+                string text;
+                if (textElement is null)
+                {
+                    text = string.Empty;
+                }
+                else
+                {
+                    var runs = textElement.Elements(ns + "t")
+                        .Concat(textElement.Elements(ns + "r").Elements(ns + "t"))
+                        .Select(run => run.Value)
+                        .ToList();
+                    text = runs.Count > 0 ? string.Concat(runs) : textElement.Value;
+                }
+                DateTime? created = null;
+                string? createdText = node.Attribute("dT")?.Value;
+                if (!string.IsNullOrEmpty(createdText)
+                    && DateTime.TryParse(createdText, CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTime parsed))
+                {
+                    created = parsed;
+                }
+                string? parentId = node.Attribute("parentId")?.Value;
+                bool resolved = string.Equals(node.Attribute("done")?.Value, "1", StringComparison.Ordinal)
+                    && parentId is null;
+                var message = new ThreadedComment(
+                    CommentParts.XstringUnescape(text), author, created, resolved, messageId)
+                {
+                    Person = person,
+                };
+                if (!byReference.TryGetValue(reference, out var list))
+                {
+                    list = [];
+                    byReference[reference] = list;
+                }
+                list.Add((message, parentId));
+            }
+
+            var result = new Dictionary<string, ThreadedComment>(StringComparer.Ordinal);
+            foreach (var (reference, messages) in byReference)
+            {
+                var roots = messages.Where(entry => entry.ParentId is null).Select(entry => entry.Message).ToList();
+                if (roots.Count != 1)
+                    throw new InvalidDataException($"threaded comments on {reference} need exactly one first message");
+                ThreadedComment thread = roots[0];
+                foreach ((ThreadedComment reply, _) in messages.Where(entry => entry.ParentId is not null))
+                {
+                    reply.ParentId = thread.Id;
+                    thread.Replies.Add(reply);
+                }
+                result[reference] = thread;
+            }
+            return result;
+        }
+
+        internal static Dictionary<string, ThreadedPerson> CollectPeople(IEnumerable<ThreadedComment> threads)
+        {
+            var byId = new Dictionary<string, ThreadedPerson>(StringComparer.Ordinal);
+            var byName = new Dictionary<string, ThreadedPerson>(StringComparer.Ordinal);
+            foreach (ThreadedComment thread in threads)
+            {
+                foreach (ThreadedComment message in thread.Messages)
+                {
+                    if (message.Person is { } existing
+                        && string.Equals(existing.DisplayName, message.Author, StringComparison.Ordinal))
+                    {
+                        byId.TryAdd(existing.Id, existing);
+                        byName.TryAdd(existing.DisplayName, existing);
+                        continue;
+                    }
+                    PersonFor(message.Author, byId, byName);
+                }
+            }
+            return byId;
+        }
+
+        /// <summary>
+        /// Encodes a sheet's conversations after an edit, replacing only the
+        /// refs in <paramref name="changedRefs"/>; untouched messages keep
+        /// their original XML. Assigns ids to changed messages like xlspy.
+        /// </summary>
+        internal static (string Xml, Dictionary<string, ThreadedPerson> People) PatchThreadedCommentsXml(
+            string? existingXml,
+            IReadOnlyDictionary<string, ThreadedComment> threads,
+            IReadOnlyCollection<string> changedRefs,
+            IReadOnlyDictionary<string, ThreadedPerson> existingPeople,
+            string scope)
+        {
+            string xml = existingXml
+                ?? $"<ThreadedComments xmlns=\"{ThreadedNamespace}\" xmlns:x=\"{MainNamespace}\"></ThreadedComments>";
+            _ = XDocument.Parse(xml);
+            var replacementRefs = new HashSet<string>(changedRefs, StringComparer.Ordinal);
+            var keptIds = new HashSet<string>(StringComparer.Ordinal);
+            var seenRefs = new HashSet<string>(StringComparer.Ordinal);
+            xml = UpdaterXmlUtils.ElementPattern("threadedComment").Replace(xml, match =>
+            {
+                XElement? node = CommentParts.ParseFragmentElement(xml, match.Value);
+                string? referenceAttribute = node?.Attribute("ref")?.Value;
+                string canonical = string.Empty;
+                if (!string.IsNullOrEmpty(referenceAttribute))
+                {
+                    try
+                    {
+                        canonical = CommentParts.NormalizeReference(referenceAttribute);
+                    }
+                    catch (ArgumentException)
+                    {
+                        canonical = string.Empty;
+                    }
+                }
+                if (canonical.Length > 0 && replacementRefs.Contains(canonical))
+                {
+                    seenRefs.Add(canonical);
+                    return string.Empty;
+                }
+                string? messageId = node?.Attribute("id")?.Value;
+                if (!string.IsNullOrEmpty(messageId))
+                    keptIds.Add(messageId);
+                return match.Value;
+            });
+            _ = seenRefs;
+
+            var allPeople = new Dictionary<string, ThreadedPerson>(StringComparer.Ordinal);
+            foreach (var (id, person) in existingPeople)
+                allPeople[id] = person;
+            var byName = new Dictionary<string, ThreadedPerson>(StringComparer.Ordinal);
+            foreach (ThreadedPerson person in allPeople.Values)
+                byName.TryAdd(person.DisplayName, person);
+            foreach (ThreadedComment thread in threads.Values)
+            {
+                foreach (ThreadedComment message in thread.Messages)
+                {
+                    if (message.Person is { } existing
+                        && string.Equals(existing.DisplayName, message.Author, StringComparison.Ordinal))
+                    {
+                        allPeople.TryAdd(existing.Id, existing);
+                        byName.TryAdd(existing.DisplayName, existing);
+                        continue;
+                    }
+                    PersonFor(message.Author, allPeople, byName);
+                }
+            }
+
+            var usedIds = new HashSet<string>(keptIds, StringComparer.Ordinal);
+            foreach ((string reference, ThreadedComment thread) in threads)
+            {
+                if (!replacementRefs.Contains(reference))
+                    continue;
+                thread.ValidateTree();
+                string rootId = !string.IsNullOrWhiteSpace(thread.Id)
+                    ? NormalizeId(thread.Id!)
+                    : GenerateMessageId(scope, reference, thread.Author, thread.Text, thread.Created, parent: null, index: 0);
+                if (!usedIds.Add(rootId))
+                    throw new ArgumentException($"duplicate threaded comment id '{rootId}'");
+                thread.Id = rootId;
+                ThreadedPerson rootPerson = thread.Person ?? PersonFor(thread.Author, allPeople, byName);
+                var fragments = new StringBuilder();
+                AppendMessageXml(fragments, reference, thread, rootId, null, rootPerson, thread.Resolved);
+                for (int index = 0; index < thread.Replies.Count; index++)
+                {
+                    ThreadedComment reply = thread.Replies[index];
+                    string replyId = !string.IsNullOrWhiteSpace(reply.Id)
+                        ? NormalizeId(reply.Id!)
+                        : GenerateMessageId(scope, reference, reply.Author, reply.Text, reply.Created, rootId, index + 1);
+                    if (replyId == rootId || !usedIds.Add(replyId))
+                        throw new ArgumentException($"duplicate threaded comment id '{replyId}'");
+                    reply.Id = replyId;
+                    ThreadedPerson replyPerson = reply.Person ?? PersonFor(reply.Author, allPeople, byName);
+                    AppendMessageXml(fragments, reference, reply, replyId, rootId, replyPerson, false);
+                    reply.ParentId = rootId;
+                }
+                xml = UpdaterXmlUtils.AppendChild(xml, "ThreadedComments", fragments.ToString());
+            }
+            return (xml, allPeople);
+        }
+
+        internal static Dictionary<string, Comment?> CompanionChanges(
+            IReadOnlyDictionary<string, ThreadedComment?> changes,
+            IReadOnlyDictionary<string, Comment> existingComments)
+        {
+            var result = new Dictionary<string, Comment?>(StringComparer.Ordinal);
+            foreach ((string reference, ThreadedComment? thread) in changes)
+            {
+                if (thread is null)
+                {
+                    if (existingComments.TryGetValue(reference, out Comment? current) && IsThreadedCompanion(current))
+                        result[reference] = null;
+                }
+                else
+                {
+                    string rootId = !string.IsNullOrWhiteSpace(thread.Id)
+                        ? thread.Id!
+                        : throw new ArgumentException(
+                            "the conversation needs an id before its classic note can be written");
+                    result[reference] = ClassicCompanion(thread, rootId);
+                }
+            }
+            return result;
+        }
+
+        internal static (string Part, string RelationshipId)? FindThreadedPart(
+            Func<string, byte[]?> getPart, string sheetPath)
+        {
+            string relationshipsPath = CommentPartEditing.RelationshipsPathFor(sheetPath);
+            byte[]? bytes = getPart(relationshipsPath);
+            if (bytes is null)
+                return null;
+            XDocument relationships = CommentPartEditing.LoadRelationships(bytes);
+            return FindSingleRelationship(
+                relationships, sheetPath, "threadedComment", "threadedComments",
+                "threaded comment relationships cannot be external");
+        }
+
+        internal static (string Part, string RelationshipId)? FindPersonPart(
+            Func<string, byte[]?> getPart, string workbookPart)
+        {
+            string relationshipsPath = CommentPartEditing.RelationshipsPathFor(workbookPart);
+            byte[]? bytes = getPart(relationshipsPath);
+            if (bytes is null)
+                return null;
+            XDocument relationships = CommentPartEditing.LoadRelationships(bytes);
+            return FindSingleRelationship(
+                relationships, workbookPart, "person", null,
+                "person relationships cannot be external");
+        }
+
+        private static (string Part, string RelationshipId)? FindSingleRelationship(
+            XDocument relationships, string sourcePart, string kind, string? alternateKind, string externalMessage)
+        {
+            (string Part, string RelationshipId)? found = null;
+            XElement root = relationships.Root!;
+            XNamespace ns = root.Name.Namespace;
+            foreach (XElement relationship in root.Elements(ns + "Relationship"))
+            {
+                string type = relationship.Attribute("Type")?.Value ?? string.Empty;
+                string relationshipKind = type[(type.LastIndexOf('/') + 1)..];
+                if (relationshipKind != kind && relationshipKind != alternateKind)
+                    continue;
+                if (string.Equals(relationship.Attribute("TargetMode")?.Value, "External", StringComparison.Ordinal))
+                    throw new InvalidDataException(externalMessage);
+                string? target = relationship.Attribute("Target")?.Value;
+                string? id = relationship.Attribute("Id")?.Value;
+                if (string.IsNullOrEmpty(target) || string.IsNullOrEmpty(id) || found is not null)
+                    throw new InvalidDataException("unsupported relationships");
+                found = (CommentPartEditing.ResolveSheetTarget(sourcePart, target), id);
+            }
+            return found;
+        }
+
+        internal static string AddRelationship(XDocument relationships, string type, string target)
+        {
+            XElement root = relationships.Root!;
+            XNamespace ns = root.Name.Namespace;
+            var usedIds = new HashSet<string>(StringComparer.Ordinal);
+            foreach (XElement relationship in root.Elements(ns + "Relationship"))
+            {
+                string? id = relationship.Attribute("Id")?.Value;
+                if (id is not null)
+                    usedIds.Add(id);
+            }
+            int index = 1;
+            string rid;
+            do
+            {
+                rid = $"rId{index}";
+                index++;
+            }
+            while (usedIds.Contains(rid));
+            root.Add(new XElement(ns + "Relationship",
+                new XAttribute("Id", rid),
+                new XAttribute("Type", type),
+                new XAttribute("Target", target)));
+            return rid;
+        }
+
+        internal static void WriteThreadedPart(
+            string sheetPath,
+            IReadOnlyList<string> names,
+            XDocument relationships,
+            (string Part, string RelationshipId)? threaded,
+            bool hasThreads,
+            string? updatedData,
+            XDocument types,
+            Dictionary<string, byte[]> updates,
+            List<string> removed,
+            ref bool typesChanged)
+        {
+            if (hasThreads)
+            {
+                string part;
+                if (threaded is not null)
+                {
+                    part = threaded.Value.Part;
+                }
+                else
+                {
+                    int index = 1;
+                    do
+                    {
+                        part = $"xl/threadedComments/threadedComment{index}.xml";
+                        index++;
+                    }
+                    while (names.Contains(part, StringComparer.Ordinal) || updates.ContainsKey(part));
+                    AddRelationship(
+                        relationships,
+                        ThreadedRelationshipType,
+                        CommentPartEditing.RelativeTarget(sheetPath, part));
+                }
+                updates[part] = Encoding.UTF8.GetBytes(updatedData
+                    ?? throw new InvalidOperationException("Threaded comments data is missing."));
+                typesChanged |= CommentPartEditing.AddContentTypeOverride(
+                    types, part, ThreadedCommentsContentType);
+                return;
+            }
+            if (threaded is null)
+                return;
+            string threadedPart = threaded.Value.Part;
+            XElement root = relationships.Root!;
+            XNamespace ns = root.Name.Namespace;
+            XElement? relationship = root.Elements(ns + "Relationship")
+                .FirstOrDefault(element => string.Equals(
+                    element.Attribute("Id")?.Value, threaded.Value.RelationshipId, StringComparison.Ordinal));
+            relationship?.Remove();
+            updates.Remove(threadedPart);
+            if (!removed.Contains(threadedPart))
+                removed.Add(threadedPart);
+            typesChanged |= CommentPartEditing.RemoveContentTypeOverride(types, threadedPart);
+        }
+
+        internal static void WritePeoplePart(
+            Func<string, byte[]?> getPart,
+            IReadOnlyList<string> sheetPaths,
+            string sheetPath,
+            IReadOnlyList<string> names,
+            IReadOnlyDictionary<string, ThreadedPerson> existingPeople,
+            (string Part, string RelationshipId)? peoplePart,
+            IReadOnlyDictionary<string, ThreadedComment> updatedThreads,
+            XDocument types,
+            Dictionary<string, byte[]> updates,
+            List<string> removed,
+            string workbookRelationshipsPath,
+            ref bool typesChanged)
+        {
+            var allThreads = new List<ThreadedComment>(updatedThreads.Values);
+            foreach (string otherPath in sheetPaths)
+            {
+                if (string.Equals(otherPath, sheetPath, StringComparison.Ordinal))
+                    continue;
+                var otherThreaded = FindThreadedPart(getPart, otherPath);
+                if (otherThreaded is not null)
+                {
+                    byte[] bytes = getPart(otherThreaded.Value.Part)
+                        ?? throw new InvalidDataException("A threaded comments part is missing.");
+                    allThreads.AddRange(
+                        ReadThreadedComments(Encoding.UTF8.GetString(bytes), existingPeople).Values);
+                }
+            }
+            Dictionary<string, ThreadedPerson> required = CollectPeople(allThreads);
+            if (required.Count > 0)
+            {
+                string personPath;
+                if (peoplePart is null)
+                {
+                    personPath = PersonsPartPath;
+                    XDocument workbookRelationships = CommentPartEditing.LoadRelationships(
+                        updates.TryGetValue(workbookRelationshipsPath, out byte[]? pending)
+                            ? pending
+                            : getPart(workbookRelationshipsPath));
+                    AddRelationship(workbookRelationships, PersonRelationshipType, "persons/person.xml");
+                    updates[workbookRelationshipsPath] =
+                        UpdaterXmlUtils.SaveXDocument(workbookRelationships);
+                }
+                else
+                {
+                    personPath = peoplePart.Value.Part;
+                }
+                updates[personPath] = Encoding.UTF8.GetBytes(BuildPersonsXml(required));
+                typesChanged |= CommentPartEditing.AddContentTypeOverride(
+                    types, personPath, PersonsContentType);
+                return;
+            }
+            if (peoplePart is null)
+                return;
+            string existingPersonPath = peoplePart.Value.Part;
+            byte[]? relationshipsBytes = updates.TryGetValue(workbookRelationshipsPath, out byte[]? pendingBytes)
+                ? pendingBytes
+                : getPart(workbookRelationshipsPath);
+            if (relationshipsBytes is not null)
+            {
+                XDocument workbookRelationships = CommentPartEditing.LoadRelationships(relationshipsBytes);
+                XElement root = workbookRelationships.Root!;
+                XNamespace ns = root.Name.Namespace;
+                XElement? relationship = root.Elements(ns + "Relationship")
+                    .FirstOrDefault(element => string.Equals(
+                        element.Attribute("Id")?.Value, peoplePart.Value.RelationshipId, StringComparison.Ordinal));
+                relationship?.Remove();
+                if (root.HasElements)
+                {
+                    updates[workbookRelationshipsPath] = UpdaterXmlUtils.SaveXDocument(workbookRelationships);
+                }
+                else if (!removed.Contains(workbookRelationshipsPath))
+                {
+                    removed.Add(workbookRelationshipsPath);
+                }
+            }
+            updates.Remove(existingPersonPath);
+            if (!removed.Contains(existingPersonPath))
+                removed.Add(existingPersonPath);
+            typesChanged |= CommentPartEditing.RemoveContentTypeOverride(types, existingPersonPath);
+            _ = names;
         }
 
         private static void AppendMessageXml(

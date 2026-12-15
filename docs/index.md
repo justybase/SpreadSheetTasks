@@ -1477,6 +1477,23 @@ notes removes the comments/VML parts and the legacy-drawing link). Comments
 on merged cells must use the top-left cell, and a classic note cannot replace
 a threaded comment's cell.
 
+Excel 365 conversations patch the same way through
+`GetThreadedComments(sheet)` / `SetThreadedComments(sheet, changes)` on both
+updaters (null removes a conversation). The setter writes the threaded and
+people parts plus the hidden classic companion note Excel uses to link a
+conversation to its cell, refuses to replace a classic note's cell, and drops
+the people part when the last conversation goes:
+
+```csharp
+var thread = new ThreadedComment("hello thread", "Jan", resolved: true);
+thread.Reply("reply text", "Bob");
+updater.SetThreadedComments("Data", new Dictionary<string, ThreadedComment?>
+{
+    ["A1"] = thread,
+    ["B2"] = null,
+});
+```
+
 When a pivot cache uses the replaced worksheet as its source, the updater also
 changes the source range and record count and marks the cache and dependent
 pivot table for refresh on opening in Excel. It does not require Excel or COM

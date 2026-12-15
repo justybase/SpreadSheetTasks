@@ -555,6 +555,205 @@ public sealed class XlsbUpdater : IDisposable
         ApplyParts(updates, removedParts);
     }
 
+    /// <summary>The sheet's Excel 365 conversations, keyed by cell reference.</summary>
+    public IReadOnlyDictionary<string, ThreadedComment> GetThreadedComments(string sheetName)
+    {
+        ThrowIfDisposed();
+        string sheetPath = ResolveBinSheetPath(sheetName);
+        _ = _package.GetPart(sheetPath);
+        var threaded = ThreadedCommentParts.FindThreadedPart(part => _package.TryGetPart(part), sheetPath);
+        if (threaded is null)
+            return new Dictionary<string, ThreadedComment>();
+        var peoplePart = ThreadedCommentParts.FindPersonPart(part => _package.TryGetPart(part), "xl/workbook.bin");
+        IReadOnlyDictionary<string, ThreadedPerson> people = peoplePart is null
+            ? new Dictionary<string, ThreadedPerson>()
+            : ThreadedCommentParts.ReadPersons(
+                _package.TryGetPart(peoplePart.Value.Part)
+                ?? throw new InvalidDataException("The persons part is missing."));
+        byte[] bytes = _package.TryGetPart(threaded.Value.Part)
+            ?? throw new InvalidDataException("The threaded comments part is missing.");
+        return ThreadedCommentParts.ReadThreadedComments(Encoding.UTF8.GetString(bytes), people);
+    }
+
+    /// <summary>
+    /// Sets selected Excel 365 conversations; <c>null</c> removes a
+    /// conversation. The parts are the same XML parts an XLSX workbook
+    /// carries; the classic companion notes are the binary comments part of
+    /// this format, linked from the sheet by its legacy-drawing record.
+    /// </summary>
+    public void SetThreadedComments(string sheetName, IReadOnlyDictionary<string, ThreadedComment?> comments)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(comments);
+        string sheetPath = ResolveBinSheetPath(sheetName);
+        byte[] data = _package.GetPart(sheetPath);
+        var scan = ScanBinSheet(data);
+        Dictionary<string, ThreadedComment?> changes =
+            ThreadedCommentParts.NormalizeThreadedChanges(comments, scan.Merges);
+        if (changes.Count == 0)
+            return;
+
+        var legacy = new List<string>();
+        foreach (var record in XlsbFormulaContext.ReadRecords(data))
+        {
+            if (record.Id == 0x227)
+                legacy.Add(XlsbFormulaContext.ReadWideString(data, record.DataStart, out _) ?? string.Empty);
+        }
+        if (legacy.Count > 1)
+            throw new InvalidDataException("unsupported legacy drawing relationship");
+        string? legacyRid = legacy.Count > 0 ? legacy[0] : null;
+
+        CommentPartsLayout layout = CommentPartEditing.FindCommentParts(
+            part => _package.TryGetPart(part), sheetPath, legacyRid, anyVml: false);
+
+        Dictionary<string, Comment> existingComments = new(StringComparer.Ordinal);
+        if (layout.Parts.TryGetValue("comments", out CommentPartInfo? currentInfo))
+        {
+            byte[] currentBytes = _package.TryGetPart(currentInfo.Part)
+                ?? throw new InvalidDataException("The comments part is missing.");
+            foreach (SheetComment entry in CommentParts.ParseXlsbComments(currentBytes))
+                existingComments[entry.Reference] = entry.Comment;
+        }
+        var classicNotes = new HashSet<string>(
+            existingComments.Where(pair => !CommentParts.IsThreadedCompanionAuthor(pair.Value.Author))
+                .Select(pair => pair.Key),
+            StringComparer.Ordinal);
+        string? replaced = changes.FirstOrDefault(pair =>
+            pair.Value is not null && classicNotes.Contains(pair.Key)).Key;
+        if (replaced is not null)
+            throw new ArgumentException($"a threaded comment cannot replace the classic note on {replaced}");
+
+        var threaded = ThreadedCommentParts.FindThreadedPart(part => _package.TryGetPart(part), sheetPath);
+        var peoplePart = ThreadedCommentParts.FindPersonPart(part => _package.TryGetPart(part), "xl/workbook.bin");
+        IReadOnlyDictionary<string, ThreadedPerson> people = peoplePart is null
+            ? new Dictionary<string, ThreadedPerson>()
+            : ThreadedCommentParts.ReadPersons(
+                _package.TryGetPart(peoplePart.Value.Part)
+                ?? throw new InvalidDataException("The persons part is missing."));
+        Dictionary<string, ThreadedComment> currentThreads = threaded is null
+            ? []
+            : ThreadedCommentParts.ReadThreadedComments(
+                Encoding.UTF8.GetString(
+                    _package.TryGetPart(threaded.Value.Part)
+                    ?? throw new InvalidDataException("The threaded comments part is missing.")),
+                people);
+        var updatedThreads = new Dictionary<string, ThreadedComment>(currentThreads, StringComparer.Ordinal);
+        foreach ((string reference, ThreadedComment? thread) in changes)
+        {
+            if (thread is null)
+                updatedThreads.Remove(reference);
+            else
+                updatedThreads[reference] = thread;
+        }
+
+        string? updatedData = null;
+        if (updatedThreads.Count > 0)
+        {
+            (updatedData, _) = ThreadedCommentParts.PatchThreadedCommentsXml(
+                threaded is null
+                    ? null
+                    : Encoding.UTF8.GetString(
+                        _package.TryGetPart(threaded.Value.Part)
+                        ?? throw new InvalidDataException("The threaded comments part is missing.")),
+                updatedThreads,
+                changes.Keys.ToList(),
+                people,
+                sheetPath);
+        }
+
+        XDocument types = CommentPartEditing.LoadContentTypes(_package.GetPart("[Content_Types].xml"));
+        bool typesChanged = false;
+        var updates = new Dictionary<string, byte[]>();
+        var removedParts = new List<string>();
+
+        Dictionary<string, Comment?> companionChanges =
+            ThreadedCommentParts.CompanionChanges(changes, existingComments);
+        if (companionChanges.Count > 0)
+        {
+            if (legacyRid is not null && !layout.Parts.ContainsKey("vmlDrawing"))
+                throw new InvalidDataException("unsupported legacy drawing relationship");
+            CommentPartEditing.EnsureCommentPartsNotShared(
+                part => _package.TryGetPart(part),
+                _sheetNameToPath.Values,
+                sheetPath,
+                layout,
+                "comment/VML parts shared by sheets cannot be edited");
+            var edit = new NotePartsEdit(sheetPath, layout, _package.PartNames);
+            string commentsPart = edit.Ensure("comments", "xl/comments", "comment", "bin");
+            string vmlPart = edit.Ensure("vmlDrawing", "xl/drawings", "commentsDrawing", "vml");
+            byte[] noteData = CommentParts.BuildXlsbCommentsBinChanges(
+                commentsPart, _package.TryGetPart(commentsPart), companionChanges);
+            string drawing = CommentParts.PatchVmlXml(
+                _package.TryGetPart(vmlPart) is { } existingVml ? Encoding.UTF8.GetString(existingVml) : null,
+                companionChanges);
+            int remaining = CommentParts.ParseXlsbComments(noteData).Count;
+            bool hasShapes = CommentParts.VmlHasShapes(drawing);
+            if (remaining > 0)
+            {
+                updates[commentsPart] = noteData;
+                typesChanged |= CommentPartEditing.AddContentTypeOverride(
+                    types, commentsPart, CommentPartEditing.XlsbCommentsContentType);
+            }
+            else
+            {
+                typesChanged |= edit.Drop(commentsPart, "comments", types, updates, removedParts);
+            }
+            if (hasShapes)
+            {
+                updates[vmlPart] = Encoding.UTF8.GetBytes(drawing);
+                if (!CommentPartEditing.HasContentTypeOverride(types, vmlPart)
+                    && !CommentPartEditing.HasDefaultForExtension(types, "vml"))
+                {
+                    typesChanged |= CommentPartEditing.AddContentTypeOverride(
+                        types, vmlPart, CommentPartEditing.VmlContentType);
+                }
+                if (legacyRid is null)
+                {
+                    byte[] legacyRecord = CommentParts.BuildXlsbLegacyDrawingRecord(
+                        layout.Parts["vmlDrawing"].RelationshipId);
+                    data = XlsbFormulaContext.ReplaceRecords(
+                        data, [0x227], legacyRecord, [0x228, 0x229, 0x27F, 0x294, 0x82]);
+                }
+            }
+            else
+            {
+                typesChanged |= edit.Drop(vmlPart, "vmlDrawing", types, updates, removedParts);
+                data = XlsbFormulaContext.ReplaceRecords(data, [0x227], Array.Empty<byte>(), [0x82]);
+            }
+        }
+
+        ThreadedCommentParts.WriteThreadedPart(
+            sheetPath, _package.PartNames, layout.Relationships, threaded,
+            updatedThreads.Count > 0, updatedData, types, updates, removedParts, ref typesChanged);
+        ThreadedCommentParts.WritePeoplePart(
+            part => _package.TryGetPart(part),
+            _sheetNameToPath.Values.ToList(),
+            sheetPath,
+            _package.PartNames,
+            people,
+            peoplePart,
+            updatedThreads,
+            types,
+            updates,
+            removedParts,
+            "xl/_rels/workbook.bin.rels",
+            ref typesChanged);
+
+        updates[sheetPath] = data;
+        string relationshipsPath = CommentPartEditing.RelationshipsPathFor(sheetPath);
+        if (layout.Relationships.Root!.HasElements)
+        {
+            updates[relationshipsPath] = UpdaterXmlUtils.SaveXDocument(layout.Relationships);
+        }
+        else if (_package.Contains(relationshipsPath))
+        {
+            removedParts.Add(relationshipsPath);
+        }
+        if (typesChanged)
+            updates["[Content_Types].xml"] = UpdaterXmlUtils.SaveXDocument(types);
+        ApplyParts(updates, removedParts);
+    }
+
     /// <summary>
     /// Sets sparse cell values on a worksheet, preserving untouched rows and
     /// styles. <paramref name="styles"/> maps addresses to cell XF indexes; an

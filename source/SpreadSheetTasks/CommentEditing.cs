@@ -219,6 +219,22 @@ internal static class CommentPartEditing
         return true;
     }
 
+    internal static bool RemoveContentTypeOverride(XDocument types, string part)
+    {
+        XElement root = types.Root!;
+        XNamespace ns = root.Name.Namespace;
+        bool changed = false;
+        foreach (XElement element in root.Elements(ns + "Override").ToList())
+        {
+            if (string.Equals(element.Attribute("PartName")?.Value, "/" + part, StringComparison.Ordinal))
+            {
+                element.Remove();
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
     internal static string RelativeTarget(string sheetPath, string part)
     {
         string directory = UpdaterXmlUtils.GetDirectoryName(sheetPath);
