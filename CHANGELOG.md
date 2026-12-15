@@ -8,6 +8,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Write-only workbook model (`WriteOnlyWorkbook.Create`,
+  `WriteOnlyWorksheet.Append`) delegating to the streaming writers on save,
+  plus `Worksheet.AppendRow` on the editable model.
 - Full-fidelity CLI `convert` (no longer refused): same-format conversions
   go through the Workbook model/updaters preserving the package, and
   cross-format saves (model `Save` to the other format, and CLI convert)

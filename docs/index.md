@@ -1515,7 +1515,20 @@ writer.WriteSheet(new object?[][] { [new StyledCell("Hello", title.ToCellStyle()
 writers for `Workbook.Create()` workbooks and through
 `XlsxUpdater.AddNamedStyle`/`XlsbUpdater.AddNamedStyle` for loaded
 files; per-cell assignments on loaded workbooks are applied on save
-through the updaters' `UpdateCellsWithStyles`).
+through the updaters' `UpdateCellsWithStyles`). `Worksheet.AppendRow`
+adds a row after the last used row.
+
+For append-only building without loading anything back, use the
+write-only workbook (rows are buffered and streamed through the writers
+on save; disposing without saving writes no file):
+
+```csharp
+using var wob = WriteOnlyWorkbook.Create("rows.xlsx");
+WriteOnlyWorksheet sheet = wob.AddSheet("Data");
+sheet.Append(["Region", "Sales"]);
+sheet.Append(["North", 120]);
+wob.Save();
+```
 
 ---
 

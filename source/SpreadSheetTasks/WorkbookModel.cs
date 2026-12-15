@@ -821,6 +821,26 @@ public sealed class Worksheet
         return rows;
     }
 
+    /// <summary>
+    /// Appends a row after the last used row and returns its 1-based row
+    /// number. Null values leave the cell empty; a <see cref="StyledCell"/>
+    /// contributes its value (assign styles with <see cref="SetCellStyleName"/>).
+    /// </summary>
+    public int AppendRow(IEnumerable<object?> values)
+    {
+        ArgumentNullException.ThrowIfNull(values);
+        int row = _cells.Count == 0 ? 0 : MaxRow;
+        int column = 0;
+        foreach (object? value in values)
+        {
+            object? unwrapped = value is StyledCell styled ? styled.Value : value;
+            if (unwrapped is not null and not DBNull)
+                _cells[(row, column)] = unwrapped;
+            column++;
+        }
+        return row + 1;
+    }
+
     internal Dictionary<string, object?> ChangedCells()
     {
         var changes = new Dictionary<string, object?>(StringComparer.Ordinal);

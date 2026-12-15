@@ -112,6 +112,69 @@ public class WorkbookModelTests
         }
     }
 
+    [Theory]
+    [InlineData(".xlsx")]
+    [InlineData(".xlsb")]
+    public void WriteOnlyWorkbook_AppendAndSave_RoundTrips(string extension)
+    {
+        string path = SylvanInteropTestHelpers.CreateTempExcelPath(extension);
+        try
+        {
+            using (var workbook = WriteOnlyWorkbook.Create(path))
+            {
+                WriteOnlyWorksheet data = workbook.AddSheet("Data");
+                Assert.Equal(1, data.Append(["Region", "Sales"]));
+                Assert.Equal(2, data.Append(["North", 120]));
+                Assert.Equal(3, data.Append([new StyledCell("South", new CellStyle { Bold = true }), 90]));
+                workbook.AddSheet("Lists").Append(["one"]);
+                Assert.Throws<ArgumentException>(() => workbook.AddSheet("Data"));
+                workbook.Save();
+            }
+
+            using var loaded = Workbook.Load(path);
+            Assert.Equal(["Data", "Lists"], loaded.Sheets.Select(sheet => sheet.Name).ToArray());
+            Assert.Equal("South", loaded["Data"]["A3"]);
+            Assert.Equal(90L, loaded["Data"]["B3"]);
+            Assert.Equal("one", loaded["Lists"]["A1"]);
+
+            // Dispose without save writes nothing.
+            string discarded = SylvanInteropTestHelpers.CreateTempExcelPath(extension);
+            using (var workbook = WriteOnlyWorkbook.Create(discarded))
+            {
+                workbook.AddSheet("Data").Append(["x"]);
+            }
+            Assert.False(File.Exists(discarded));
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void Workbook_Create_AppendRow_AddsAfterLastRow()
+    {
+        string path = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsx");
+        try
+        {
+            using (var workbook = Workbook.Create())
+            {
+                Worksheet data = workbook.AddSheet("Data");
+                Assert.Equal(1, data.AppendRow(["a", 1]));
+                Assert.Equal(2, data.AppendRow(["b", null, "c"]));
+                workbook.Save(path);
+            }
+            using var loaded = Workbook.Load(path);
+            Assert.Equal("b", loaded["Data"]["A2"]);
+            Assert.Null(loaded["Data"]["B2"]);
+            Assert.Equal("c", loaded["Data"]["C2"]);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
     [Fact]
     public void Workbook_SaveInPlace_OverwritesSource()
     {
