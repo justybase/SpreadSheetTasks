@@ -423,7 +423,12 @@ public sealed partial class XlsxOrXlsbReadOrEdit : ExcelReaderAbstract, IDisposa
             if (reader.Name == "Relationship")
             {
                 string target = reader.GetAttribute("Target");
-                string type = reader.GetAttribute("Type");
+                // Strict Open XML uses the purl.oclc.org relationship URIs;
+                // normalize them to the transitional spellings compared below.
+                string type = (reader.GetAttribute("Type") ?? string.Empty).Replace(
+                    "http://purl.oclc.org/ooxml/officeDocument/relationships/",
+                    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/",
+                    StringComparison.Ordinal);
                 string rId = reader.GetAttribute("Id");
 
                 if (type == "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet")

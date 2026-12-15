@@ -8,6 +8,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Strict Open XML read support: the reader accepts `purl.oclc.org`
+  namespace URIs (workbook relationship types normalized to their
+  transitional spellings when resolving parts).
 - Remote read support: the reader's `Open(path)` accepts `http://` and
   `https://` URIs, downloads the workbook and opens it from memory
   (read-only; update mode is refused). Verified against a local HTTP
