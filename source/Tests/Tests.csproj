@@ -25,6 +25,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\SpreadSheetTasks\SpreadSheetTasks.csproj" />
+    <ProjectReference Include="..\Cli\SpreadSheetTasks.Cli.csproj" />
   </ItemGroup>
 
   <ItemGroup>

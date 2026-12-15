@@ -1570,6 +1570,32 @@ Excel installed, run:
 `Save()` with no path overwrites the source safely; `ToArray()` returns the
 complete updated package for callers that need byte-oriented output.
 
+## Command line
+
+The `SpreadSheetTasks.Cli` project (`source/Cli`) builds a command-line tool
+mirroring xlspy's CLI, over the same reader/writer/updater APIs:
+
+```powershell
+dotnet run --project source\Cli -- sheets report.xlsx
+SpreadSheetTasks.Cli inspect report.xlsb --json
+SpreadSheetTasks.Cli extract report.xlsx --sheet Data --format json -o data.json
+SpreadSheetTasks.Cli extract report.xlsx --all-sheets -o ./out
+SpreadSheetTasks.Cli replace report.xlsx --sheet Data --from data.csv --coerce --in-place
+SpreadSheetTasks.Cli convert report.xlsx report.xlsb --values-only
+SpreadSheetTasks.Cli diff left.xlsx right.xlsx   # exit 1 when cells differ
+```
+
+Commands: `inspect` (sheets, sizes, states, object counts and defined-name
+count, text or `--json`), `sheets`, `validate` (`--quick` skips reading
+rows), `convert --values-only` (streams cell values to the destination
+format; full-fidelity convert is refused until the Workbook model lands),
+`extract` (CSV/JSONL/JSON to stdout or an atomically written file, with
+`--header/--no-header`, `--formulas`, `--limit` and `--all-sheets` into a
+directory), `replace` (CSV/JSONL/JSON input with optional `--coerce` typing
+through the updaters' `ReplaceSheetData`), and `diff` (cell-by-cell with
+`--max-diffs`, `--json`, exit code 1 on differences). Extract trims trailing
+empty cells per row like xlspy's reader.
+
 ---
 
 ## Low-level existing XLSX writing

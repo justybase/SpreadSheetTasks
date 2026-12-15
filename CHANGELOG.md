@@ -8,6 +8,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Command-line tool (`source/Cli`, `SpreadSheetTasks.Cli`): `inspect`,
+  `sheets`, `validate`, `convert --values-only`, `extract`
+  (csv/jsonl/json, `--formulas`, `--limit`, `--all-sheets`, atomic writes),
+  `replace` (CSV/JSONL/JSON with `--coerce` through the updaters) and
+  `diff` (exit 1 on differences), mirroring xlspy's CLI surface and output.
+  Full-fidelity convert is refused until the Workbook model lands.
 - XLSB sheet-view options in `XlsbWriter`: merged cells (neighbouring
   records in the sheet tail), freeze panes (`BrtPane` + matching `BrtSel`),
   tab colour, zoom, and the show-gridlines / headings / zero-values /

@@ -115,7 +115,7 @@ Status levels:
 
 | Feature | Status | Notes |
 |---|---|---|
-| CLI (`inspect`/`extract`/`convert`/`diff`/`replace`…) | L0 | Planned (Faza 6) as a separate tool project. |
+| CLI (`inspect`/`extract`/`convert`/`diff`/`replace`…) | L1 | Implemented (Faza 6) as the `source/Cli` exe project: `inspect` (sheet names/states/sizes from the reader, object counts from sheet rels/parts — merges/validations/CF by element or record counts, comments/threaded via the updater APIs — defined-name count, `--json`), `sheets`, `validate` (`--quick`), `convert --values-only` (full-fidelity convert refused with a clear error until the Workbook model (Faza 5) lands), `extract` (csv/jsonl/json, header handling with duplicate detection, `--formulas`, `--limit`, `--all-sheets`, atomic file writes, trailing-empty-cell trimming matching xlspy's reader), `replace` (CSV/JSONL/JSON input with delimiter/header/coerce typing through `ReplaceSheetData`), and `diff` (streaming cell comparison, `--sheet`, `--json`, `--max-diffs`, exit 1 on differences). Differential evidence vs `xlspy`'s CLI: sheets/validate/extract (csv/json/jsonl/limit) stdout and diff outputs/exit codes identical; replace and values-only convert produce equal cell values. |
 | Excel COM conformance suite | L2 | In-repo cases exist (`ExcelComConformanceTests`, `tools/Validate-ExcelCom.ps1`); shared spec/fixtures to be vendored (Faza 0). |
 | Benchmarks vs xlspy scenario (50k×50) | L1 | BenchmarkDotNet projects exist; published comparison table planned (Faza 6). |
 | Fuzz differential (corrupt input, fast vs fallback path) | L1 | Scanner-vs-`XmlReader` parity corpus exists; corrupt-input fuzzer planned (Faza 6). |
