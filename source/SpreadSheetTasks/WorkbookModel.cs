@@ -703,6 +703,24 @@ public sealed class Workbook : IDisposable
                             if (!pageFields.Contains(pageField))
                                 pageFields.Add(pageField);
                             break;
+                        case 0x135 when payloadLength >= 4:
+                            // BrtRowFields: ordered row field indexes (axis bits alone lose the order).
+                            uint rowFieldCount = BitConverter.ToUInt32(pivotBytes, record.DataStart);
+                            rowFields.Clear();
+                            for (uint k = 0; k < rowFieldCount && record.DataStart + 4 + (int)k * 4 + 4 <= record.DataEnd; k++)
+                                rowFields.Add(BitConverter.ToInt32(pivotBytes, record.DataStart + 4 + (int)k * 4));
+                            break;
+                        case 0x137 when payloadLength >= 4:
+                            // BrtColFields: ordered column field indexes (-2 = values pseudo-field).
+                            uint colFieldCount = BitConverter.ToUInt32(pivotBytes, record.DataStart);
+                            colFields.Clear();
+                            for (uint k = 0; k < colFieldCount && record.DataStart + 4 + (int)k * 4 + 4 <= record.DataEnd; k++)
+                            {
+                                int f = BitConverter.ToInt32(pivotBytes, record.DataStart + 4 + (int)k * 4);
+                                if (f >= 0)
+                                    colFields.Add(f);
+                            }
+                            break;
                         case 0x125 when payloadLength >= 25:
                             int valueField = (int)BitConverter.ToUInt32(pivotBytes, record.DataStart);
                             uint subtotal = BitConverter.ToUInt32(pivotBytes, record.DataStart + 4);
@@ -2271,10 +2289,10 @@ public sealed class Workbook : IDisposable
 
     private PivotRender BuildPivotRender(Worksheet hostSheet, PivotInfo pivot)
     {
-        if (pivot.RowFieldIndexes.Count != 1 || pivot.ColumnFieldIndexes.Count > 1)
+        if (pivot.ColumnFieldIndexes.Count > 1)
         {
             throw new UnsupportedFeatureException(
-                $"editing pivot '{pivot.Name}' with {pivot.RowFieldIndexes.Count} row field(s) and {pivot.ColumnFieldIndexes.Count} column field(s) is not supported yet (the compact layout takes one row and at most one column field)");
+                $"editing pivot '{pivot.Name}' with {pivot.ColumnFieldIndexes.Count} column fields is not supported yet (at most one column field)");
         }
         if (pivot.FieldNames.Count == 0)
             throw new UnsupportedFeatureException($"editing pivot '{pivot.Name}' is not supported: its cache field names are unavailable");
@@ -2291,7 +2309,7 @@ public sealed class Workbook : IDisposable
         string anchor = $"{UpdaterXmlUtils.ColumnToLetters(locationBounds.FirstColumn)}{locationBounds.FirstRow + 1}";
         var pivotObject = new PivotTable(
             sourceNameForPivot,
-            rows: pivot.FieldNames[pivot.RowFieldIndexes[0]],
+            rows: pivot.RowFieldIndexes.Select(i => pivot.FieldNames[i]).ToArray(),
             values: pivot.Values.Select(v => new PivotValue(
                 pivot.FieldNames[v.FieldIndex], v.Function, v.Caption, v.NumberFormat)).ToArray(),
             location: anchor,

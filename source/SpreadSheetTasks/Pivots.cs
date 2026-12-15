@@ -99,8 +99,8 @@ public sealed class PivotTable
     {
         ArgumentException.ThrowIfNullOrEmpty(source, nameof(source));
         string[] rowFields = AxisFields(rows, "rows");
-        if (rowFields.Length != 1)
-            throw new ArgumentException("the compact pivot layout needs exactly one row field", nameof(rows));
+        if (rowFields.Length == 0)
+            throw new ArgumentException("a pivot table needs at least one row field", nameof(rows));
         string[] columnFields = AxisFields(columns, "columns");
         if (columnFields.Length > 1)
             throw new ArgumentException("the compact pivot layout accepts at most one column field", nameof(columns));
@@ -238,6 +238,9 @@ internal sealed class PivotRender
     internal required string Ref { get; init; }
     internal required int RowField { get; init; }
     internal required int? ColField { get; init; }
+    internal List<int> RowFields { get; init; } = [];
+    internal List<int> ColFields { get; init; } = [];
+    internal List<(int?[] Tuple, bool Grand)> RowLines { get; init; } = [];
     internal required List<int> ValueIndices { get; init; }
     internal required List<string> ValueCaptions { get; init; }
     internal required List<int> FilterIndices { get; init; }
@@ -615,6 +618,12 @@ internal sealed class PivotFeeder
     private string[]? _names;
     private int _rowIndex = -1;
     private int? _colIndex;
+    private List<int> _rowIndexes = [];
+    private readonly List<Dictionary<object, int>> _rowSeenByField = [];
+    private readonly Dictionary<string, object[]> _rowTuples = new();
+    private readonly Dictionary<string, List<PivotMetric>> _rowPrefixTotals = new();
+    private readonly Dictionary<(string Prefix, object Col), List<PivotMetric>> _prefixColGroups = new();
+    private readonly Dictionary<(string Row, object Col), List<PivotMetric>> _groupsByTuple = new();
     private List<int> _filterIndices = [];
     private List<int> _valueIndices = [];
     private List<PivotMetric> _grand = [];
@@ -669,14 +678,17 @@ internal sealed class PivotFeeder
                 $"pivot field '{field}' is not a column of '{_plan.Table.DisplayName}'; available columns: {string.Join(", ", names)}");
         }
 
-        _rowIndex = Find(_plan.Pivot.Rows[0]);
+        _rowIndexes = _plan.Pivot.Rows.Select(Find).ToList();
+        _rowIndex = _rowIndexes[0];
+        for (int i = 0; i < _rowIndexes.Count; i++)
+            _rowSeenByField.Add(new Dictionary<object, int>());
         _colIndex = _plan.Pivot.Columns.Count > 0 ? Find(_plan.Pivot.Columns[0]) : null;
         _filterIndices = _plan.Pivot.Filters.Select(Find).ToList();
         _valueIndices = _plan.Pivot.Values.Select(spec => Find(spec.Field)).ToList();
         var statFields = new HashSet<int>(_valueIndices);
         if (_trackAllFields)
         {
-            var axes = new HashSet<int> { _rowIndex, _colIndex ?? -1 };
+            var axes = new HashSet<int>(_rowIndexes) { _colIndex ?? -1 };
             axes.UnionWith(_filterIndices);
             for (int i = 0; i < names.Length; i++)
             {
@@ -697,8 +709,18 @@ internal sealed class PivotFeeder
         return metrics;
     }
 
+    private bool IsMultiRow => _rowIndexes.Count > 1;
+
+    private static string TupleKey(int[] indexes, int count)
+        => string.Join(",", indexes.Take(count));
+
     private void FeedRow(Func<int, object?> valueAtAbsoluteColumn)
     {
+        if (IsMultiRow)
+        {
+            FeedRowMulti(valueAtAbsoluteColumn);
+            return;
+        }
         object? RawAt(int tableIndex)
         {
             int column = _bounds.FirstColumn + tableIndex;
@@ -758,6 +780,349 @@ internal sealed class PivotFeeder
         _records++;
     }
 
+    private void FeedRowMulti(Func<int, object?> valueAtAbsoluteColumn)
+    {
+        object? RawAt(int tableIndex)
+            => PivotParts.PivotCellValue(valueAtAbsoluteColumn(_bounds.FirstColumn + tableIndex));
+        object KeyAt(int tableIndex) => PivotParts.KeyOf(RawAt(tableIndex));
+
+        var tupleValues = new object[_rowIndexes.Count];
+        var tupleIndexes = new int[_rowIndexes.Count];
+        for (int f = 0; f < _rowIndexes.Count; f++)
+        {
+            object key = KeyAt(_rowIndexes[f]);
+            Dictionary<object, int> seen = _rowSeenByField[f];
+            if (!seen.TryGetValue(key, out int ix))
+            {
+                ix = seen.Count;
+                seen[key] = ix;
+            }
+            tupleValues[f] = key;
+            tupleIndexes[f] = ix;
+        }
+        string fullKey = TupleKey(tupleIndexes, tupleIndexes.Length);
+        _rowTuples.TryAdd(fullKey, tupleValues);
+
+        object colKey = _colIndex is { } colIndex ? KeyAt(colIndex) : PivotParts.BlankValue;
+        bool hasColumn = _colIndex is not null;
+        if (hasColumn && !_colSeen.ContainsKey(colKey))
+            _colSeen[colKey] = _colSeen.Count;
+        foreach (int fieldIndex in _filterIndices)
+        {
+            if (!_filterSeen.TryGetValue(fieldIndex, out Dictionary<object, int>? seen))
+            {
+                seen = new Dictionary<object, int>();
+                _filterSeen[fieldIndex] = seen;
+            }
+            object key = KeyAt(fieldIndex);
+            if (!seen.ContainsKey(key))
+                seen[key] = seen.Count;
+        }
+
+        if (!_groupsByTuple.TryGetValue((fullKey, colKey), out List<PivotMetric>? group))
+        {
+            group = NewMetrics(_plan.Pivot.Values.Count);
+            _groupsByTuple[(fullKey, colKey)] = group;
+        }
+        var targets = new List<List<PivotMetric>> { group, _grand };
+        for (int level = 0; level < _rowIndexes.Count; level++)
+        {
+            string prefixKey = TupleKey(tupleIndexes, level + 1);
+            if (!_rowPrefixTotals.TryGetValue(prefixKey, out List<PivotMetric>? prefixTotal))
+            {
+                prefixTotal = NewMetrics(_plan.Pivot.Values.Count);
+                _rowPrefixTotals[prefixKey] = prefixTotal;
+            }
+            targets.Add(prefixTotal);
+            if (hasColumn)
+            {
+                if (!_prefixColGroups.TryGetValue((prefixKey, colKey), out List<PivotMetric>? prefixGroup))
+                {
+                    prefixGroup = NewMetrics(_plan.Pivot.Values.Count);
+                    _prefixColGroups[(prefixKey, colKey)] = prefixGroup;
+                }
+                targets.Add(prefixGroup);
+            }
+        }
+        List<PivotMetric>? colTotal = null;
+        if (hasColumn)
+        {
+            if (!_colTotals.TryGetValue(colKey, out colTotal))
+            {
+                colTotal = NewMetrics(_plan.Pivot.Values.Count);
+                _colTotals[colKey] = colTotal;
+            }
+            targets.Add(colTotal);
+        }
+        for (int i = 0; i < _valueIndices.Count; i++)
+        {
+            object? value = RawAt(_valueIndices[i]);
+            foreach (List<PivotMetric> target in targets)
+                target[i].Add(value);
+        }
+        foreach ((int fieldIndex, PivotStats stats) in _valueStats)
+            stats.Add(RawAt(fieldIndex));
+        _records++;
+    }
+
+    private PivotRender ResultMulti()
+    {
+        var comparer = Comparer<object>.Create(PivotParts.CompareKeys);
+        List<object[]> tuples = _rowTuples.Values
+            .OrderBy(tuple => tuple, Comparer<object[]>.Create((left, right) =>
+            {
+                for (int i = 0; i < left.Length; i++)
+                {
+                    int cmp = comparer.Compare(left[i], right[i]);
+                    if (cmp != 0)
+                        return cmp;
+                }
+                return 0;
+            }))
+            .ToList();
+        List<object> colDisplay = _colIndex is null
+            ? []
+            : _colSeen.Keys.OrderBy(key => key, comparer).ToList();
+
+        var sharedItems = new Dictionary<int, List<object>>();
+        for (int f = 0; f < _rowIndexes.Count; f++)
+            sharedItems[_rowIndexes[f]] = _rowSeenByField[f].Keys.ToList();
+        if (_colIndex is { } colField)
+            sharedItems[colField] = _colSeen.Keys.ToList();
+        foreach ((int field, Dictionary<object, int> seen) in _filterSeen)
+            sharedItems[field] = seen.Keys.ToList();
+
+        int[] IndexesOf(object[] tuple)
+        {
+            var result = new int[tuple.Length];
+            for (int f = 0; f < tuple.Length; f++)
+                result[f] = _rowSeenByField[f][tuple[f]];
+            return result;
+        }
+
+        var lines = new List<(int?[] Tuple, bool Grand)>();
+        void Emit(List<object[]> group, int level)
+        {
+            if (level == _rowIndexes.Count - 1)
+            {
+                foreach (object[] tuple in group)
+                    lines.Add((IndexesOf(tuple).Select(i => (int?)i).ToArray(), false));
+                return;
+            }
+            int index = 0;
+            while (index < group.Count)
+            {
+                int end = index + 1;
+                while (end < group.Count && Equals(group[end][level], group[index][level]))
+                    end++;
+                int?[] prefix = new int?[_rowIndexes.Count];
+                int[] firstIndexes = IndexesOf(group[index]);
+                for (int f = 0; f <= level; f++)
+                    prefix[f] = firstIndexes[f];
+                lines.Add((prefix, false));
+                Emit(group.Skip(index).Take(end - index).ToList(), level + 1);
+                index = end;
+            }
+        }
+        if (tuples.Count > 0)
+            Emit(tuples, 0);
+        lines.Add((new int?[_rowIndexes.Count], true));
+
+        return new PivotRender
+        {
+            Plan = _plan,
+            Cells = RenderCellsMulti(lines, colDisplay),
+            Ref = RenderRefMulti(lines.Count, colDisplay),
+            RowField = _rowIndex,
+            ColField = _colIndex,
+            RowFields = _rowIndexes.ToList(),
+            ColFields = _colIndex is { } cf ? [cf] : [],
+            RowLines = lines,
+            ValueIndices = _valueIndices,
+            ValueCaptions = _plan.Pivot.Values.Select(spec => spec.Caption).ToList(),
+            FilterIndices = _filterIndices,
+            FilterNames = _filterIndices.Select(index => _names![index]).ToList(),
+            RowItems = lines.Where(l => !l.Grand).Select(l => l.Tuple[0] ?? 0).ToList(),
+            ColItems = colDisplay.Select(key => _colSeen[key]).ToList(),
+            RowDisplay = _rowSeenByField[0].Keys.OrderBy(key => key, comparer).ToList(),
+            ColDisplay = colDisplay,
+            SharedItems = sharedItems,
+            ColumnNames = _names!.ToList(),
+            ValueStats = _valueStats,
+            Records = _records,
+            FirstHeaderRow = _colIndex is null ? (_plan.Pivot.Values.Count == 1 ? 1 : 0) : 1,
+            FirstDataRow = _colIndex is null ? 1 : (_plan.Pivot.Values.Count == 1 ? 2 : 3),
+        };
+    }
+
+    private string RenderRefMulti(int lineCount, List<object> colDisplay)
+    {
+        int startCol = _plan.StartColumn;
+        int startRow = _plan.StartRow;
+        int count = _plan.Pivot.Values.Count;
+        int firstDataRow = _colIndex is null ? 1 : (count == 1 ? 2 : 3);
+        int endRow = startRow + firstDataRow + lineCount - 1;
+        int endCol = _colIndex is null
+            ? startCol + count
+            : count == 1
+                ? startCol + 1 + colDisplay.Count
+                : startCol + 1 + colDisplay.Count * count + count - 1;
+        return $"{UpdaterXmlUtils.ColumnToLetters(startCol)}{startRow + 1}:"
+            + $"{UpdaterXmlUtils.ColumnToLetters(endCol)}{endRow + 1}";
+    }
+
+    private List<(int Row, int Column, object? Value)> RenderCellsMulti(
+        List<(int?[] Tuple, bool Grand)> lines, List<object> colDisplay)
+    {
+        var cells = new List<(int, int, object?)>();
+        int startCol = _plan.StartColumn;
+        int startRow = _plan.StartRow;
+        IReadOnlyList<PivotValue> specs = _plan.Pivot.Values;
+        string?[] formats = specs.Select(spec => spec.NumberFormat).ToArray();
+        int count = specs.Count;
+
+        void Put(int row, int column, object? value, string? format = null)
+        {
+            if (value is null)
+                return;
+            cells.Add((row, column, format is not null && value is not string
+                ? new FormattedCell(value, format)
+                : value));
+        }
+
+        for (int offset = 0; offset < _filterIndices.Count; offset++)
+        {
+            int pageRow = startRow - 1 - _filterIndices.Count + offset;
+            if (pageRow < 0)
+                throw new ArgumentException("pivot filters need one free row each above the pivot location");
+            Put(pageRow, startCol, _names![_filterIndices[offset]]);
+            Put(pageRow, startCol + 1, "(All)");
+        }
+
+        string FullKeyOf(int?[] tuple) => string.Join(",", tuple.Select(v => v ?? -1));
+        string PrefixKeyOf(int?[] tuple)
+        {
+            int level = 0;
+            while (level < tuple.Length && tuple[level] is not null)
+                level++;
+            return string.Join(",", tuple.Take(level).Select(v => v!.Value));
+        }
+        object? LabelOfLine((int?[] Tuple, bool Grand) line)
+        {
+            if (line.Grand)
+                return "Grand Total";
+            int level = line.Tuple.Count(v => v is not null) - 1;
+            int field = _rowIndexes[level];
+            return PivotParts.LabelOf(sharedValue(field, line.Tuple[level]!.Value));
+        }
+        object? sharedValue(int field, int sharedIndex)
+        {
+            List<object> values = _rowSeenByField[_rowIndexes.IndexOf(field)].Keys.ToList();
+            return sharedIndex >= 0 && sharedIndex < values.Count ? values[sharedIndex] : null;
+        }
+        List<PivotMetric>? MetricsFor((int?[] Tuple, bool Grand) line, object? colKey)
+        {
+            if (line.Grand)
+                return colKey is null ? _grand : _colTotals.TryGetValue(colKey, out var gt) ? gt : null;
+            string prefixKey = PrefixKeyOf(line.Tuple);
+            bool isLeaf = line.Tuple.All(v => v is not null);
+            if (colKey is null)
+            {
+                if (isLeaf)
+                    return _groupsByTuple.TryGetValue((FullKeyOf(line.Tuple), PivotParts.BlankValue), out var g) ? g : null;
+                return _rowPrefixTotals.TryGetValue(prefixKey, out var p) ? p : null;
+            }
+            return isLeaf
+                ? (_groupsByTuple.TryGetValue((FullKeyOf(line.Tuple), colKey), out var g2) ? g2 : null)
+                : (_prefixColGroups.TryGetValue((prefixKey, colKey), out var p2) ? p2 : null);
+        }
+
+        if (_colIndex is null)
+        {
+            Put(startRow, startCol, "Row Labels");
+            for (int i = 0; i < count; i++)
+                Put(startRow, startCol + 1 + i, specs[i].Caption);
+            for (int li = 0; li < lines.Count; li++)
+            {
+                int row = startRow + 1 + li;
+                Put(row, startCol, LabelOfLine(lines[li]));
+                List<PivotMetric>? metrics = MetricsFor(lines[li], null);
+                if (metrics is null)
+                    continue;
+                for (int i = 0; i < count; i++)
+                    Put(row, startCol + 1 + i, metrics[i].Result(specs[i].Function), formats[i]);
+            }
+            return cells;
+        }
+
+        int columns = colDisplay.Count;
+        if (count == 1)
+        {
+            Put(startRow, startCol, specs[0].Caption);
+            Put(startRow, startCol + 1, "Column Labels");
+            Put(startRow + 1, startCol, "Row Labels");
+            for (int offset = 0; offset < columns; offset++)
+                Put(startRow + 1, startCol + 1 + offset, PivotParts.LabelOf(colDisplay[offset]));
+            Put(startRow + 1, startCol + 1 + columns, "Grand Total");
+            for (int li = 0; li < lines.Count; li++)
+            {
+                int row = startRow + 2 + li;
+                Put(row, startCol, LabelOfLine(lines[li]));
+                for (int column = 0; column < columns; column++)
+                {
+                    List<PivotMetric>? metrics = MetricsFor(lines[li], colDisplay[column]);
+                    if (metrics is not null)
+                        Put(row, startCol + 1 + column, metrics[0].Result(specs[0].Function), formats[0]);
+                }
+                List<PivotMetric>? totalMetrics = lines[li].Grand
+                    ? _grand
+                    : lines[li].Tuple.All(v => v is not null)
+                        ? (_rowPrefixTotals.TryGetValue(FullKeyOf(lines[li].Tuple), out var rt) ? rt : null)
+                        : (_rowPrefixTotals.TryGetValue(PrefixKeyOf(lines[li].Tuple), out var pt) ? pt : null);
+                if (totalMetrics is not null)
+                    Put(row, startCol + 1 + columns, totalMetrics[0].Result(specs[0].Function), formats[0]);
+            }
+            return cells;
+        }
+
+        Put(startRow, startCol + 1, "Column Labels");
+        for (int column = 0; column < columns; column++)
+            Put(startRow + 1, startCol + 1 + column * count, PivotParts.LabelOf(colDisplay[column]));
+        int totalStart = startCol + 1 + columns * count;
+        for (int i = 0; i < count; i++)
+            Put(startRow + 1, totalStart + i, $"Total: {specs[i].Caption}");
+        Put(startRow + 2, startCol, "Row Labels");
+        for (int column = 0; column < columns; column++)
+        {
+            for (int i = 0; i < count; i++)
+                Put(startRow + 2, startCol + 1 + column * count + i, specs[i].Caption);
+        }
+        for (int li = 0; li < lines.Count; li++)
+        {
+            int row = startRow + 3 + li;
+            Put(row, startCol, LabelOfLine(lines[li]));
+            for (int column = 0; column < columns; column++)
+            {
+                List<PivotMetric>? metrics = MetricsFor(lines[li], colDisplay[column]);
+                if (metrics is null)
+                    continue;
+                for (int i = 0; i < count; i++)
+                    Put(row, startCol + 1 + column * count + i, metrics[i].Result(specs[i].Function), formats[i]);
+            }
+            List<PivotMetric>? totalMetrics = lines[li].Grand
+                ? _grand
+                : lines[li].Tuple.All(v => v is not null)
+                    ? (_rowPrefixTotals.TryGetValue(FullKeyOf(lines[li].Tuple), out var rt2) ? rt2 : null)
+                    : (_rowPrefixTotals.TryGetValue(PrefixKeyOf(lines[li].Tuple), out var pt2) ? pt2 : null);
+            if (totalMetrics is not null)
+            {
+                for (int i = 0; i < count; i++)
+                    Put(row, totalStart + i, totalMetrics[i].Result(specs[i].Function), formats[i]);
+            }
+        }
+        return cells;
+    }
+
     internal PivotRender Result()
     {
         if (_names is null)
@@ -765,6 +1130,8 @@ internal sealed class PivotFeeder
             throw new ArgumentException(
                 $"pivot source table '{_plan.Table.DisplayName}' never reached its header row; the sheet data ended before the table started");
         }
+        if (IsMultiRow)
+            return ResultMulti();
         List<object> rowDisplay = _rowSeen.Keys.OrderBy(key => key, Comparer<object>.Create(PivotParts.CompareKeys)).ToList();
         List<object> colDisplay = _colIndex is null
             ? []
@@ -1002,12 +1369,16 @@ internal static class PivotXml
         var dataFields = new HashSet<int>(render.ValueIndices);
         int rowField = render.RowField;
         int? colField = render.ColField;
+        bool multiRow = render.RowFields.Count > 1;
+        var rowFieldSet = render.RowFields.Count > 0
+            ? new HashSet<int>(render.RowFields)
+            : new HashSet<int> { rowField };
 
         var fields = new StringBuilder();
         for (int index = 0; index < pivotCount; index++)
         {
             var attrs = new StringBuilder();
-            if (index == rowField)
+            if (rowFieldSet.Contains(index))
                 attrs.Append(" axis=\"axisRow\"");
             if (index == colField)
                 attrs.Append(" axis=\"axisCol\"");
@@ -1036,8 +1407,39 @@ internal static class PivotXml
         }
 
         var rowItems = new StringBuilder();
-        for (int position = 0; position < render.RowItems.Count; position++)
-            rowItems.Append(position == 0 ? "<i><x/></i>" : $"<i><x v=\"{position}\"/></i>");
+        if (multiRow)
+        {
+            int[]? prevPinned = null;
+            foreach ((int?[] tuple, bool grand) in render.RowLines)
+            {
+                if (grand)
+                {
+                    rowItems.Append("<i t=\"grand\"><x/></i>");
+                    continue;
+                }
+                int[] pinned = tuple.TakeWhile(v => v is not null).Select(v => v!.Value).ToArray();
+                int repeat = 0;
+                if (prevPinned is not null)
+                {
+                    while (repeat < pinned.Length && repeat < prevPinned.Length && pinned[repeat] == prevPinned[repeat])
+                        repeat++;
+                }
+                var item = new StringBuilder("<i");
+                if (repeat > 0)
+                    item.Append($" r=\"{repeat}\"");
+                item.Append('>');
+                foreach (int v in pinned.Skip(repeat))
+                    item.Append(v == 0 ? "<x/>" : $"<x v=\"{v}\"/>");
+                item.Append("</i>");
+                rowItems.Append(item);
+                prevPinned = pinned;
+            }
+        }
+        else
+        {
+            for (int position = 0; position < render.RowItems.Count; position++)
+                rowItems.Append(position == 0 ? "<i><x/></i>" : $"<i><x v=\"{position}\"/></i>");
+        }
 
         int count = render.ValueCaptions.Count;
         string colXml;
@@ -1117,8 +1519,14 @@ internal static class PivotXml
             + "createdVersion=\"8\" indent=\"0\" outline=\"1\" outlineData=\"1\" multipleFieldFilters=\"0\">"
             + location
             + $"<pivotFields count=\"{pivotCount}\">{fields}</pivotFields>"
-            + $"<rowFields count=\"1\"><field x=\"{rowField}\"/></rowFields>"
-            + $"<rowItems count=\"{render.RowItems.Count + 1}\">{rowItems}<i t=\"grand\"><x/></i></rowItems>"
+            + (multiRow
+                ? $"<rowFields count=\"{render.RowFields.Count}\">"
+                    + string.Concat(render.RowFields.Select(f => $"<field x=\"{f}\"/>"))
+                    + "</rowFields>"
+                : $"<rowFields count=\"1\"><field x=\"{rowField}\"/></rowFields>")
+            + (multiRow
+                ? $"<rowItems count=\"{render.RowLines.Count}\">{rowItems}</rowItems>"
+                : $"<rowItems count=\"{render.RowItems.Count + 1}\">{rowItems}<i t=\"grand\"><x/></i></rowItems>")
             + colXml + pageXml
             + $"<dataFields count=\"{count}\">{dataFieldsXml}</dataFields>"
             + $"<pivotTableStyleInfo name=\"{PivotParts.EscapeAttribute(render.Pivot.Style)}\" showRowHeaders=\"1\" "
@@ -1459,9 +1867,33 @@ internal static class PivotBinaryXml
     {
         using var output = new MemoryStream();
         var lines = new List<byte[]>();
-        for (int position = 0; position < render.RowItems.Count; position++)
-            lines.Add(Line(0, 0, [position]));
-        lines.Add(Line(0, 0x0D, [0]));
+        if (render.RowFields.Count > 1)
+        {
+            int[]? prevPinned = null;
+            foreach ((int?[] tuple, bool grand) in render.RowLines)
+            {
+                if (grand)
+                {
+                    lines.Add(Line(0, 0x0D, [0]));
+                    continue;
+                }
+                int[] pinned = tuple.TakeWhile(v => v is not null).Select(v => v!.Value).ToArray();
+                int repeat = 0;
+                if (prevPinned is not null)
+                {
+                    while (repeat < pinned.Length && repeat < prevPinned.Length && pinned[repeat] == prevPinned[repeat])
+                        repeat++;
+                }
+                lines.Add(Line(repeat, 0, pinned.Skip(repeat).ToList()));
+                prevPinned = pinned;
+            }
+        }
+        else
+        {
+            for (int position = 0; position < render.RowItems.Count; position++)
+                lines.Add(Line(0, 0, [position]));
+            lines.Add(Line(0, 0x0D, [0]));
+        }
         WriteRecord(output, 0x12B, BitConverter.GetBytes((uint)lines.Count));
         foreach (byte[] line in lines)
             output.Write(line, 0, line.Length);
@@ -1568,11 +2000,14 @@ internal static class PivotBinaryXml
     {
         using var output = new MemoryStream();
         var dataFields = new HashSet<int>(render.ValueIndices);
+        var rowFieldSet = render.RowFields.Count > 0
+            ? new HashSet<int>(render.RowFields)
+            : new HashSet<int> { render.RowField };
         WriteRecord(output, 0x11F, BitConverter.GetBytes((uint)render.ColumnNames.Count));
         for (int index = 0; index < render.ColumnNames.Count; index++)
         {
             byte axis = 0;
-            if (index == render.RowField)
+            if (rowFieldSet.Contains(index))
                 axis |= 0x01;
             if (index == render.ColField)
                 axis |= 0x02;
@@ -1605,10 +2040,14 @@ internal static class PivotBinaryXml
         using (var rowFieldsPayload = new MemoryStream())
         {
             Span<byte> word = stackalloc byte[4];
-            BinaryPrimitives.WriteUInt32LittleEndian(word, 1);
+            List<int> rowFieldsList = render.RowFields.Count > 0 ? render.RowFields : [render.RowField];
+            BinaryPrimitives.WriteUInt32LittleEndian(word, (uint)rowFieldsList.Count);
             rowFieldsPayload.Write(word);
-            BinaryPrimitives.WriteInt32LittleEndian(word, render.RowField);
-            rowFieldsPayload.Write(word);
+            foreach (int field in rowFieldsList)
+            {
+                BinaryPrimitives.WriteInt32LittleEndian(word, field);
+                rowFieldsPayload.Write(word);
+            }
             WriteRecord(output, 0x135, rowFieldsPayload.ToArray());
         }
         WriteRecord(output, 0x136, Array.Empty<byte>());

@@ -1022,6 +1022,91 @@ public class WorkbookModelTests
         }
     }
 
+    [Theory]
+    [InlineData(".xlsx")]
+    [InlineData(".xlsb")]
+    public void Writers_MultiRowFieldPivot_RendersOutlineLayout(string extension)
+    {
+        string path = SylvanInteropTestHelpers.CreateTempExcelPath(extension);
+        try
+        {
+            var table = new ExcelTable("SalesTable", "A1:C6");
+            using (var writer = ExcelWriter.CreateWriter(path))
+            {
+                writer.AddSheet("Data");
+                writer.WriteSheet(new object?[][]
+                {
+                    ["Region", "Category", "Sales"],
+                    ["North", "Apples", 10],
+                    ["North", "Pears", 20],
+                    ["South", "Apples", 5],
+                    ["South", "Pears", 7],
+                    ["North", "Apples", 3],
+                }, new SheetOptions
+                {
+                    Tables = [table],
+                    Pivots =
+                    [
+                        new PivotTable(table, rows: new[] { "Region", "Category" },
+                            values: [new PivotValue("Sales")], location: "A1", sheet: "Summary", name: "ByRegionCat"),
+                    ],
+                }, headers: false);
+                writer.AddSheet("Summary");
+                writer.WriteSheet(new object?[][] { [null] }, headers: false);
+            }
+
+            using var reader = new XlsxOrXlsbReadOrEdit();
+            reader.Open(path);
+            var rows = reader.GetRowsOfSheet("Summary").ToList();
+            // Outline layout in A:B (anchor A1, header row 1, data from row 2):
+            // North subtotal, Apples, Pears, South subtotal, Apples, Pears, Grand Total.
+            Assert.Equal("North", rows[1][0]);
+            Assert.Equal(33L, rows[1][1]);
+            Assert.Equal("Apples", rows[2][0]);
+            Assert.Equal(13L, rows[2][1]);
+            Assert.Equal("Pears", rows[3][0]);
+            Assert.Equal(20L, rows[3][1]);
+            Assert.Equal("South", rows[4][0]);
+            Assert.Equal(12L, rows[4][1]);
+            Assert.Equal(45L, rows[7][1]);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Theory]
+    [InlineData(".xlsx")]
+    [InlineData(".xlsb")]
+    public void Workbook_EditMultiFieldLayout_Rerenders(string extension)
+    {
+        string fixture = FixturePath("multifield-pivot" + extension);
+        string output = SylvanInteropTestHelpers.CreateTempExcelPath(extension);
+        try
+        {
+            using (var workbook = Workbook.Load(fixture))
+            {
+                PivotInfo pivot = workbook["Data"].Pivots[0];
+                Assert.Equal([0, 1], pivot.RowFieldIndexes);
+                pivot.RowFieldIndexes = [1, 0];
+                workbook.Save(output);
+            }
+
+            using var reloaded = Workbook.Load(output);
+            PivotInfo edited = Assert.Single(reloaded["Data"].Pivots);
+            Assert.Equal([1, 0], edited.RowFieldIndexes);
+            // Category-major outline: Apples subtotal 18, North-under-Apples 13, Grand 45.
+            Assert.Equal(18L, reloaded["Data"]["F2"]);
+            Assert.Equal(13L, reloaded["Data"]["F3"]);
+            Assert.Equal(45L, reloaded["Data"]["F8"]);
+        }
+        finally
+        {
+            File.Delete(output);
+        }
+    }
+
     [Fact]
     public void Workbook_SaveInPlace_OverwritesSource()
     {
