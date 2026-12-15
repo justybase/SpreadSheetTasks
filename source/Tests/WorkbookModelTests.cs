@@ -741,6 +741,99 @@ public class WorkbookModelTests
         }
     }
 
+    private static Chart SampleChart() => new(
+        "bar",
+        [new ChartSeries("B2:B3", titleCell: "B1", categories: "A2:A3")],
+        title: "Sales",
+        anchor: "E2");
+
+    [Fact]
+    public void Workbook_CreateWithChartsheet_RoundTrips()
+    {
+        string path = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsx");
+        try
+        {
+            using (var workbook = Workbook.Create())
+            {
+                Worksheet data = workbook.AddSheet("Data");
+                data.AppendRow(["Quarter", "Sales"]);
+                data.AppendRow(["Q1", 10]);
+                data.AppendRow(["Q2", 30]);
+                workbook.AddChartsheet("SalesChart", SampleChart());
+                workbook.Save(path);
+            }
+
+            using (var archive = System.IO.Compression.ZipFile.OpenRead(path))
+            {
+                Assert.Contains(archive.Entries, e => e.FullName.StartsWith("xl/chartsheets/", StringComparison.Ordinal));
+            }
+
+            using var loaded = Workbook.Load(path);
+            Chartsheet chartsheet = Assert.Single(loaded.Chartsheets);
+            Assert.Equal("SalesChart", chartsheet.Name);
+            Assert.Equal("bar", chartsheet.LoadedChart?.ChartType);
+            Assert.Equal("Sales", chartsheet.LoadedChart?.Title);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void Workbook_Loaded_AddChartsheet_RoundTrips()
+    {
+        string path = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsx");
+        string output = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsx");
+        try
+        {
+            using (var writer = new XlsxWriter(path))
+            {
+                writer.AddSheet("Data");
+                writer.WriteSheet(new object?[][]
+                {
+                    ["Quarter", "Sales"],
+                    ["Q1", 10],
+                    ["Q2", 30],
+                }, headers: false);
+            }
+
+            using (var workbook = Workbook.Load(path))
+            {
+                workbook.AddChartsheet("SalesChart", SampleChart());
+                workbook.Save(output);
+            }
+
+            using var reloaded = Workbook.Load(output);
+            Chartsheet chartsheet = Assert.Single(reloaded.Chartsheets);
+            Assert.Equal("SalesChart", chartsheet.Name);
+            Assert.Equal("bar", chartsheet.LoadedChart?.ChartType);
+        }
+        finally
+        {
+            File.Delete(path);
+            File.Delete(output);
+        }
+    }
+
+    [Fact]
+    public void Workbook_CreateChartsheet_XlsbRefused()
+    {
+        string path = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsb");
+        try
+        {
+            using var workbook = Workbook.Create();
+            workbook.AddSheet("Data").AppendRow(["x"]);
+            workbook.AddChartsheet("SalesChart", SampleChart());
+            Assert.Throws<UnsupportedFeatureException>(() => workbook.Save(path));
+            Assert.False(File.Exists(path));
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
     [Fact]
     public void Workbook_SaveInPlace_OverwritesSource()
     {

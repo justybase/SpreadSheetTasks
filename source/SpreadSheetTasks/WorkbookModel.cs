@@ -57,9 +57,23 @@ public sealed class Workbook : IDisposable
         {
             reader.Open(path);
             isXlsb = reader.IsXlsbMode;
+            HashSet<string> chartsheetNameSet = remote
+                ? new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                : DetectChartsheetNames(Path.GetFullPath(path), isXlsb);
             foreach (string sheetName in reader.GetSheetNames())
             {
-                reader.ActualSheetName = sheetName;
+                if (chartsheetNameSet.Contains(sheetName))
+                    continue;
+                try
+                {
+                    reader.ActualSheetName = sheetName;
+                }
+                catch (KeyNotFoundException)
+                {
+                    // A chartsheet (or other non-worksheet) entry the reader
+                    // cannot open as a worksheet: it is exposed via Chartsheets.
+                    continue;
+                }
                 var cells = new Dictionary<(int Row, int Column), object?>();
                 while (reader.Read())
                 {
@@ -91,6 +105,38 @@ public sealed class Workbook : IDisposable
             workbook.ParseLoadedCharts(Path.GetFullPath(path), isXlsb);
         }
         return workbook;
+    }
+
+    private readonly List<Chartsheet> _chartsheets = [];
+
+    /// <summary>Chartsheets in this workbook (loaded ones parsed on <see cref="Load"/>; added ones pending save).</summary>
+    public IReadOnlyList<Chartsheet> Chartsheets
+    {
+        get
+        {
+            ThrowIfDisposed();
+            return _chartsheets;
+        }
+    }
+
+    /// <summary>
+    /// Adds a chartsheet holding <paramref name="chart"/> over the source
+    /// worksheet's data (first worksheet by default). Written on save
+    /// (XLSX workbooks only).
+    /// </summary>
+    public Chartsheet AddChartsheet(string name, Chart chart, string? sourceSheet = null)
+    {
+        ThrowIfDisposed();
+        ValidateSheetName(name);
+        ArgumentNullException.ThrowIfNull(chart);
+        if (_sheets.Any(sheet => string.Equals(sheet.Name, name, StringComparison.OrdinalIgnoreCase))
+            || _chartsheets.Any(sheet => string.Equals(sheet.Name, name, StringComparison.OrdinalIgnoreCase)))
+        {
+            throw new ArgumentException($"A sheet named '{name}' already exists.", nameof(name));
+        }
+        var chartsheet = new Chartsheet(name) { Chart = chart, SourceSheetName = sourceSheet };
+        _chartsheets.Add(chartsheet);
+        return chartsheet;
     }
 
     /// <summary>Named cell styles registered on this workbook (Normal first for loaded files).</summary>
@@ -584,20 +630,69 @@ public sealed class Workbook : IDisposable
         return bySheet;
     }
 
+    private static HashSet<string> DetectChartsheetNames(string fullPath, bool isXlsb)
+    {
+        var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            using var archive = ZipFile.OpenRead(fullPath);
+            if (isXlsb)
+            {
+                byte[]? workbookBytes = ReadEntryBytes(archive, "xl/workbook.bin");
+                if (workbookBytes is null)
+                    return result;
+                Dictionary<string, string> relTypes = ReadTypedRelationships(archive, "xl/_rels/workbook.bin.rels")
+                    .ToDictionary(r => r.Id, r => r.Type, StringComparer.Ordinal);
+                foreach (var record in XlsbFormulaContext.ReadRecords(workbookBytes))
+                {
+                    if (record.Id != 0x9C || record.DataEnd - record.DataStart < 12)
+                        continue;
+                    int cursor = record.DataStart + 8;
+                    (string relId, int afterRel) = ReadWideString(workbookBytes, cursor, record.DataEnd);
+                    (string name, _) = ReadWideString(workbookBytes, afterRel, record.DataEnd);
+                    if (relTypes.TryGetValue(relId, out string? type)
+                        && type.EndsWith("/chartsheet", StringComparison.Ordinal))
+                    {
+                        result.Add(name);
+                    }
+                }
+            }
+            else
+            {
+                byte[]? workbookBytes = ReadEntryBytes(archive, "xl/workbook.xml");
+                if (workbookBytes is null)
+                    return result;
+                XNamespace relNs = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+                Dictionary<string, string> relTypes = ReadTypedRelationships(archive, "xl/_rels/workbook.xml.rels")
+                    .ToDictionary(r => r.Id, r => r.Type, StringComparer.Ordinal);
+                using var wbStream = new MemoryStream(workbookBytes, writable: false);
+                XDocument workbook = XDocument.Load(wbStream);
+                XNamespace ns = workbook.Root!.Name.Namespace;
+                foreach (XElement sheetElement in workbook.Root.Element(ns + "sheets")?.Elements(ns + "sheet") ?? [])
+                {
+                    string? rid = sheetElement.Attribute(relNs + "id")?.Value;
+                    if (rid is not null && relTypes.TryGetValue(rid, out string? type)
+                        && type.EndsWith("/chartsheet", StringComparison.Ordinal))
+                    {
+                        result.Add(sheetElement.Attribute("name")?.Value ?? string.Empty);
+                    }
+                }
+            }
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException or System.Xml.XmlException)
+        {
+            // Detection is best-effort; the per-sheet catch in Load is the fallback.
+        }
+        return result;
+    }
+
     private void ParseLoadedCharts(string fullPath, bool isXlsb)
     {
         try
         {
             using var archive = ZipFile.OpenRead(fullPath);
-            Dictionary<string, List<ChartInfo>> bySheet;
-            if (isXlsb)
-            {
-                bySheet = ParseChartsCommon(archive, isXlsb: true);
-            }
-            else
-            {
-                bySheet = ParseChartsCommon(archive, isXlsb: false);
-            }
+            (Dictionary<string, List<ChartInfo>> bySheet, List<string> chartsheetNames) =
+                ParseChartsCommon(archive, isXlsb);
             foreach (Worksheet sheet in _sheets)
             {
                 if (bySheet.TryGetValue(sheet.Name, out var charts))
@@ -607,6 +702,14 @@ public sealed class Workbook : IDisposable
                     sheet.SetCharts(charts);
                 }
             }
+            foreach (string chartsheetName in chartsheetNames)
+            {
+                _chartsheets.Add(new Chartsheet(chartsheetName)
+                {
+                    LoadedChart = bySheet.TryGetValue(chartsheetName, out var charts) ? charts.FirstOrDefault() : null,
+                    Saved = true,
+                });
+            }
         }
         catch (Exception ex) when (ex is InvalidDataException or IOException or System.Xml.XmlException or KeyNotFoundException)
         {
@@ -614,16 +717,19 @@ public sealed class Workbook : IDisposable
         }
     }
 
-    private static Dictionary<string, List<ChartInfo>> ParseChartsCommon(ZipArchive archive, bool isXlsb)
+    private static (Dictionary<string, List<ChartInfo>> BySheet, List<string> ChartsheetNames) ParseChartsCommon(ZipArchive archive, bool isXlsb)
     {
         var bySheet = new Dictionary<string, List<ChartInfo>>(StringComparer.OrdinalIgnoreCase);
+        var chartsheetNames = new List<string>();
         var sheetNameByPart = new Dictionary<string, string>(StringComparer.Ordinal);
         if (isXlsb)
         {
             byte[]? workbookBytes = ReadEntryBytes(archive, "xl/workbook.bin");
             if (workbookBytes is null)
-                return bySheet;
+                return (bySheet, chartsheetNames);
             Dictionary<string, string> wbRels = ReadRelationships(archive, "xl/_rels/workbook.bin.rels");
+            Dictionary<string, string> wbRelTypes = ReadTypedRelationships(archive, "xl/_rels/workbook.bin.rels")
+                .ToDictionary(r => r.Id, r => r.Type, StringComparer.Ordinal);
             foreach (var record in XlsbFormulaContext.ReadRecords(workbookBytes))
             {
                 if (record.Id != 0x9C || record.DataEnd - record.DataStart < 12)
@@ -632,25 +738,41 @@ public sealed class Workbook : IDisposable
                 (string relId, int afterRel) = ReadWideString(workbookBytes, cursor, record.DataEnd);
                 (string name, _) = ReadWideString(workbookBytes, afterRel, record.DataEnd);
                 if (relId.Length > 0 && wbRels.TryGetValue(relId, out string? target))
+                {
                     sheetNameByPart[NormalizePivotTarget("xl", target)] = name;
+                    if (wbRelTypes.TryGetValue(relId, out string? relType)
+                        && relType.EndsWith("/chartsheet", StringComparison.Ordinal))
+                    {
+                        chartsheetNames.Add(name);
+                    }
+                }
             }
         }
         else
         {
             byte[]? workbookBytes = ReadEntryBytes(archive, "xl/workbook.xml");
             if (workbookBytes is null)
-                return bySheet;
+                return (bySheet, chartsheetNames);
             XNamespace relNs = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
             using var wbStream = new MemoryStream(workbookBytes, writable: false);
             XDocument workbook = XDocument.Load(wbStream);
             XNamespace ns = workbook.Root!.Name.Namespace;
             Dictionary<string, string> wbRels = ReadRelationships(archive, "xl/_rels/workbook.xml.rels");
+            Dictionary<string, string> wbRelTypes = ReadTypedRelationships(archive, "xl/_rels/workbook.xml.rels")
+                .ToDictionary(r => r.Id, r => r.Type, StringComparer.Ordinal);
             foreach (XElement sheetElement in workbook.Root.Element(ns + "sheets")?.Elements(ns + "sheet") ?? [])
             {
                 string sheetName = sheetElement.Attribute("name")?.Value ?? string.Empty;
                 string? rid = sheetElement.Attribute(relNs + "id")?.Value;
                 if (rid is not null && wbRels.TryGetValue(rid, out string? target))
+                {
                     sheetNameByPart[NormalizePivotTarget("xl", target)] = sheetName;
+                    if (wbRelTypes.TryGetValue(rid, out string? relType)
+                        && relType.EndsWith("/chartsheet", StringComparison.Ordinal))
+                    {
+                        chartsheetNames.Add(sheetName);
+                    }
+                }
             }
         }
 
@@ -674,7 +796,7 @@ public sealed class Workbook : IDisposable
             XDocument drawing = XDocument.Load(drawingStream);
             var charts = new List<ChartInfo>();
             foreach (XElement anchorElement in drawing.Root!.Descendants()
-                .Where(e => e.Name.LocalName is "oneCellAnchor" or "twoCellAnchor"))
+                .Where(e => e.Name.LocalName is "oneCellAnchor" or "twoCellAnchor" or "absoluteAnchor"))
             {
                 string? name = anchorElement.Descendants().FirstOrDefault(e => e.Name.LocalName == "cNvPr")?.Attribute("name")?.Value;
                 XElement? chartElement = anchorElement.Descendants().FirstOrDefault(e => e.Name.LocalName == "chart");
@@ -699,7 +821,7 @@ public sealed class Workbook : IDisposable
             if (charts.Count > 0)
                 bySheet[sheetName] = charts;
         }
-        return bySheet;
+        return (bySheet, chartsheetNames);
     }
 
     private static ChartInfo ParseChartXml(byte[] bytes, string name, string? anchor)
@@ -1602,6 +1724,21 @@ public sealed class Workbook : IDisposable
         List<NamedStyle> pendingNamedStyles = _namedStyles
             .Where(style => !_persistedNamedStyles.Contains(style.Name))
             .ToList();
+        List<Chartsheet> pendingChartsheets = _chartsheets
+            .Where(sheet => sheet.Chart is not null && !sheet.Saved)
+            .ToList();
+        string ResolveChartsheetSource(Chartsheet chartsheet)
+        {
+            string source = chartsheet.SourceSheetName ?? _sheets[0].Name;
+            if (_sheets.All(sheet => !string.Equals(sheet.Name, source, StringComparison.OrdinalIgnoreCase)))
+                throw new ArgumentException($"chartsheet '{chartsheet.Name}' source worksheet '{source}' was not found");
+            return source;
+        }
+        if (_isXlsb && pendingChartsheets.Count > 0)
+        {
+            throw new UnsupportedFeatureException(
+                "adding chartsheets to an XLSB workbook is not supported yet; chartsheets can be added to XLSX workbooks");
+        }
         void ApplyChartEdits(Worksheet sheet,
             Action<string, string?> setTitle,
             Action<string, int, string, string> setFormula,
@@ -1640,6 +1777,11 @@ public sealed class Workbook : IDisposable
         {
             foreach (NamedStyle style in pendingNamedStyles)
                 xlsxUpdater.AddNamedStyle(style);
+            foreach (Chartsheet chartsheet in pendingChartsheets)
+            {
+                string source = ResolveChartsheetSource(chartsheet);
+                xlsxUpdater.AddChartsheet(chartsheet.Name, ChartParts.BuildChartXml(chartsheet.Chart!, source));
+            }
             foreach (Worksheet sheet in _sheets)
             {
                 foreach ((string oldName, string newName) in sheet.RenamedSlicers)
@@ -1764,6 +1906,8 @@ public sealed class Workbook : IDisposable
             sheet.AcceptChanges();
         foreach (NamedStyle style in _namedStyles)
             _persistedNamedStyles.Add(style.Name);
+        foreach (Chartsheet chartsheet in pendingChartsheets)
+            chartsheet.Saved = true;
         _originalSheetOrder = _sheets.Select(sheet => sheet.Name).ToList();
         if (path is not null)
         {
@@ -1999,6 +2143,14 @@ public sealed class Workbook : IDisposable
             throw new ArgumentException(
                 $"Unsupported workbook extension '{extension}'; expected '.xlsx', '.xlsm' or '.xlsb'.", nameof(path));
         }
+        List<Chartsheet> pendingChartsheets = _chartsheets
+            .Where(sheet => sheet.Chart is not null && !sheet.Saved)
+            .ToList();
+        if (isXlsb && pendingChartsheets.Count > 0)
+        {
+            throw new UnsupportedFeatureException(
+                "adding chartsheets to an XLSB workbook is not supported yet; chartsheets can be added to XLSX workbooks");
+        }
         var stylesByName = new Dictionary<string, NamedStyle>(StringComparer.OrdinalIgnoreCase);
         foreach (NamedStyle style in _namedStyles)
             stylesByName[style.Name] = style;
@@ -2023,6 +2175,20 @@ public sealed class Workbook : IDisposable
                 writer.AddSheet(sheet.Name);
                 writer.WriteSheet(sheet.GetValuesWithStyles(stylesByName), headers: false);
             }
+        }
+        if (!isXlsb && pendingChartsheets.Count > 0)
+        {
+            using var updater = new XlsxUpdater(fullPath);
+            foreach (Chartsheet chartsheet in pendingChartsheets)
+            {
+                string source = chartsheet.SourceSheetName ?? _sheets[0].Name;
+                if (_sheets.All(sheet => !string.Equals(sheet.Name, source, StringComparison.OrdinalIgnoreCase)))
+                    throw new ArgumentException($"chartsheet '{chartsheet.Name}' source worksheet '{source}' was not found");
+                updater.AddChartsheet(chartsheet.Name, ChartParts.BuildChartXml(chartsheet.Chart!, source));
+            }
+            updater.Save();
+            foreach (Chartsheet chartsheet in pendingChartsheets)
+                chartsheet.Saved = true;
         }
         foreach (NamedStyle style in _namedStyles)
             _persistedNamedStyles.Add(style.Name);
@@ -2288,6 +2454,30 @@ public sealed class ChartInfo
         OriginalTitle = Title;
         OriginalSeries = Series.Select(s => s.Copy()).ToList();
     }
+}
+
+/// <summary>
+/// A chartsheet: a sheet holding one chart over a worksheet's data. For
+/// loaded workbooks <see cref="LoadedChart"/> carries the parsed chart; for
+/// chartsheets added with <see cref="Workbook.AddChartsheet"/> <see cref="Chart"/>
+/// holds the creation chart until it is written on save (XLSX only).
+/// </summary>
+public sealed class Chartsheet
+{
+    internal Chartsheet(string name) => Name = name;
+
+    public string Name { get; }
+
+    /// <summary>The creation chart for a pending chartsheet added in this session.</summary>
+    public Chart? Chart { get; set; }
+
+    /// <summary>The parsed chart for a chartsheet loaded from the file.</summary>
+    public ChartInfo? LoadedChart { get; internal set; }
+
+    /// <summary>Source worksheet name for the chart's data (null: first worksheet).</summary>
+    public string? SourceSheetName { get; init; }
+
+    internal bool Saved { get; set; }
 }
 
 /// <summary>
