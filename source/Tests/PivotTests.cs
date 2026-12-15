@@ -172,6 +172,116 @@ public class PivotTests
     }
 
     [Fact]
+    public void XlsxWriter_PivotSlicerAndTimeline_WriteParts()
+    {
+        string path = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsx");
+        try
+        {
+            using (var writer = new XlsxWriter(path))
+            {
+                writer.AddSheet("Data");
+                var table = new ExcelTable("SalesTable", "A1:C4");
+                writer.WriteSheet(new object?[][]
+                {
+                    ["Region", "When", "Sales"],
+                    ["North", new DateTime(2024, 1, 15), 1300],
+                    ["South", new DateTime(2024, 6, 20), 1600],
+                    ["North", new DateTime(2024, 11, 5), 1400],
+                }, new SheetOptions
+                {
+                    Tables = [table],
+                    Pivots =
+                    [
+                        new PivotTable(
+                            table, rows: "Region",
+                            values: [new PivotValue("Sales")],
+                            location: "A6", name: "ByRegion"),
+                    ],
+                    PivotSlicers =
+                    [
+                        new PivotSlicer("ByRegion", "Region", anchor: "E2"),
+                    ],
+                    Timelines =
+                    [
+                        new Timeline("ByRegion", "When", anchor: "E5"),
+                    ],
+                }, headers: false);
+            }
+
+            string slicerPart = ReadEntry(path, "xl/slicers/slicer1.xml");
+            Assert.Contains("<slicer name=\"Region\" cache=\"Slicer_Region\" caption=\"Region\" rowHeight=\"241300\"/>", slicerPart);
+
+            string slicerCache = ReadEntry(path, "xl/slicerCaches/slicerCache1.xml");
+            Assert.Contains("name=\"Slicer_Region\" sourceName=\"Region\"", slicerCache);
+            Assert.Contains("<pivotTable tabId=\"1\" name=\"ByRegion\"/>", slicerCache);
+            Assert.Contains("<items count=\"2\"><i x=\"0\" s=\"1\"/><i x=\"1\" s=\"1\"/></items>", slicerCache);
+
+            string timelinePart = ReadEntry(path, "xl/timelines/timeline1.xml");
+            Assert.Contains("<timeline name=\"When\" cache=\"Timeline_When\" caption=\"When\"", timelinePart);
+            Assert.Contains("scrollPosition=\"2024-01-01T00:00:00\"", timelinePart);
+
+            string timelineCache = ReadEntry(path, "xl/timelineCaches/timelineCache1.xml");
+            Assert.Contains("name=\"Timeline_When\" sourceName=\"When\"", timelineCache);
+            Assert.Contains("startDate=\"2024-01-01T00:00:00\" endDate=\"2025-01-01T00:00:00\"", timelineCache);
+
+            string cacheDef = ReadEntry(path, "xl/pivotCache/pivotCacheDefinition1.xml");
+            Assert.Contains("<x14:pivotCacheDefinition pivotCacheId=\"", cacheDef);
+
+            string drawing = ReadEntry(path, "xl/drawings/drawing1.xml");
+            Assert.Contains("<sle:slicer", drawing);
+            Assert.Contains("<tsle:timeslicer", drawing);
+
+            string sheet = ReadEntry(path, "xl/worksheets/sheet1.xml");
+            Assert.Contains("<x14:slicerList>", sheet);
+            Assert.Contains("<x15:timelineRefs>", sheet);
+
+            string workbook = ReadEntry(path, "xl/workbook.xml");
+            Assert.Contains("<definedName name=\"Slicer_Region\">#N/A</definedName>", workbook);
+            Assert.Contains("<definedName name=\"Timeline_When\">#N/A</definedName>", workbook);
+            Assert.Contains("<x15:slicerCaches>", workbook);
+            Assert.Contains("<x15:timelineCacheRefs>", workbook);
+
+            string contentTypes = ReadEntry(path, "[Content_Types].xml");
+            Assert.Contains("timelines/timeline1.xml", contentTypes);
+            Assert.Contains("timelineCaches/timelineCache1.xml", contentTypes);
+
+            string sheetRels = ReadEntry(path, "xl/worksheets/_rels/sheet1.xml.rels");
+            Assert.Contains("relationships/timeline\" Target=\"../timelines/timeline1.xml\"", sheetRels);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void XlsbWriter_PivotSlicers_RefusedForNow()
+    {
+        string path = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsb");
+        try
+        {
+            using var writer = new XlsbWriter(path);
+            writer.AddSheet("Data");
+            Assert.Throws<UnsupportedFeatureException>(() => writer.WriteSheet(SalesRows(), new SheetOptions
+            {
+                Tables = [SalesTable()],
+                Pivots =
+                [
+                    new PivotTable(
+                        SalesTable(), rows: "Region",
+                        values: [new PivotValue("Sales")], location: "A6"),
+                ],
+                PivotSlicers = [new PivotSlicer("PivotTable1", "Region", anchor: "E2")],
+            }, headers: false));
+        }
+        finally
+        {
+            if (File.Exists(path))
+                File.Delete(path);
+        }
+    }
+
+    [Fact]
     public void XlsxWriter_Pivot_InsideDataThrows()
     {
         string path = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsx");

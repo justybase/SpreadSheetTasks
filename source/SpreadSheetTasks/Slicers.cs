@@ -67,6 +67,118 @@ public sealed class Slicer
     public string CacheName => "Slicer_" + Regex.Replace(Column, @"\W", "_", RegexOptions.CultureInvariant);
 }
 
+/// <summary>
+/// A slicer filtering one field of the pivot table <see cref="Pivot"/>
+/// written by the same call, placed on the sheet being written at
+/// <see cref="Anchor"/> and starting with every item selected.
+/// </summary>
+public sealed class PivotSlicer
+{
+    public PivotSlicer(
+        string pivot,
+        string field,
+        string anchor = "H2",
+        int width = 144,
+        int height = 180,
+        string? caption = null,
+        string? name = null,
+        int columns = 1)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(pivot, nameof(pivot));
+        ArgumentException.ThrowIfNullOrEmpty(field, nameof(field));
+        ArgumentNullException.ThrowIfNull(anchor);
+        var bounds = A1Reference.ParseRangeBounds(anchor);
+        if (bounds.FirstColumn != bounds.LastColumn || bounds.FirstRow != bounds.LastRow)
+            throw new ArgumentException($"slicer anchor must be a single cell, got '{anchor}'", nameof(anchor));
+        if (width <= 0)
+            throw new ArgumentException("slicer width must be a positive integer", nameof(width));
+        if (height <= 0)
+            throw new ArgumentException("slicer height must be a positive integer", nameof(height));
+        if (columns <= 0)
+            throw new ArgumentException("slicer columns must be a positive integer", nameof(columns));
+        if (caption is not null && caption.Length == 0)
+            throw new ArgumentException("pivot slicer caption must be a non-empty string or null", nameof(caption));
+        if (name is not null && name.Length == 0)
+            throw new ArgumentException("pivot slicer name must be a non-empty string or null", nameof(name));
+        Pivot = pivot;
+        Field = field;
+        Anchor = anchor;
+        Width = width;
+        Height = height;
+        Caption = caption;
+        Name = name;
+        Columns = columns;
+    }
+
+    public string Pivot { get; }
+    public string Field { get; }
+    public string Anchor { get; }
+    public int Width { get; }
+    public int Height { get; }
+    public string? Caption { get; }
+    public string? Name { get; }
+    public int Columns { get; }
+
+    public string DisplayName => Name ?? Field;
+    public string DisplayCaption => Caption ?? Field;
+    public string CacheName => "Slicer_" + Regex.Replace(Field, @"\W", "_", RegexOptions.CultureInvariant);
+}
+
+/// <summary>
+/// A timeline filtering one date field of the pivot table <see cref="Pivot"/>
+/// written by the same call. The timeline covers the field's whole date
+/// range at the month level and starts unfiltered.
+/// </summary>
+public sealed class Timeline
+{
+    public Timeline(
+        string pivot,
+        string field,
+        string anchor = "H2",
+        int width = 220,
+        int height = 80,
+        string? caption = null,
+        string? name = null)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(pivot, nameof(pivot));
+        ArgumentException.ThrowIfNullOrEmpty(field, nameof(field));
+        ArgumentNullException.ThrowIfNull(anchor);
+        var bounds = A1Reference.ParseRangeBounds(anchor);
+        if (bounds.FirstColumn != bounds.LastColumn || bounds.FirstRow != bounds.LastRow)
+            throw new ArgumentException($"slicer anchor must be a single cell, got '{anchor}'", nameof(anchor));
+        if (width <= 0)
+            throw new ArgumentException("slicer width must be a positive integer", nameof(width));
+        if (height <= 0)
+            throw new ArgumentException("slicer height must be a positive integer", nameof(height));
+        if (caption is not null && caption.Length == 0)
+            throw new ArgumentException("timeline caption must be a non-empty string or null", nameof(caption));
+        if (name is not null && name.Length == 0)
+            throw new ArgumentException("timeline name must be a non-empty string or null", nameof(name));
+        Pivot = pivot;
+        Field = field;
+        Anchor = anchor;
+        Width = width;
+        Height = height;
+        Caption = caption;
+        Name = name;
+    }
+
+    public string Pivot { get; }
+    public string Field { get; }
+    public string Anchor { get; }
+    public int Width { get; }
+    public int Height { get; }
+    public string? Caption { get; }
+    public string? Name { get; }
+
+    /// <summary>Always 1: a timeline lays its levels out vertically, one column wide.</summary>
+    public int Columns => 1;
+
+    public string DisplayName => Name ?? Field;
+    public string DisplayCaption => Caption ?? Field;
+    public string CacheName => "Timeline_" + Regex.Replace(Field, @"\W", "_", RegexOptions.CultureInvariant);
+}
+
 /// <summary>Table-slicer part and drawing-frame builders, ported from xlspy's slicers module.</summary>
 internal static class SlicerParts
 {
@@ -184,6 +296,275 @@ internal static class SlicerParts
             .Append("<a:ln w=\"1\"><a:solidFill><a:prstClr val=\"green\"/></a:solidFill></a:ln></spPr>")
             .Append("<txBody><a:bodyPr vertOverflow=\"clip\" horzOverflow=\"clip\"/><a:lstStyle/>")
             .Append($"<a:p><a:r><a:rPr lang=\"en-US\" sz=\"1100\"/><a:t>{EscapeText(FallbackText)}</a:t>")
+            .Append("</a:r></a:p></txBody></sp>")
+            .Append("</mc:Fallback></mc:AlternateContent>")
+            .Append("<clientData/></oneCellAnchor>");
+        return builder.ToString();
+    }
+
+    internal static List<PivotSlicer> NormalizePivotSlicers(
+        PivotSlicer[] slicers,
+        IReadOnlyList<PivotPlan> plans,
+        HashSet<string> usedNames,
+        HashSet<string> usedCaches,
+        HashSet<string> usedTargets)
+    {
+        if (slicers.Length == 0)
+            return [];
+        var byName = new Dictionary<string, PivotPlan>(StringComparer.OrdinalIgnoreCase);
+        foreach (PivotPlan plan in plans)
+            byName[plan.Name] = plan;
+        var result = new List<PivotSlicer>(slicers.Length);
+        foreach (PivotSlicer slicer in slicers)
+        {
+            if (slicer is null)
+                throw new ArgumentException("pivot_slicers must be PivotSlicer instances");
+            if (!byName.TryGetValue(slicer.Pivot, out PivotPlan? plan))
+                throw new ArgumentException($"pivot slicer pivot '{slicer.Pivot}' is not a pivot written to this sheet");
+            var fields = plan.Pivot.Rows.Concat(plan.Pivot.Columns).Concat(plan.Pivot.Filters);
+            if (!fields.Any(name => string.Equals(name, slicer.Field, StringComparison.OrdinalIgnoreCase)))
+                throw new ArgumentException($"pivot field '{slicer.Field}' is not a field of pivot '{slicer.Pivot}'");
+            string targetKey = $"pivot:{slicer.Pivot.ToLowerInvariant()}{slicer.Field.ToLowerInvariant()}";
+            if (usedTargets.Contains(targetKey))
+                throw new ArgumentException($"field '{slicer.Field}' of pivot '{slicer.Pivot}' already has a slicer");
+            if (usedNames.Contains(slicer.DisplayName))
+                throw new ArgumentException($"duplicate slicer name '{slicer.DisplayName}'; pass name=");
+            if (usedCaches.Contains(slicer.CacheName))
+                throw new ArgumentException($"slicer cache name '{slicer.CacheName}' is already used by another slicer");
+            usedNames.Add(slicer.DisplayName);
+            usedCaches.Add(slicer.CacheName);
+            usedTargets.Add(targetKey);
+            result.Add(slicer);
+        }
+        return result;
+    }
+
+    internal static List<Timeline> NormalizeTimelines(
+        Timeline[] timelines,
+        IReadOnlyList<PivotPlan> plans,
+        IReadOnlyList<ExcelTable> tables,
+        HashSet<string> usedNames,
+        HashSet<string> usedCaches,
+        HashSet<string> usedTargets)
+    {
+        if (timelines.Length == 0)
+            return [];
+        var byName = new Dictionary<string, PivotPlan>(StringComparer.OrdinalIgnoreCase);
+        foreach (PivotPlan plan in plans)
+            byName[plan.Name] = plan;
+        var tablesByName = new Dictionary<string, ExcelTable>(StringComparer.OrdinalIgnoreCase);
+        foreach (ExcelTable table in tables)
+            tablesByName[table.DisplayName] = table;
+        var result = new List<Timeline>(timelines.Length);
+        foreach (Timeline timeline in timelines)
+        {
+            if (timeline is null)
+                throw new ArgumentException("timelines must be Timeline instances");
+            if (!byName.TryGetValue(timeline.Pivot, out PivotPlan? plan))
+                throw new ArgumentException($"timeline pivot '{timeline.Pivot}' is not a pivot written to this sheet");
+            var axisFields = plan.Pivot.Rows.Concat(plan.Pivot.Columns).Concat(plan.Pivot.Filters);
+            bool isAxisField = axisFields.Any(name =>
+                string.Equals(name, timeline.Field, StringComparison.OrdinalIgnoreCase));
+            if (!isAxisField
+                && tablesByName.TryGetValue(plan.Pivot.Source, out ExcelTable? table)
+                && table.Columns is not null
+                && !table.Columns.Any(name => string.Equals(name, timeline.Field, StringComparison.OrdinalIgnoreCase)))
+            {
+                throw new ArgumentException($"pivot field '{timeline.Field}' is not a field of pivot '{timeline.Pivot}'");
+            }
+            string targetKey = $"timeline:{timeline.Pivot.ToLowerInvariant()}{timeline.Field.ToLowerInvariant()}";
+            if (usedTargets.Contains(targetKey))
+                throw new ArgumentException($"field '{timeline.Field}' of pivot '{timeline.Pivot}' already has a timeline");
+            if (usedNames.Contains(timeline.DisplayName))
+                throw new ArgumentException($"duplicate timeline name '{timeline.DisplayName}'; pass name=");
+            if (usedCaches.Contains(timeline.CacheName))
+                throw new ArgumentException($"timeline cache name '{timeline.CacheName}' is already used by another slicer");
+            usedNames.Add(timeline.DisplayName);
+            usedCaches.Add(timeline.CacheName);
+            usedTargets.Add(targetKey);
+            result.Add(timeline);
+        }
+        return result;
+    }
+
+    internal static (DateOnly Start, DateOnly End) TimelineBounds(PivotRender render, int fieldIndex, string pivotName, string field)
+    {
+        var dates = new List<DateOnly>();
+        if (render.SharedItems.TryGetValue(fieldIndex, out List<object>? items))
+        {
+            foreach (object value in items)
+            {
+                switch (value)
+                {
+                    case DateTime dt:
+                        dates.Add(DateOnly.FromDateTime(dt));
+                        break;
+                    case DateOnly date:
+                        dates.Add(date);
+                        break;
+                    case null:
+                        break;
+                    default:
+                        if (!ReferenceEquals(value, PivotParts.BlankValue) && value is not string { Length: 0 })
+                            throw new ArgumentException($"timeline field '{field}' of pivot '{pivotName}' holds non-dates");
+                        break;
+                }
+            }
+        }
+        if (dates.Count == 0)
+        {
+            if (!render.ValueStats.TryGetValue(fieldIndex, out PivotStats? stats) || stats.Dates == 0)
+                throw new ArgumentException($"timeline field '{field}' of pivot '{pivotName}' has no dates");
+            if (stats.Count > 0 || stats.Text)
+                throw new ArgumentException($"timeline field '{field}' of pivot '{pivotName}' holds non-dates");
+            return (new DateOnly(stats.LowDate!.Value.Year, 1, 1),
+                new DateOnly(stats.HighDate!.Value.Year + 1, 1, 1));
+        }
+        return (new DateOnly(dates.Min().Year, 1, 1), new DateOnly(dates.Max().Year + 1, 1, 1));
+    }
+
+    internal static uint PivotCacheUid(string pivotName)
+    {
+        byte[] namespaceBytes = Convert.FromHexString("6ba7b8119dad11d180b400c04fd430c8");
+        byte[] nameBytes = Encoding.UTF8.GetBytes($"xlspy:pivot-slicer-cache:{pivotName}");
+        byte[] input = new byte[namespaceBytes.Length + nameBytes.Length];
+        namespaceBytes.CopyTo(input, 0);
+        nameBytes.CopyTo(input, namespaceBytes.Length);
+        byte[] hash = System.Security.Cryptography.SHA1.HashData(input);
+        // Python's uuid5().int & 0xFFFFFFFF: the low 32 bits of the big-endian UUID.
+        uint value = ((uint)hash[12] << 24) | ((uint)hash[13] << 16) | ((uint)hash[14] << 8) | hash[15];
+        return value == 0 ? 1u : value;
+    }
+
+    internal static string BuildPivotSlicerCacheXml(PivotSlicer slicer, string pivotName, int tabId, uint cacheId, int itemCount)
+    {
+        var items = new StringBuilder();
+        for (int i = 0; i < itemCount; i++)
+            items.Append($"<i x=\"{i.ToString(CultureInfo.InvariantCulture)}\" s=\"1\"/>");
+        return "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            + $"<slicerCacheDefinition xmlns=\"{X14Namespace}\" "
+            + $"name=\"{EscapeAttribute(slicer.CacheName)}\" sourceName=\"{EscapeAttribute(slicer.Field)}\">"
+            + $"<pivotTables><pivotTable tabId=\"{tabId.ToString(CultureInfo.InvariantCulture)}\" name=\"{EscapeAttribute(pivotName)}\"/></pivotTables>"
+            + $"<data><tabular pivotCacheId=\"{cacheId.ToString(CultureInfo.InvariantCulture)}\"><items count=\"{itemCount.ToString(CultureInfo.InvariantCulture)}\">{items}</items></tabular></data>"
+            + "</slicerCacheDefinition>";
+    }
+
+    private static string TimelineDateText(DateOnly value)
+        => value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + "T00:00:00";
+
+    internal static string BuildTimelineCacheXml(Timeline timeline, string pivotName, int tabId, uint cacheId, DateOnly start, DateOnly end)
+    {
+        return "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            + $"<timelineCacheDefinition xmlns=\"{X15Namespace}\" "
+            + $"name=\"{EscapeAttribute(timeline.CacheName)}\" sourceName=\"{EscapeAttribute(timeline.Field)}\">"
+            + $"<pivotTables><pivotTable tabId=\"{tabId.ToString(CultureInfo.InvariantCulture)}\" name=\"{EscapeAttribute(pivotName)}\"/></pivotTables>"
+            + $"<state minimalRefreshVersion=\"6\" lastRefreshVersion=\"6\" pivotCacheId=\"{cacheId.ToString(CultureInfo.InvariantCulture)}\" filterType=\"unknown\">"
+            + $"<bounds startDate=\"{TimelineDateText(start)}\" endDate=\"{TimelineDateText(end)}\"/></state>"
+            + "</timelineCacheDefinition>";
+    }
+
+    internal static string BuildTimelinePartXml(Timeline timeline, DateOnly scroll)
+    {
+        return "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            + $"<timelines xmlns=\"{X15Namespace}\">"
+            + $"<timeline name=\"{EscapeAttribute(timeline.DisplayName)}\" cache=\"{EscapeAttribute(timeline.CacheName)}\" "
+            + $"caption=\"{EscapeAttribute(timeline.DisplayCaption)}\" level=\"2\" selectionLevel=\"2\" "
+            + $"scrollPosition=\"{TimelineDateText(scroll)}\"/>"
+            + "</timelines>";
+    }
+
+    internal static string BuildPivotSlicerPartXml(PivotSlicer slicer)
+    {
+        string columns = slicer.Columns != 1
+            ? $" columnCount=\"{slicer.Columns.ToString(CultureInfo.InvariantCulture)}\""
+            : string.Empty;
+        return "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            + $"<slicers xmlns=\"{X14Namespace}\">"
+            + $"<slicer name=\"{EscapeAttribute(slicer.DisplayName)}\" cache=\"{EscapeAttribute(slicer.CacheName)}\" "
+            + $"caption=\"{EscapeAttribute(slicer.DisplayCaption)}\" rowHeight=\"{ItemRowHeight}\"{columns}/>"
+            + "</slicers>";
+    }
+
+    internal static string BuildPivotSlicerFrameXml(PivotSlicer slicer, int objectId)
+        => BuildSlicerFrameCore(slicer.Anchor, slicer.Width, slicer.Height, slicer.DisplayName, objectId);
+
+    private static string BuildSlicerFrameCore(string anchor, int width, int height, string displayName, int objectId)
+    {
+        var bounds = A1Reference.ParseRangeBounds(anchor);
+        long cx = (long)width * EmuPerPixel;
+        long cy = (long)height * EmuPerPixel;
+        string name = EscapeAttribute(displayName);
+        var builder = new StringBuilder();
+        builder.Append("<oneCellAnchor><from><col>")
+            .Append(bounds.FirstColumn.ToString(CultureInfo.InvariantCulture))
+            .Append("</col><colOff>0</colOff><row>")
+            .Append(bounds.FirstRow.ToString(CultureInfo.InvariantCulture))
+            .Append("</row><rowOff>0</rowOff></from>")
+            .Append($"<ext cx=\"{cx.ToString(CultureInfo.InvariantCulture)}\" cy=\"{cy.ToString(CultureInfo.InvariantCulture)}\"/>")
+            .Append("<mc:AlternateContent xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\">")
+            .Append($"<mc:Choice xmlns:sle15=\"{SlicerDrawingChoice}\" Requires=\"sle15\">")
+            .Append("<graphicFrame macro=\"\"><nvGraphicFramePr>")
+            .Append($"<cNvPr id=\"{objectId.ToString(CultureInfo.InvariantCulture)}\" name=\"{name}\"/>")
+            .Append("<cNvGraphicFramePr/></nvGraphicFramePr>")
+            .Append("<xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/></xfrm>")
+            .Append($"<a:graphic><a:graphicData uri=\"{SlicerDrawing}\">")
+            .Append($"<sle:slicer xmlns:sle=\"{SlicerDrawing}\" name=\"{name}\"/>")
+            .Append("</a:graphicData></a:graphic></graphicFrame>")
+            .Append("</mc:Choice>")
+            .Append("<mc:Fallback>")
+            .Append("<sp macro=\"\" textlink=\"\"><nvSpPr><cNvPr id=\"0\" name=\"\"/>")
+            .Append("<cNvSpPr><a:spLocks noTextEdit=\"1\"/></cNvSpPr></nvSpPr>")
+            .Append("<spPr><a:xfrm><a:off x=\"0\" y=\"0\"/>")
+            .Append($"<a:ext cx=\"{cx.ToString(CultureInfo.InvariantCulture)}\" cy=\"{cy.ToString(CultureInfo.InvariantCulture)}\"/></a:xfrm>")
+            .Append("<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom>")
+            .Append("<a:solidFill><a:prstClr val=\"white\"/></a:solidFill>")
+            .Append("<a:ln w=\"1\"><a:solidFill><a:prstClr val=\"green\"/></a:solidFill></a:ln></spPr>")
+            .Append("<txBody><a:bodyPr vertOverflow=\"clip\" horzOverflow=\"clip\"/><a:lstStyle/>")
+            .Append($"<a:p><a:r><a:rPr lang=\"en-US\" sz=\"1100\"/><a:t>{EscapeText(FallbackText)}</a:t>")
+            .Append("</a:r></a:p></txBody></sp>")
+            .Append("</mc:Fallback></mc:AlternateContent>")
+            .Append("<clientData/></oneCellAnchor>");
+        return builder.ToString();
+    }
+
+    private const string TimeslicerDrawing = "http://schemas.microsoft.com/office/drawing/2012/timeslicer";
+    private const string TimelineFallbackText =
+        "This shape represents a timeline. Timelines are supported in Excel 2013 and newer. "
+        + "Do not move or resize this shape.";
+
+    internal static string BuildTimelineFrameXml(Timeline timeline, int objectId)
+    {
+        var bounds = A1Reference.ParseRangeBounds(timeline.Anchor);
+        long cx = (long)timeline.Width * EmuPerPixel;
+        long cy = (long)timeline.Height * EmuPerPixel;
+        string name = EscapeAttribute(timeline.DisplayName);
+        var builder = new StringBuilder();
+        builder.Append("<oneCellAnchor><from><col>")
+            .Append(bounds.FirstColumn.ToString(CultureInfo.InvariantCulture))
+            .Append("</col><colOff>0</colOff><row>")
+            .Append(bounds.FirstRow.ToString(CultureInfo.InvariantCulture))
+            .Append("</row><rowOff>0</rowOff></from>")
+            .Append($"<ext cx=\"{cx.ToString(CultureInfo.InvariantCulture)}\" cy=\"{cy.ToString(CultureInfo.InvariantCulture)}\"/>")
+            .Append("<mc:AlternateContent xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\">")
+            .Append($"<mc:Choice xmlns:tsle=\"{TimeslicerDrawing}\" Requires=\"tsle\">")
+            .Append("<graphicFrame macro=\"\"><nvGraphicFramePr>")
+            .Append($"<cNvPr id=\"{objectId.ToString(CultureInfo.InvariantCulture)}\" name=\"{name}\"/>")
+            .Append("<cNvGraphicFramePr/></nvGraphicFramePr>")
+            .Append("<xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/></xfrm>")
+            .Append($"<a:graphic><a:graphicData uri=\"{TimeslicerDrawing}\">")
+            .Append($"<tsle:timeslicer xmlns:tsle=\"{TimeslicerDrawing}\" name=\"{name}\"/>")
+            .Append("</a:graphicData></a:graphic></graphicFrame>")
+            .Append("</mc:Choice>")
+            .Append("<mc:Fallback>")
+            .Append("<sp macro=\"\" textlink=\"\"><nvSpPr><cNvPr id=\"0\" name=\"\"/>")
+            .Append("<cNvSpPr><a:spLocks noTextEdit=\"1\"/></cNvSpPr></nvSpPr>")
+            .Append("<spPr><a:xfrm><a:off x=\"0\" y=\"0\"/>")
+            .Append($"<a:ext cx=\"{cx.ToString(CultureInfo.InvariantCulture)}\" cy=\"{cy.ToString(CultureInfo.InvariantCulture)}\"/></a:xfrm>")
+            .Append("<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom>")
+            .Append("<a:solidFill><a:prstClr val=\"white\"/></a:solidFill>")
+            .Append("<a:ln w=\"1\"><a:solidFill><a:prstClr val=\"green\"/></a:solidFill></a:ln></spPr>")
+            .Append("<txBody><a:bodyPr vertOverflow=\"clip\" horzOverflow=\"clip\"/><a:lstStyle/>")
+            .Append($"<a:p><a:r><a:rPr lang=\"en-US\" sz=\"1100\"/><a:t>{EscapeText(TimelineFallbackText)}</a:t>")
             .Append("</a:r></a:p></txBody></sp>")
             .Append("</mc:Fallback></mc:AlternateContent>")
             .Append("<clientData/></oneCellAnchor>");

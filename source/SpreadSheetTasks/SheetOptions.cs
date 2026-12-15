@@ -187,6 +187,19 @@ public sealed class SheetOptions
     /// parts are planned.
     /// </summary>
     public IReadOnlyList<Slicer>? Slicers { get; init; }
+
+    /// <summary>
+    /// Slicers filtering one field of a pivot table written by the same call
+    /// (the pivot must be placed on this sheet). Supported by
+    /// <c>XlsxWriter</c>.
+    /// </summary>
+    public IReadOnlyList<PivotSlicer>? PivotSlicers { get; init; }
+
+    /// <summary>
+    /// Timelines filtering one date field of a pivot table written by the
+    /// same call. Supported by <c>XlsxWriter</c>.
+    /// </summary>
+    public IReadOnlyList<Timeline>? Timelines { get; init; }
 }
 
 /// <summary>Validated, format-independent form of <see cref="SheetOptions"/>.</summary>
@@ -211,6 +224,8 @@ internal sealed class ResolvedSheetOptions
     public required Shape[] Shapes { get; init; }
     public required PivotTable[] Pivots { get; init; }
     public required Slicer[] Slicers { get; init; }
+    public required PivotSlicer[] PivotSlicers { get; init; }
+    public required Timeline[] Timelines { get; init; }
     public PrintSettings? PrintSettings { get; init; }
     public SheetProtection? SheetProtection { get; init; }
     public (int XSplit, int YSplit, string TopLeftCell, string ActivePane)? Freeze { get; init; }
@@ -241,6 +256,8 @@ internal sealed class ResolvedSheetOptions
         if (Shapes.Length > 0) yield return nameof(SheetOptions.Shapes);
         if (Pivots.Length > 0) yield return nameof(SheetOptions.Pivots);
         if (Slicers.Length > 0) yield return nameof(SheetOptions.Slicers);
+        if (PivotSlicers.Length > 0) yield return nameof(SheetOptions.PivotSlicers);
+        if (Timelines.Length > 0) yield return nameof(SheetOptions.Timelines);
     }
 
     public static ResolvedSheetOptions Resolve(SheetOptions options)
@@ -527,6 +544,16 @@ internal sealed class ResolvedSheetOptions
             : options.Slicers.Any(slicer => slicer is null)
                 ? throw new ArgumentException("slicers must be Slicer instances", nameof(options.Slicers))
                 : options.Slicers.ToArray();
+        PivotSlicer[] pivotSlicers = options.PivotSlicers is null
+            ? []
+            : options.PivotSlicers.Any(slicer => slicer is null)
+                ? throw new ArgumentException("pivot_slicers must be PivotSlicer instances", nameof(options.PivotSlicers))
+                : options.PivotSlicers.ToArray();
+        Timeline[] timelines = options.Timelines is null
+            ? []
+            : options.Timelines.Any(timeline => timeline is null)
+                ? throw new ArgumentException("timelines must be Timeline instances", nameof(options.Timelines))
+                : options.Timelines.ToArray();
 
         return new ResolvedSheetOptions
         {
@@ -549,6 +576,8 @@ internal sealed class ResolvedSheetOptions
             Shapes = shapes,
             Pivots = pivots,
             Slicers = slicers,
+            PivotSlicers = pivotSlicers,
+            Timelines = timelines,
             PrintSettings = options.PrintSettings,
             SheetProtection = options.SheetProtection,
             Freeze = freeze,

@@ -8,6 +8,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Pivot slicers and timelines in `XlsxWriter` (`SheetOptions.PivotSlicers`
+  and `SheetOptions.Timelines`): pivot slicer caches with every item
+  selected and the deterministic cache-binding uid in the cache definition,
+  timeline caches with year bounds from the feeder's date statistics,
+  drawing frames, sheet/workbook extensions and cache defined names.
+  Parts are byte-identical to xlspy.
 - Table slicers in `XlsxWriter` (`SheetOptions.Slicers` with the `Slicer`
   model mirroring xlspy): slicer and slicer-cache parts, drawing frames
   with fallback shapes, sheet/workbook slicer extensions, cache defined
