@@ -108,8 +108,9 @@ public sealed class SheetOptions
     /// <summary>
     /// Conditional-formatting rules (cell comparisons, formulas, color scales, data
     /// bars, icon sets, top/bottom, above-average, text, duplicate, time period and
-    /// blank/error rules). XLSX writes them with their differential styles; XLSB
-    /// refuses the option for now (its BIFF12 emission is a later slice).
+    /// blank/error rules). Both writers emit them with their differential styles;
+    /// XLSB refuses differential-style features it cannot encode before any row
+    /// is written.
     /// </summary>
     public IReadOnlyList<ConditionalFormatRule>? ConditionalFormats { get; init; }
 

@@ -312,13 +312,28 @@ namespace SpreadSheetTasks
             // merge and tab-colour records are not emitted yet. Refuse them here,
             // before any row is written, instead of silently dropping them.
             var unsupported = options.NonDefaultOptionNames()
-                .Where(name => name != nameof(SheetOptions.DataValidations))
+                .Where(name => name != nameof(SheetOptions.DataValidations)
+                    && name != nameof(SheetOptions.ConditionalFormats))
                 .ToList();
             if (unsupported.Count > 0)
             {
                 throw new UnsupportedFeatureException(
                     $"XLSB output does not support these SheetOptions yet: {string.Join(", ", unsupported)}. " +
                     "Write XLSX for them, or omit the options.");
+            }
+            foreach (ConditionalFormatRule rule in options.ConditionalFormats)
+            {
+                if (!ConditionalFormattingValidation.IsSupportedRule(rule))
+                {
+                    throw new UnsupportedFeatureException(
+                        $"unsupported conditional formatting rule {rule.GetType().Name}");
+                }
+                if (rule.DxfStyle is { } dxf)
+                {
+                    // Validate the differential style now, before any row is
+                    // written (a dummy format registrar registers nothing).
+                    _ = ConditionalFormattingBinary.BuildDxfPayload(dxf, _ => 0);
+                }
             }
         }
 
@@ -354,6 +369,8 @@ namespace SpreadSheetTasks
         private readonly Dictionary<int, List<SheetThreadedComment>> _sheetThreadedComments = [];
         private readonly Dictionary<int, string> _threadedXmlBySheet = [];
         private readonly Dictionary<int, List<(int Row, int Column, Hyperlink Link, string? Rid)>> _sheetHyperlinks = [];
+        private readonly Dictionary<string, int> _dxfIndex = new(StringComparer.Ordinal);
+        private readonly List<byte[]> _dxfPayloads = [];
         private Dictionary<string, string> _currentLinkRids = new(StringComparer.Ordinal);
         private int _linkRidStart = 2;
         private int? _hyperlinkStyleXf;
@@ -619,6 +636,16 @@ namespace SpreadSheetTasks
                             EndRow = filterEndRow,
                         });
                     }
+                }
+
+                if (_activeSheetOptions is { ConditionalFormats.Length: > 0 } resolvedFormats)
+                {
+                    byte[] cfRecords = ConditionalFormattingBinary.BuildConditionalFormatsBin(
+                        resolvedFormats.ConditionalFormats,
+                        GetFormulaContext(),
+                        ClaimConditionalFormatPriority,
+                        RegisterDxf);
+                    _stream.Write(cfRecords, 0, cfRecords.Length);
                 }
 
                 if (_activeSheetOptions is { DataValidations.Length: > 0 } resolvedValidations)
@@ -1577,6 +1604,23 @@ namespace SpreadSheetTasks
             _linkRidStart = 2 + tableCount + (hasDrawing ? 1 : 0) + (hasComments ? 2 : 0) + (hasThreaded ? 1 : 0);
         }
 
+        private int RegisterDxf(DifferentialStyle? dxf)
+        {
+            if (dxf is null)
+            {
+                return -1;
+            }
+            byte[] payload = ConditionalFormattingBinary.BuildDxfPayload(dxf, RegisterNumberFormatId);
+            string key = Convert.ToHexString(payload);
+            if (!_dxfIndex.TryGetValue(key, out int index))
+            {
+                index = _dxfPayloads.Count;
+                _dxfIndex[key] = index;
+                _dxfPayloads.Add(payload);
+            }
+            return index;
+        }
+
         private int HyperlinkStyleXf(CellStyle? cellStyle)
             => cellStyle is null
                 ? (_hyperlinkStyleXf ??= RegisterStyle(new CellStyle { FontColor = "0563C1", Underline = true }))
@@ -2509,6 +2553,48 @@ namespace SpreadSheetTasks
             _ => 2,
         };
 
+        private static int ReadBrtVarint(byte[] data, ref int offset)
+        {
+            int value = 0;
+            int shift = 0;
+            while (offset < data.Length)
+            {
+                byte b = data[offset++];
+                value |= (b & 0x7F) << shift;
+                if ((b & 0x80) == 0)
+                {
+                    return value;
+                }
+                shift += 7;
+            }
+            return value;
+        }
+
+        private static int FindBrtRecord(byte[] data, int start, int recordId)
+        {
+            int offset = start;
+            while (offset < data.Length)
+            {
+                int header = offset;
+                int id = ReadBrtVarint(data, ref offset);
+                int length = ReadBrtVarint(data, ref offset);
+                if (id == recordId)
+                {
+                    return header;
+                }
+                offset += length;
+            }
+            return -1;
+        }
+
+        private static int SkipBrtRecord(byte[] data, int headerOffset)
+        {
+            int offset = headerOffset;
+            _ = ReadBrtVarint(data, ref offset);
+            int length = ReadBrtVarint(data, ref offset);
+            return offset + length;
+        }
+
         private static int IndexOfBytes(byte[] source, byte[] pattern, int start)
         {
             int last = source.Length - pattern.Length;
@@ -2791,7 +2877,7 @@ namespace SpreadSheetTasks
 
         private byte[] BuildStylesBytes()
         {
-            if (!_hasCustomFormats)
+            if (!_hasCustomFormats && _dxfPayloads.Count == 0)
                 return _stylesBin;
 
             using var ms = new MemoryStream();
@@ -2926,9 +3012,36 @@ namespace SpreadSheetTasks
 
             WriteBrtRecord(ms, 0x026A, Array.Empty<byte>());
 
-            // ── Copy remaining template ──
+            // ── Copy remaining template, splicing in registered DXFs ──
             int afterCellXf = cellXfSectionEnd + 3;
-            ms.Write(_stylesBin, afterCellXf, _stylesBin.Length - afterCellXf);
+            if (_dxfPayloads.Count == 0)
+            {
+                ms.Write(_stylesBin, afterCellXf, _stylesBin.Length - afterCellXf);
+            }
+            else
+            {
+                int dxfsBegin = FindBrtRecord(_stylesBin, afterCellXf, 0x1F9);
+                int dxfsEnd = dxfsBegin < 0 ? -1 : FindBrtRecord(_stylesBin, dxfsBegin + 1, 0x1FA);
+                if (dxfsBegin < 0 || dxfsEnd < 0)
+                {
+                    throw new InvalidOperationException("XLSB styles template has no DXF section.");
+                }
+                ms.Write(_stylesBin, afterCellXf, dxfsBegin - afterCellXf);
+                using (var beginPayload = new MemoryStream())
+                {
+                    Span<byte> countBytes = stackalloc byte[4];
+                    BinaryPrimitives.WriteUInt32LittleEndian(countBytes, (uint)_dxfPayloads.Count);
+                    beginPayload.Write(countBytes);
+                    WriteBrtRecord(ms, 0x1F9, beginPayload.ToArray());
+                }
+                foreach (byte[] dxfPayload in _dxfPayloads)
+                {
+                    WriteBrtRecord(ms, 0x1FB, dxfPayload);
+                }
+                WriteBrtRecord(ms, 0x1FA, Array.Empty<byte>());
+                int afterDxfs = SkipBrtRecord(_stylesBin, dxfsEnd);
+                ms.Write(_stylesBin, afterDxfs, _stylesBin.Length - afterDxfs);
+            }
 
             return ms.ToArray();
         }

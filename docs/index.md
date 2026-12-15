@@ -406,8 +406,12 @@ writer.WriteSheet(rows, new SheetOptions
 Rules are grouped by `sqref` in first-seen order and get sequential
 priorities; an explicit `priority:` is reserved while automatic priorities
 skip it (duplicate priorities are rejected before rows are written). XLSX
-writes conditional formatting rules with their differential styles; XLSB
-refuses `ConditionalFormats` with `UnsupportedFeatureException` for now.
+writes conditional formatting rules with their differential styles. XLSB
+writes the matching `BrtBeginConditionalFormatting`/`BrtBeginCFRule` records
+with `BrtDXF` differential styles in `xl/styles.bin` and rule formulas compiled
+relative to each range; differential-style features it cannot encode (gradient
+fills, some font/border/alignment properties) are refused before any row is
+written.
 
 ### Data validation
 

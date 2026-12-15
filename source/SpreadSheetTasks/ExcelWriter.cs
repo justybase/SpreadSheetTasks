@@ -79,6 +79,17 @@ namespace SpreadSheetTasks
             return xfIndex;
         }
 
+        /// <summary>Registers a number format string and returns its format id (without creating an XF).</summary>
+        internal int RegisterNumberFormatId(string formatString)
+        {
+            if (!_formatRegistry.TryGetValue(formatString, out int numFmtId))
+            {
+                numFmtId = _nextNumFmtId++;
+                _formatRegistry[formatString] = numFmtId;
+            }
+            return numFmtId;
+        }
+
         /// <summary>Validates a style against what this writer's format can represent.</summary>
         internal virtual void ValidateStyle(CellStyle style)
         {

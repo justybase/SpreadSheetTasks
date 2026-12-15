@@ -28,6 +28,54 @@ public class ConditionalFormattingTests
         return XDocument.Load(memory);
     }
 
+    private static byte[] ReadEntryBytes(string path, string name)
+    {
+        using var archive = ZipFile.OpenRead(path);
+        using var stream = archive.GetEntry(name)!.Open();
+        using var memory = new MemoryStream();
+        stream.CopyTo(memory);
+        return memory.ToArray();
+    }
+
+    private static List<(int Id, int Offset, int Length)> ReadRecords(byte[] data)
+    {
+        var result = new List<(int, int, int)>();
+        int i = 0;
+        while (i < data.Length)
+        {
+            int id = ReadVarint(data, ref i);
+            int length = ReadVarint(data, ref i);
+            result.Add((id, i, length));
+            i += length;
+        }
+        return result;
+    }
+
+    private static int ReadVarint(byte[] data, ref int i)
+    {
+        int value = 0;
+        int shift = 0;
+        while (true)
+        {
+            byte b = data[i++];
+            value |= (b & 0x7F) << shift;
+            if ((b & 0x80) == 0)
+            {
+                return value;
+            }
+            shift += 7;
+        }
+    }
+
+    private static List<(int Id, string Hex)> BinaryRecords(string path, string entry, params int[] ids)
+    {
+        byte[] data = ReadEntryBytes(path, entry);
+        return ReadRecords(data)
+            .Where(record => ids.Contains(record.Id))
+            .Select(record => (record.Id, Convert.ToHexString(data.AsSpan(record.Offset, record.Length)).ToLowerInvariant()))
+            .ToList();
+    }
+
     private static DifferentialStyle RedDxf() => new(
         font: new Font(bold: true, color: new Color(rgb: "9C0006")),
         fill: new PatternFill(fillType: "solid", startColor: new Color(rgb: "FFC7CE")));
@@ -459,12 +507,80 @@ public class ConditionalFormattingTests
     }
 
     [Fact]
-    public void XlsbWriter_RefusesConditionalFormatsBeforeWritingAndStaysUsable()
+    public void XlsbWriter_ConditionalFormats_WriteRecordsMatchingXlspy()
+    {
+        string dir = NewTempDir();
+        try
+        {
+            string path = Path.Combine(dir, "cf.xlsb");
+            var warning = RedDxf();
+            using (var writer = new XlsbWriter(path))
+            {
+                writer.AddSheet("Data");
+                writer.WriteSheet(new object?[][] { ["x"] }, new SheetOptions
+                {
+                    ConditionalFormats =
+                    [
+                        new CellIsRule("B2:B50", "greaterThan", ["100"], dxf: warning, stopIfTrue: true),
+                        new FormulaRule("C2:C50", ["MOD(C2,2)=0"], dxf: warning),
+                        new ColorScaleRule("D2:D50", new FormatObject("min"), new FormatObject("percentile", 50), new FormatObject("max"),
+                            new[] { new Color("FFF8696B"), new Color("FFFFEB84"), new Color("FF63BE7B") }),
+                        new DataBarRule("E2:E50", new FormatObject("min"), new FormatObject("max"), new Color("FF638EC6"), showValue: false),
+                        new IconSetRule("F2:F50", "3Arrows", new object[] { 0, 33, 67 }, reverse: true),
+                        new TextRule("G2:G50", "contains", "urgent", dxf: warning),
+                        new TopBottomRule("H2:H50", rank: 5, percent: true, bottom: true, dxf: warning),
+                        new AboveAverageRule("I2:I50", below: true, dxf: warning),
+                        new DuplicateRule("J2:J50", dxf: warning),
+                        new TimePeriodRule("K2:K50", "today", dxf: warning),
+                        new BlanksRule("L2:L50", "no_blanks", dxf: warning),
+                    ],
+                }, headers: false);
+            }
+
+            var cfIds = new HashSet<int> { 0x1CD, 0x1CE, 0x1CF, 0x1D0, 0x1D1, 0x1D2, 0x1D3, 0x1D4, 0x1D5, 0x1D6, 0x1D7, 0x234 };
+            byte[] sheet = ReadEntryBytes(path, "xl/worksheets/sheet1.bin");
+            var allRecords = ReadRecords(sheet)
+                .Where(record => cfIds.Contains(record.Id))
+                .Select(record => (Id: record.Id, Hex: Convert.ToHexString(sheet.AsSpan(record.Offset, record.Length)).ToLowerInvariant()))
+                .ToList();
+            Assert.Equal(62, allRecords.Count);
+            Assert.Equal(
+                [0x1CD, 0x1CF, 0x1D0, 0x1CE],
+                allRecords.Take(4).Select(record => record.Id).ToArray());
+            Assert.Equal("01000000000000000100000001000000310000000100000001000000", allRecords[0].Hex);
+            Assert.Equal("010000000000000000000000010000000500000000000000000000000200030000000000000000000000ffffffff030000001e640000000000", allRecords[1].Hex);
+            Assert.Equal("020000000100000000000000020000000000000000000000000000000000130000000000000000000000ffffffff110000004c0000000000c01e02004127001e00000b00000000",
+                allRecords.Single(record => record.Hex.Contains("4c0000000000c01e0200")).Hex);
+            Assert.Contains(("0x1D7", "050000000000000000004940000000000000000000000000"), allRecords.Select(r => ($"0x{r.Id:X}", r.Hex)).ToArray());
+            Assert.Contains(("0x1D3", "0a5a00"), allRecords.Select(r => ($"0x{r.Id:X}", r.Hex)).ToArray());
+            Assert.Contains(("0x1D1", "000000000400"), allRecords.Select(r => ($"0x{r.Id:X}", r.Hex)).ToArray());
+            Assert.Contains(allRecords, record => record.Id == 0x1CF
+                && record.Hex == "0200000008000000000000000600000000000000000000000000000000002200000000000000000000000600000075007200670065006e0074002000000017060075007200670065006e0074004c0000000000c04202520041030041260000000000");
+
+            // One deduplicated DXF in styles.bin, payload identical to xlspy.
+            var dxfs = BinaryRecords(path, "xl/styles.bin", 0x1F9, 0x1FB, 0x1FA);
+            Assert.Equal(
+            [
+                (0x1F9, "01000000"),
+                (0x1FB, "008000000500000005000101000c0005ff0000ffc7ceff02000c0005ff0000ffc7ceff05000c0005ff00009c0006ff19000600bc02"),
+                (0x1FA, ""),
+            ], dxfs);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void XlsbWriter_ConditionalFormats_UnsupportedDxfFeature_ThrowsBeforeWritingAndStaysUsable()
     {
         string dir = NewTempDir();
         try
         {
             string path = Path.Combine(dir, "refused.xlsb");
+            var gradientDxf = new DifferentialStyle(fill: new GradientFill("linear",
+                stop: [new Stop(new Color(rgb: "FF0000"), 0), new Stop(new Color(rgb: "0000FF"), 1)]));
             using (var writer = new XlsbWriter(path))
             {
                 writer.AddSheet("Data");
@@ -472,14 +588,60 @@ public class ConditionalFormattingTests
                     new object?[][] { ["a", 1] },
                     new SheetOptions
                     {
-                        ConditionalFormats = [new CellIsRule("A1:A2", "greaterThan", ["5"], dxf: RedDxf())],
+                        ConditionalFormats = [new CellIsRule("A1:A2", "greaterThan", ["5"], dxf: gradientDxf)],
                     }, headers: false));
-                Assert.Contains("ConditionalFormats", ex.Message);
+                Assert.Contains("GradientFill", ex.Message);
                 writer.WriteSheet(new object?[][] { ["a", 1] }, headers: false);
             }
             using var reader = new XlsxOrXlsbReadOrEdit();
             reader.Open(path);
             Assert.Equal(1L, reader.GetRowsOfSheet("Data").First()[1]);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void XlsbWriter_CellIsTextOperator_ThrowsAndPreservesTarget()
+    {
+        string dir = NewTempDir();
+        try
+        {
+            string path = Path.Combine(dir, "cellis-text.xlsb");
+            File.WriteAllText(path, "SENTINEL");
+            Assert.Throws<UnsupportedFeatureException>(() =>
+            {
+                using var writer = new XlsbWriter(path);
+                writer.AddSheet("Data");
+                writer.WriteSheet(new object?[][] { ["a"] }, new SheetOptions
+                {
+                    ConditionalFormats = [new CellIsRule("B2:B50", "containsText", ["\"x\""])],
+                }, headers: false);
+            });
+            Assert.Equal("SENTINEL", File.ReadAllText(path));
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void XlsbWriter_NoConditionalFormats_NoCfRecords()
+    {
+        string dir = NewTempDir();
+        try
+        {
+            string path = Path.Combine(dir, "plain.xlsb");
+            using (var writer = new XlsbWriter(path))
+            {
+                writer.AddSheet("Data");
+                writer.WriteSheet(new object?[][] { ["a", 1] }, headers: false);
+            }
+            Assert.Empty(BinaryRecords(path, "xl/worksheets/sheet1.bin", 0x1CD));
+            Assert.Empty(BinaryRecords(path, "xl/styles.bin", 0x1FB));
         }
         finally
         {

@@ -111,9 +111,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   before automatic ones and duplicate priorities are refused before any row
   is written). XLSX emits xlspy-identical formulas and attributes for all rule
   families, escaping text/formulas and placing `<conditionalFormatting>`
-  between `<mergeCells>` and `<dataValidations>`. XLSB refuses
-  `ConditionalFormats` with `UnsupportedFeatureException` for now (its BIFF12
-  emission is a later slice). openpyxl and Excel COM confirm all rule
+  between `<mergeCells>` and `<dataValidations>`. XLSB writes the same rules
+  as `BrtBeginConditionalFormatting`/`BrtBeginCFRule` records with deduplicated
+  `BrtDXF` differential styles in `xl/styles.bin`, byte-identical to xlspy
+  (features it cannot encode are refused before any row is written). openpyxl
+  and Excel COM confirm all rule
   families, priorities and differential styles.
 - `SheetOptions` for `WriteSheet` calls (XLSX and XLSB): merged cells, freeze
   panes, tab colour, zoom, grid-line/heading/zero-value/right-to-left view

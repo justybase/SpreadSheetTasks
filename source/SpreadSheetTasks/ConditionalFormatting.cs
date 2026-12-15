@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
@@ -570,12 +571,12 @@ namespace SpreadSheetTasks
     /// <summary>Renders conditional-formatting rules and differential styles as SpreadsheetML.</summary>
     internal static class ConditionalFormattingXml
     {
-        private const string TextTemplateContains = "NOT(ISERROR(SEARCH({t},{c})))";
-        private const string TextTemplateNotContains = "ISERROR(SEARCH({t},{c}))";
-        private const string TextTemplateBeginsWith = "LEFT({c},LEN({t}))={t}";
-        private const string TextTemplateEndsWith = "RIGHT({c},LEN({t}))={t}";
+        internal const string TextTemplateContains = "NOT(ISERROR(SEARCH({t},{c})))";
+        internal const string TextTemplateNotContains = "ISERROR(SEARCH({t},{c}))";
+        internal const string TextTemplateBeginsWith = "LEFT({c},LEN({t}))={t}";
+        internal const string TextTemplateEndsWith = "RIGHT({c},LEN({t}))={t}";
 
-        private static readonly Dictionary<string, string> TimePeriodFormulas = new(StringComparer.Ordinal)
+        internal static readonly Dictionary<string, string> TimePeriodFormulas = new(StringComparer.Ordinal)
         {
             ["today"] = "FLOOR({c},1)=TODAY()",
             ["yesterday"] = "FLOOR({c},1)=TODAY()-1",
@@ -589,7 +590,7 @@ namespace SpreadSheetTasks
             ["nextMonth"] = "AND(MONTH({c})=MONTH(EDATE(TODAY(),0+1)),YEAR({c})=YEAR(EDATE(TODAY(),0+1)))",
         };
 
-        private static readonly Dictionary<string, (string Type, string Operator, string Template)> TextRules =
+        internal static readonly Dictionary<string, (string Type, string Operator, string Template)> TextRules =
             new(StringComparer.Ordinal)
             {
                 ["contains"] = ("containsText", "containsText", TextTemplateContains),
@@ -598,7 +599,7 @@ namespace SpreadSheetTasks
                 ["endsWith"] = ("endsWith", "endsWith", TextTemplateEndsWith),
             };
 
-        private static readonly Dictionary<string, (string Type, string Template)> BlankRules =
+        internal static readonly Dictionary<string, (string Type, string Template)> BlankRules =
             new(StringComparer.Ordinal)
             {
                 ["blanks"] = ("containsBlanks", "LEN(TRIM({c}))=0"),
@@ -867,7 +868,7 @@ namespace SpreadSheetTasks
             return builder.ToString();
         }
 
-        private static string CornerCell(string sqref)
+        internal static string CornerCell(string sqref)
         {
             string firstPart = sqref.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)[0];
             var bounds = A1Reference.ParseRangeBounds(firstPart);
@@ -889,5 +890,771 @@ namespace SpreadSheetTasks
             .Replace(">", "&gt;");
 
         internal static string EscapeAttribute(string value) => EscapeText(value).Replace("\"", "&quot;");
+    }
+
+    /// <summary>
+    /// Conditional formats as XLSB records (`BrtBeginConditionalFormatting`,
+    /// `BrtBeginCFRule` and the `BrtDXF` payloads they reference), ported from
+    /// xlspy's `_xlsb_cf`. Rule formulas are compiled relative to each range's
+    /// top-left cell.
+    /// </summary>
+    internal static class ConditionalFormattingBinary
+    {
+        private const uint StopIfTrueFlag = 0x02;
+        private const uint AboveFlag = 0x04;
+        private const uint PercentFlag = 0x08;
+        private const uint BottomFlag = 0x10;
+
+        private static readonly Dictionary<string, uint> CellIsCodes = new(StringComparer.Ordinal)
+        {
+            ["between"] = 1,
+            ["notBetween"] = 2,
+            ["equal"] = 3,
+            ["notEqual"] = 4,
+            ["greaterThan"] = 5,
+            ["lessThan"] = 6,
+            ["greaterThanOrEqual"] = 7,
+            ["lessThanOrEqual"] = 8,
+        };
+
+        private static readonly Dictionary<string, uint> TextOperatorCodes = new(StringComparer.Ordinal)
+        {
+            ["contains"] = 0,
+            ["notContains"] = 1,
+            ["beginsWith"] = 2,
+            ["endsWith"] = 3,
+        };
+
+        private static readonly Dictionary<string, (uint Template, uint Param)> TimePeriods = new(StringComparer.Ordinal)
+        {
+            ["today"] = (0x0F, 0),
+            ["yesterday"] = (0x11, 1),
+            ["tomorrow"] = (0x10, 6),
+            ["last7Days"] = (0x12, 2),
+            ["thisWeek"] = (0x15, 3),
+            ["lastWeek"] = (0x17, 4),
+            ["nextWeek"] = (0x16, 7),
+            ["thisMonth"] = (0x18, 9),
+            ["lastMonth"] = (0x13, 5),
+            ["nextMonth"] = (0x14, 8),
+        };
+
+        private static readonly Dictionary<string, uint> BlankTemplates = new(StringComparer.Ordinal)
+        {
+            ["blanks"] = 0x09,
+            ["no_blanks"] = 0x0A,
+            ["errors"] = 0x0B,
+            ["no_errors"] = 0x0C,
+        };
+
+        private static readonly Dictionary<string, uint> CfvoCodes = new(StringComparer.Ordinal)
+        {
+            ["num"] = 1,
+            ["min"] = 2,
+            ["max"] = 3,
+            ["percent"] = 4,
+            ["percentile"] = 5,
+            ["formula"] = 7,
+        };
+
+        private static readonly Dictionary<string, uint> IconSetCodes = new(StringComparer.Ordinal)
+        {
+            ["3Arrows"] = 0,
+            ["3ArrowsGray"] = 1,
+            ["3Flags"] = 2,
+            ["3TrafficLights1"] = 3,
+            ["3TrafficLights2"] = 4,
+            ["3Signs"] = 5,
+            ["3Symbols"] = 6,
+            ["3Symbols2"] = 7,
+            ["4Arrows"] = 8,
+            ["4ArrowsGray"] = 9,
+            ["4RedToBlack"] = 10,
+            ["4Rating"] = 11,
+            ["4TrafficLights"] = 12,
+            ["5Arrows"] = 13,
+            ["5ArrowsGray"] = 14,
+            ["5Rating"] = 15,
+            ["5Quarters"] = 16,
+        };
+
+        private static readonly Dictionary<string, byte> PatternCodes = new(StringComparer.Ordinal)
+        {
+            ["none"] = 0,
+            ["solid"] = 1,
+            ["mediumGray"] = 2,
+            ["darkGray"] = 3,
+            ["lightGray"] = 4,
+            ["darkHorizontal"] = 5,
+            ["darkVertical"] = 6,
+            ["darkDown"] = 7,
+            ["darkUp"] = 8,
+            ["darkGrid"] = 9,
+            ["darkTrellis"] = 10,
+            ["lightHorizontal"] = 11,
+            ["lightVertical"] = 12,
+            ["lightDown"] = 13,
+            ["lightUp"] = 14,
+            ["lightGrid"] = 15,
+            ["lightTrellis"] = 16,
+            ["gray125"] = 17,
+            ["gray0625"] = 18,
+        };
+
+        private static readonly Dictionary<string, ushort> BorderCodes = new(StringComparer.Ordinal)
+        {
+            ["none"] = 0x00,
+            ["thin"] = 0x01,
+            ["medium"] = 0x02,
+            ["dashed"] = 0x03,
+            ["dotted"] = 0x04,
+            ["thick"] = 0x05,
+            ["double"] = 0x06,
+            ["hair"] = 0x07,
+            ["mediumDashed"] = 0x08,
+            ["dashDot"] = 0x09,
+            ["mediumDashDot"] = 0x0A,
+            ["dashDotDot"] = 0x0B,
+            ["mediumDashDotDot"] = 0x0C,
+            ["slantDashDot"] = 0x0D,
+        };
+
+        private static readonly Dictionary<string, byte> HorizontalCodes = new(StringComparer.Ordinal)
+        {
+            ["general"] = 0,
+            ["left"] = 1,
+            ["center"] = 2,
+            ["right"] = 3,
+            ["fill"] = 4,
+            ["justify"] = 5,
+            ["centerContinuous"] = 6,
+            ["distributed"] = 7,
+        };
+
+        private static readonly Dictionary<string, ushort> UnderlineCodes = new(StringComparer.Ordinal)
+        {
+            ["single"] = 0x01,
+            ["double"] = 0x02,
+            ["singleAccounting"] = 0x21,
+            ["doubleAccounting"] = 0x22,
+        };
+
+        private static readonly byte[] AutoColor = { 0x01, 0x40, 0, 0, 0, 0, 0, 0 };
+
+        private static UnsupportedFeatureException Unsupported(string name)
+            => new($"{name} is not supported in XLSB conditional formats; use XlsxWriter for it");
+
+        public static byte[] BuildConditionalFormatsBin(
+            IReadOnlyList<ConditionalFormatRule> rules,
+            XlsbFormulaContext context,
+            Func<ConditionalFormatRule, int> claimPriority,
+            Func<DifferentialStyle?, int> registerDxf)
+        {
+            var groups = new List<(string Sqref, List<ConditionalFormatRule> Rules)>();
+            var groupIndex = new Dictionary<string, int>(StringComparer.Ordinal);
+            foreach (ConditionalFormatRule rule in rules)
+            {
+                if (!groupIndex.TryGetValue(rule.Sqref, out int index))
+                {
+                    index = groups.Count;
+                    groupIndex[rule.Sqref] = index;
+                    groups.Add((rule.Sqref, new List<ConditionalFormatRule>()));
+                }
+                groups[index].Rules.Add(rule);
+            }
+
+            using var output = new MemoryStream();
+            foreach (var (sqref, groupRules) in groups)
+            {
+                if (groupRules.Count == 0)
+                {
+                    continue;
+                }
+                string[] parts = sqref.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+                var ranges = parts.Select(part => A1Reference.ParseRangeBounds(part)).ToArray();
+                using (var head = new MemoryStream())
+                {
+                    WriteUInt32(head, (uint)groupRules.Count);
+                    WriteUInt32(head, 0); // fPivot
+                    WriteUInt32(head, (uint)ranges.Length);
+                    foreach (var range in ranges)
+                    {
+                        WriteUInt32(head, (uint)range.FirstRow);
+                        WriteUInt32(head, (uint)range.LastRow);
+                        WriteUInt32(head, (uint)range.FirstColumn);
+                        WriteUInt32(head, (uint)range.LastColumn);
+                    }
+                    TableRules.WriteBrtRecord(output, 0x1CD, head.ToArray());
+                }
+                foreach (ConditionalFormatRule rule in groupRules)
+                {
+                    int priority = claimPriority(rule);
+                    int dxfId = rule is ColorScaleRule or DataBarRule or IconSetRule ? -1 : registerDxf(rule.DxfStyle);
+                    output.Write(BuildRuleBin(rule, priority, dxfId, context));
+                }
+                TableRules.WriteBrtRecord(output, 0x1CE, Array.Empty<byte>());
+            }
+            return output.ToArray();
+        }
+
+        private static byte[] BuildRuleBin(
+            ConditionalFormatRule rule, int priority, int dxfId, XlsbFormulaContext context)
+        {
+            string firstPart = rule.Sqref.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)[0];
+            var bounds = A1Reference.ParseRangeBounds(firstPart);
+            int firstColumn = bounds.FirstColumn;
+            int firstRow = bounds.FirstRow;
+            string corner = ConditionalFormattingXml.CornerCell(rule.Sqref);
+
+            using var output = new MemoryStream();
+            if (rule is ColorScaleRule or DataBarRule or IconSetRule)
+            {
+                uint kind = rule is ColorScaleRule ? 3u : rule is DataBarRule ? 4u : 6u;
+                uint template = kind switch { 3u => 0x02u, 4u => 0x03u, _ => 0x04u };
+                using var payload = new MemoryStream();
+                WriteUInt32(payload, kind);
+                WriteUInt32(payload, template);
+                WriteInt32(payload, -1);
+                WriteUInt32(payload, (uint)priority);
+                WriteUInt32(payload, 0);
+                WriteUInt32(payload, 0);
+                WriteUInt32(payload, 0);
+                WriteUInt16(payload, 0);
+                WriteUInt32(payload, 0);
+                WriteUInt32(payload, 0);
+                WriteUInt32(payload, 0);
+                WriteInt32(payload, -1);
+                TableRules.WriteBrtRecord(output, 0x1CF, payload.ToArray());
+                output.Write(BuildScaleRecords(rule, context, firstColumn, firstRow));
+                TableRules.WriteBrtRecord(output, 0x1D0, Array.Empty<byte>());
+                return output.ToArray();
+            }
+
+            uint flags = rule.StopIfTrueValue == true ? StopIfTrueFlag : 0;
+            uint ruleKind;
+            uint ruleTemplate;
+            uint param;
+            IReadOnlyList<string> formulas;
+            string? text = null;
+            switch (rule)
+            {
+                case CellIsRule cellIs:
+                    if (!CellIsCodes.TryGetValue(cellIs.Operator, out uint cellIsCode))
+                    {
+                        throw Unsupported($"CellIsRule operator '{cellIs.Operator}'");
+                    }
+                    ruleKind = 1;
+                    ruleTemplate = 0;
+                    param = cellIsCode;
+                    formulas = cellIs.Formula;
+                    break;
+                case FormulaRule formulaRule:
+                    ruleKind = 2;
+                    ruleTemplate = 0x01;
+                    param = 0;
+                    formulas = formulaRule.Formula;
+                    break;
+                case TopBottomRule topBottom:
+                    if (topBottom.Percent) flags |= PercentFlag;
+                    if (topBottom.Bottom) flags |= BottomFlag;
+                    ruleKind = 5;
+                    ruleTemplate = 0x05;
+                    param = (uint)topBottom.Rank;
+                    formulas = Array.Empty<string>();
+                    break;
+                case AboveAverageRule aboveAverage:
+                    ruleTemplate = (aboveAverage.Below, aboveAverage.EqualAverage) switch
+                    {
+                        (false, false) => 0x19u,
+                        (true, false) => 0x1Au,
+                        (false, true) => 0x1Du,
+                        _ => 0x1Eu,
+                    };
+                    if (!aboveAverage.Below)
+                    {
+                        flags |= AboveFlag;
+                    }
+                    ruleKind = 2;
+                    param = (uint)(aboveAverage.StdDev ?? 0);
+                    formulas = Array.Empty<string>();
+                    break;
+                case DuplicateRule duplicate:
+                    ruleKind = 2;
+                    ruleTemplate = duplicate.Unique ? 0x07u : 0x1Bu;
+                    param = 0;
+                    formulas = Array.Empty<string>();
+                    break;
+                case TextRule textRule:
+                    {
+                        string quoted = "\"" + textRule.Text.Replace("\"", "\"\"") + "\"";
+                        string[][] templates =
+                        [
+                            [ConditionalFormattingXml.TextTemplateContains],
+                            [ConditionalFormattingXml.TextTemplateNotContains],
+                            [ConditionalFormattingXml.TextTemplateBeginsWith],
+                            [ConditionalFormattingXml.TextTemplateEndsWith],
+                        ];
+                        string template = textRule.Operator switch
+                        {
+                            "contains" => templates[0][0].Replace("{t}", quoted).Replace("{c}", corner),
+                            "notContains" => templates[1][0].Replace("{t}", quoted).Replace("{c}", corner),
+                            "beginsWith" => templates[2][0].Replace("{t}", quoted).Replace("{c}", corner),
+                            _ => templates[3][0].Replace("{t}", quoted).Replace("{c}", corner),
+                        };
+                        ruleKind = 2;
+                        ruleTemplate = 0x08;
+                        param = TextOperatorCodes[textRule.Operator];
+                        formulas = [template];
+                        text = textRule.Text;
+                    }
+                    break;
+                case TimePeriodRule timePeriod:
+                    {
+                        var (template, periodParam) = TimePeriods[timePeriod.Period];
+                        ruleKind = 2;
+                        ruleTemplate = template;
+                        param = periodParam;
+                        formulas = [ConditionalFormattingXml.TimePeriodFormulas[timePeriod.Period].Replace("{c}", corner)];
+                    }
+                    break;
+                case BlanksRule blanks:
+                    ruleKind = 2;
+                    ruleTemplate = BlankTemplates[blanks.Kind];
+                    param = 0;
+                    formulas = [ConditionalFormattingXml.BlankRules[blanks.Kind].Template.Replace("{c}", corner)];
+                    break;
+                default:
+                    throw new UnsupportedFeatureException(
+                        $"unsupported conditional formatting rule {rule.GetType().Name}");
+            }
+
+            var compiled = new List<byte[]>();
+            var sizes = new List<uint>();
+            foreach (string formula in formulas)
+            {
+                compiled.Add(CompileCfFormula(formula, context, firstColumn, firstRow, out uint size));
+                sizes.Add(size);
+            }
+            while (sizes.Count < 3)
+            {
+                sizes.Add(0);
+            }
+
+            using (var payload = new MemoryStream())
+            {
+                WriteUInt32(payload, ruleKind);
+                WriteUInt32(payload, ruleTemplate);
+                WriteInt32(payload, dxfId);
+                WriteUInt32(payload, (uint)priority);
+                WriteUInt32(payload, param);
+                WriteUInt32(payload, 0);
+                WriteUInt32(payload, 0);
+                WriteUInt16(payload, (ushort)flags);
+                foreach (uint size in sizes.Take(3))
+                {
+                    WriteUInt32(payload, size);
+                }
+                if (text is null)
+                {
+                    WriteUInt32(payload, 0xFFFFFFFFu);
+                }
+                else
+                {
+                    byte[] wide = XlsbFormulaContext.WideString(text);
+                    payload.Write(wide, 0, wide.Length);
+                }
+                foreach (byte[] formulaBytes in compiled)
+                {
+                    payload.Write(formulaBytes, 0, formulaBytes.Length);
+                }
+                TableRules.WriteBrtRecord(output, 0x1CF, payload.ToArray());
+            }
+            TableRules.WriteBrtRecord(output, 0x1D0, Array.Empty<byte>());
+            return output.ToArray();
+        }
+
+        private static byte[] CompileCfFormula(
+            string formula, XlsbFormulaContext context, int originColumn, int originRow, out uint size)
+        {
+            var stats = new XlsbCompileStats();
+            byte[] parsed = XlsbFormulaCompiler.Compile(
+                formula,
+                context,
+                sheet: null,
+                originColumn: originColumn,
+                originRow: originRow,
+                cellRelative: true,
+                stats: stats);
+            size = BitConverter.ToUInt32(parsed, 0) + 2u * (uint)stats.References;
+            return parsed;
+        }
+
+        private static byte[] BuildScaleRecords(
+            ConditionalFormatRule rule, XlsbFormulaContext context, int originColumn, int originRow)
+        {
+            using var output = new MemoryStream();
+            switch (rule)
+            {
+                case ColorScaleRule colorScale:
+                    TableRules.WriteBrtRecord(output, 0x1D5, Array.Empty<byte>());
+                    WriteCfvo(output, colorScale.Minimum, "min", null, context, originColumn, originRow, gte: false);
+                    if (colorScale.Midpoint is not null)
+                    {
+                        WriteCfvo(output, colorScale.Midpoint, "percentile", 50, context, originColumn, originRow, gte: false);
+                    }
+                    WriteCfvo(output, colorScale.Maximum, "max", null, context, originColumn, originRow, gte: false);
+                    foreach (Color color in colorScale.Colors)
+                    {
+                        TableRules.WriteBrtRecord(output, 0x234, ScaleColor(color));
+                    }
+                    TableRules.WriteBrtRecord(output, 0x1D6, Array.Empty<byte>());
+                    break;
+                case DataBarRule dataBar:
+                    {
+                        byte showValue = dataBar.ShowValue == false ? (byte)0 : (byte)1;
+                        byte[] head = { (byte)(dataBar.MinLength ?? 10), (byte)(dataBar.MaxLength ?? 90), showValue };
+                        TableRules.WriteBrtRecord(output, 0x1D3, head);
+                        WriteCfvo(output, dataBar.Minimum, "min", null, context, originColumn, originRow, gte: false);
+                        WriteCfvo(output, dataBar.Maximum, "max", null, context, originColumn, originRow, gte: false);
+                        TableRules.WriteBrtRecord(output, 0x234, ScaleColor(dataBar.Color));
+                        TableRules.WriteBrtRecord(output, 0x1D4, Array.Empty<byte>());
+                    }
+                    break;
+                case IconSetRule iconSet:
+                    {
+                        byte flags = (byte)((iconSet.ShowValue == false ? 0x02 : 0) | (iconSet.Reverse == true ? 0x04 : 0));
+                        using var head = new MemoryStream();
+                        WriteUInt32(head, IconSetCodes[iconSet.IconStyle]);
+                        WriteUInt16(head, flags);
+                        TableRules.WriteBrtRecord(output, 0x1D1, head.ToArray());
+                        foreach (object value in iconSet.Values)
+                        {
+                            TableRules.WriteBrtRecord(output, 0x1D7,
+                                CfvoPayload(iconSet.CfvoType, value, context, originColumn, originRow, gte: true));
+                        }
+                        TableRules.WriteBrtRecord(output, 0x1D2, Array.Empty<byte>());
+                    }
+                    break;
+            }
+            return output.ToArray();
+        }
+
+        private static byte[] ScaleColor(Color color)
+        {
+            byte[] data = CfColorRecord(color);
+            if (data[0] == 0x05)
+            {
+                data[7] = 0xFF;
+            }
+            return data;
+        }
+
+        private static void WriteCfvo(
+            Stream output, FormatObject? item, string defaultKind, object? defaultValue,
+            XlsbFormulaContext context, int originColumn, int originRow, bool gte)
+        {
+            byte[] payload = item is null
+                ? CfvoPayload(defaultKind, defaultValue, context, originColumn, originRow, gte)
+                : CfvoPayload(item.Type, item.Value, context, originColumn, originRow, gte);
+            TableRules.WriteBrtRecord(output, 0x1D7, payload);
+        }
+
+        private static byte[] CfvoPayload(
+            string kind, object? value, XlsbFormulaContext context, int originColumn, int originRow, bool gte)
+        {
+            uint code = CfvoCodes[kind];
+            byte[] formula = Array.Empty<byte>();
+            double number = 0;
+            uint size = 0;
+            if (kind == "formula")
+            {
+                if (value is null)
+                {
+                    throw new ArgumentException("a formula threshold needs a formula");
+                }
+                string text = value.ToString()!;
+                string body = text.StartsWith('=') ? text[1..] : text;
+                formula = CompileCfFormula(body, context, originColumn, originRow, out uint formulaSize);
+                size = formulaSize;
+            }
+            else if (kind is not ("min" or "max"))
+            {
+                if (value is null)
+                {
+                    throw new ArgumentException($"CFVO type '{kind}' needs a value");
+                }
+                number = Convert.ToDouble(value, CultureInfo.InvariantCulture);
+            }
+            using var payload = new MemoryStream();
+            WriteUInt32(payload, code);
+            Span<byte> numberBytes = stackalloc byte[8];
+            BinaryPrimitives.WriteDoubleLittleEndian(numberBytes, number);
+            payload.Write(numberBytes);
+            WriteUInt32(payload, gte ? 1u : 0u);
+            WriteUInt32(payload, gte ? 1u : 0u);
+            WriteUInt32(payload, size);
+            payload.Write(formula, 0, formula.Length);
+            return payload.ToArray();
+        }
+
+        /// <summary>Builds the `BrtDXF` payload for a differential style.</summary>
+        public static byte[] BuildDxfPayload(DifferentialStyle dxf, Func<string, int> registerNumberFormat)
+        {
+            var props = new List<(double SortKey, byte[] Data)>();
+            void AddProp(ushort kind, byte[] data)
+            {
+                using var prop = new MemoryStream();
+                WriteProp(prop, kind, data);
+                props.Add((kind, prop.ToArray()));
+            }
+
+            if (dxf.Font is { } font)
+            {
+                foreach (string name in new[] { "vertAlign", "charset", "family", "scheme", "outline", "shadow", "condense", "extend" })
+                {
+                    object? present = name switch
+                    {
+                        "vertAlign" => font.VertAlign,
+                        "charset" => font.Charset,
+                        "family" => font.Family,
+                        "scheme" => font.Scheme,
+                        "outline" => font.Outline,
+                        "shadow" => font.Shadow,
+                        "condense" => font.Condense,
+                        _ => font.Extend,
+                    };
+                    if (present is not null)
+                    {
+                        throw Unsupported($"Font.{name}");
+                    }
+                }
+                if (font.Color is not null)
+                {
+                    AddProp(0x05, CfColorRecord(font.Color));
+                }
+                if (font.Name is not null)
+                {
+                    AddProp(0x18, EncodeWideText(font.Name));
+                }
+                if (font.Bold is not null)
+                {
+                    AddProp(0x19, UInt16Bytes(font.Bold.Value ? (ushort)700 : (ushort)400));
+                }
+                if (font.Underline is not null)
+                {
+                    ushort code = font.Underline == "none" ? (ushort)0 : UnderlineCodes[font.Underline];
+                    AddProp(0x1A, UInt16Bytes(code));
+                }
+                if (font.Italic is not null)
+                {
+                    AddProp(0x1C, new[] { (byte)(font.Italic.Value ? 1 : 0) });
+                }
+                if (font.Strike is not null)
+                {
+                    AddProp(0x1D, new[] { (byte)(font.Strike.Value ? 1 : 0) });
+                }
+                if (font.Size is not null)
+                {
+                    AddProp(0x24, UInt32Bytes((uint)Math.Round(font.Size.Value * 20)));
+                }
+            }
+
+            if (dxf.Fill is { } fill)
+            {
+                if (fill is GradientFill)
+                {
+                    throw Unsupported("GradientFill");
+                }
+                var pattern = (PatternFill)fill;
+                if (pattern.FillType is not null)
+                {
+                    AddProp(0x00, new[] { PatternCodes[pattern.FillType] });
+                }
+                if (pattern.StartColor is not null)
+                {
+                    AddProp(0x01, CfColorRecord(pattern.StartColor));
+                }
+                Color? background = pattern.EndColor
+                    ?? (pattern.FillType == "solid" ? pattern.StartColor : null);
+                if (background is not null)
+                {
+                    AddProp(0x02, CfColorRecord(background));
+                }
+            }
+
+            if (dxf.Border is { } border)
+            {
+                foreach (var (name, side) in new (string, Side?)[]
+                {
+                    ("diagonal", border.Diagonal),
+                    ("vertical", border.Vertical),
+                    ("horizontal", border.Horizontal),
+                    ("start", border.Start),
+                    ("end", border.End),
+                })
+                {
+                    if (side is not null)
+                    {
+                        throw Unsupported($"Border.{name}");
+                    }
+                }
+                foreach (var (side, kind) in new (Side?, ushort)[]
+                {
+                    (border.Top, 0x06),
+                    (border.Bottom, 0x07),
+                    (border.Left, 0x08),
+                    (border.Right, 0x09),
+                })
+                {
+                    byte[] color = side?.Color is null ? AutoColor : CfColorRecord(side.Color);
+                    ushort styleCode = BorderCodes[side?.Style ?? "none"];
+                    using var data = new MemoryStream();
+                    data.Write(color, 0, color.Length);
+                    byte[] styleBytes = UInt16Bytes(styleCode);
+                    data.Write(styleBytes, 0, styleBytes.Length);
+                    AddProp(kind, data.ToArray());
+                }
+            }
+
+            if (dxf.Alignment is { } alignment)
+            {
+                foreach (var (name, present) in new (string, object?)[]
+                {
+                    ("vertical", alignment.Vertical),
+                    ("shrink_to_fit", alignment.ShrinkToFit),
+                    ("indent", alignment.Indent),
+                    ("text_rotation", alignment.TextRotation),
+                    ("relative_indent", alignment.RelativeIndent),
+                    ("justify_last_line", alignment.JustifyLastLine),
+                    ("reading_order", alignment.ReadingOrder),
+                })
+                {
+                    if (present is not null)
+                    {
+                        throw Unsupported($"Alignment.{name}");
+                    }
+                }
+                if (alignment.Horizontal is not null)
+                {
+                    AddProp(0x0F, new[] { HorizontalCodes[alignment.Horizontal] });
+                }
+                if (alignment.WrapText is not null)
+                {
+                    AddProp(0x14, new[] { (byte)(alignment.WrapText.Value ? 1 : 0) });
+                }
+            }
+
+            if (dxf.Protection is { } protection)
+            {
+                if (protection.Locked is not null)
+                {
+                    AddProp(0x2B, new[] { (byte)(protection.Locked.Value ? 1 : 0) });
+                }
+                if (protection.Hidden is not null)
+                {
+                    AddProp(0x2C, new[] { (byte)(protection.Hidden.Value ? 1 : 0) });
+                }
+            }
+
+            if (dxf.NumberFormat is not null)
+            {
+                int formatId = registerNumberFormat(dxf.NumberFormat);
+                // Excel writes the format id (0x29) right before the format string (0x26).
+                using var idProp = new MemoryStream();
+                WriteUInt16(idProp, 0x29);
+                WriteUInt16(idProp, 6);
+                WriteUInt16(idProp, (ushort)formatId);
+                props.Add((0x29 - 0.5, idProp.ToArray()));
+                AddProp(0x26, EncodeWideText(dxf.NumberFormat));
+            }
+
+            props.Sort((left, right) => left.SortKey.CompareTo(right.SortKey));
+            using var payload = new MemoryStream();
+            WriteUInt16(payload, 0x8000);
+            WriteUInt16(payload, 0);
+            WriteUInt16(payload, (ushort)props.Count);
+            foreach (var (_, data) in props)
+            {
+                payload.Write(data, 0, data.Length);
+            }
+            return payload.ToArray();
+        }
+
+        private static byte[] CfColorRecord(Color? color)
+        {
+            if (color?.Rgb is { } rgb)
+            {
+                byte[] argb = Convert.FromHexString(rgb);
+                return new byte[] { 0x05, 0xFF, 0, 0, argb[1], argb[2], argb[3], argb[0] };
+            }
+            if (color?.Theme is { } theme)
+            {
+                short scaled = color.Tint is null
+                    ? (short)0
+                    : (short)Math.Clamp(Math.Round(color.Tint.Value * 32767), -32768, 32767);
+                byte[] result = new byte[8];
+                result[0] = 0x07;
+                result[1] = (byte)theme;
+                BinaryPrimitives.WriteInt16LittleEndian(result.AsSpan(2, 2), scaled);
+                result[7] = 0xFF;
+                return result;
+            }
+            if (color?.Indexed is { } indexed)
+            {
+                return new byte[] { 0x03, (byte)indexed, 0, 0, 0, 0, 0, 0xFF };
+            }
+            return new byte[8];
+        }
+
+        private static byte[] EncodeWideText(string value)
+        {
+            byte[] encoded = System.Text.Encoding.Unicode.GetBytes(value);
+            using var result = new MemoryStream();
+            WriteUInt16(result, (ushort)(encoded.Length / 2));
+            result.Write(encoded, 0, encoded.Length);
+            return result.ToArray();
+        }
+
+        private static byte[] UInt16Bytes(ushort value)
+        {
+            byte[] bytes = new byte[2];
+            BinaryPrimitives.WriteUInt16LittleEndian(bytes, value);
+            return bytes;
+        }
+
+        private static byte[] UInt32Bytes(uint value)
+        {
+            byte[] bytes = new byte[4];
+            BinaryPrimitives.WriteUInt32LittleEndian(bytes, value);
+            return bytes;
+        }
+
+        private static void WriteProp(Stream stream, ushort kind, byte[] data)
+        {
+            WriteUInt16(stream, kind);
+            WriteUInt16(stream, (ushort)(4 + data.Length));
+            stream.Write(data, 0, data.Length);
+        }
+
+        private static void WriteUInt16(Stream stream, ushort value)
+        {
+            Span<byte> bytes = stackalloc byte[2];
+            BinaryPrimitives.WriteUInt16LittleEndian(bytes, value);
+            stream.Write(bytes);
+        }
+
+        private static void WriteInt32(Stream stream, int value)
+        {
+            Span<byte> bytes = stackalloc byte[4];
+            BinaryPrimitives.WriteInt32LittleEndian(bytes, value);
+            stream.Write(bytes);
+        }
+
+        private static void WriteUInt32(Stream stream, uint value)
+        {
+            Span<byte> bytes = stackalloc byte[4];
+            BinaryPrimitives.WriteUInt32LittleEndian(bytes, value);
+            stream.Write(bytes);
+        }
     }
 }
