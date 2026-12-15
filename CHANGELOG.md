@@ -8,6 +8,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Named styles: `ExcelWriter.AddNamedStyle` emits cellStyleXfs/cellStyles
+  definitions in both streaming writers (XLSX XML, XLSB BrtStyle records,
+  "Normal" override supported); the Workbook model parses named styles on
+  `Load`, registers them with `AddNamedStyle`, assigns them per cell with
+  `Worksheet.SetCellStyleName`, and writes them for `Workbook.Create()`
+  workbooks. xlspy and openpyxl read the results identically to xlspy's
+  own named-style output.
 - Excel-accurate automatic column widths: measured with embedded Calibri 11
   pixel advances (regular/bold) instead of the `1.25·len + 2` heuristic,
   including AutoFit margin/spare pixel, cell padding, the autofilter button

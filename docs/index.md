@@ -1495,6 +1495,26 @@ created.AddSheet("Data")["A1"] = "Region";
 created.Save("new.xlsx");
 ```
 
+Named cell styles work the same way in the streaming writers and in
+created workbooks: register the style, then assign it to cells
+(`StyledCell` in writers, `SetCellStyleName` in the model):
+
+```csharp
+using var writer = new XlsxWriter("styled.xlsx"); // or XlsbWriter
+var title = new NamedStyle("Title",
+    new Font(bold: true),
+    new PatternFill("solid", new Color(rgb: "008000")),
+    null, null, null, null);
+writer.AddNamedStyle(title);
+writer.AddSheet("Data");
+writer.WriteSheet(new object?[][] { [new StyledCell("Hello", title.ToCellStyle())] }, headers: false);
+```
+
+`Workbook.NamedStyles` lists the styles found on load, and
+`Workbook.AddNamedStyle` registers new ones for `Workbook.Create()`
+workbooks (registering or assigning styles on a loaded workbook is
+refused on save for now).
+
 ---
 
 ## Factory method (ExcelWriter.CreateWriter)

@@ -157,6 +157,30 @@ namespace SpreadSheetTasks
             return xfIndex;
         }
 
+        private readonly List<(NamedStyle Style, int XfIndex)> _namedStyleRegistrations = [];
+
+        internal IReadOnlyList<(NamedStyle Style, int XfIndex)> NamedStyleRegistrations => _namedStyleRegistrations;
+
+        /// <summary>
+        /// Registers a named cell style, replacing any style with the same name.
+        /// The definition is emitted in the styles part; cells carry the style's
+        /// direct formatting (see <c>NamedStyle.ToCellStyle</c> via <see cref="StyledCell"/>).
+        /// A style named "Normal" replaces the built-in Normal definition.
+        /// </summary>
+        public virtual void AddNamedStyle(NamedStyle style)
+        {
+            ArgumentNullException.ThrowIfNull(style);
+            CellStyle cellStyle = style.ToCellStyle();
+            ValidateStyle(cellStyle);
+            int xfIndex = RegisterStyle(cellStyle);
+            int existing = _namedStyleRegistrations.FindIndex(entry =>
+                string.Equals(entry.Style.Name, style.Name, StringComparison.OrdinalIgnoreCase));
+            if (existing >= 0)
+                _namedStyleRegistrations[existing] = (style, xfIndex);
+            else
+                _namedStyleRegistrations.Add((style, xfIndex));
+        }
+
         /// <summary>Stores the per-sheet header style and range styles selected by the caller.</summary>
         internal void SetStyles(CellStyle? headerStyle, IReadOnlyDictionary<string, CellStyle>? styles)
         {

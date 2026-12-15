@@ -3294,12 +3294,13 @@ namespace SpreadSheetTasks
         }
 
         private static byte[] BuildXfRecord(int ifmt, int fontId, int fillId, int borderId, ushort flags,
-            Alignment? alignment = null, Protection? protection = null)
+            Alignment? alignment = null, Protection? protection = null, ushort ixfeParent = 0)
         {
             var data = new byte[18];
             data[0] = 0x2F;
             data[1] = 16;
-            // payload: ixfeParent(0), ifmt, iFont, iFill, iBorder, rotation, indent, alignment, flags, grbit
+            // payload: ixfeParent, ifmt, iFont, iFill, iBorder, rotation, indent, alignment, flags, grbit
+            BitConverter.TryWriteBytes(data.AsSpan(2, 2), ixfeParent);
             BitConverter.TryWriteBytes(data.AsSpan(4, 2), (ushort)ifmt);
             BitConverter.TryWriteBytes(data.AsSpan(6, 2), (ushort)fontId);
             BitConverter.TryWriteBytes(data.AsSpan(8, 2), (ushort)fillId);
@@ -3763,10 +3764,47 @@ namespace SpreadSheetTasks
             }
             ms.Write(_stylesBin, bordersEnd, 3);
 
-            // ── cellStyleXFs from template ──
+            // ── cellStyleXFs: template copy, or built from registered named styles ──
+            var namedRegistrations = NamedStyleRegistrations;
+            var normalRegistration = namedRegistrations.FirstOrDefault(entry =>
+                string.Equals(entry.Style.Name, "Normal", StringComparison.OrdinalIgnoreCase));
+            var otherRegistrations = namedRegistrations
+                .Where(entry => !string.Equals(entry.Style.Name, "Normal", StringComparison.OrdinalIgnoreCase))
+                .ToList();
             int cellXfRecStart = IndexOfBytes(_stylesBin, _endCellStyleXfsMarker, cellStyleXfsStart);
             if (cellXfRecStart < 0) return _stylesBin;
-            ms.Write(_stylesBin, cellStyleXfsStart, cellXfRecStart + 3 - cellStyleXfsStart);
+            if (namedRegistrations.Count == 0)
+            {
+                ms.Write(_stylesBin, cellStyleXfsStart, cellXfRecStart + 3 - cellStyleXfsStart);
+            }
+            else
+            {
+                byte[] WriteStyleXf(StyleComponent component)
+                {
+                    Alignment? alignment = StyleResolver.ResolveAlignment(component.Style);
+                    Protection? protection = StyleResolver.ResolveProtection(component.Style);
+                    ushort flags = (ushort)(
+                        (component.NumFmtId != 0 ? 0x01 : 0)
+                        | (component.FontId != 0 ? 0x02 : 0)
+                        | (alignment is not null ? 0x04 : 0)
+                        | (component.BorderId != 0 ? 0x08 : 0)
+                        | (component.FillId != 0 ? 0x10 : 0)
+                        | (protection is not null ? 0x20 : 0));
+                    return BuildXfRecord(
+                        component.NumFmtId, component.FontId, component.FillId, component.BorderId,
+                        flags, alignment, protection, ixfeParent: 0xFFFF);
+                }
+
+                var styleXfCount = new byte[4];
+                BitConverter.TryWriteBytes(styleXfCount, (uint)(otherRegistrations.Count + 1));
+                WriteBrtRecord(ms, 0x0272, styleXfCount);
+                ms.Write(normalRegistration.Style is null
+                    ? BuildXfRecord(0, 0, 0, 0, 0x0000, ixfeParent: 0xFFFF)
+                    : WriteStyleXf(_styleComponents[normalRegistration.XfIndex]));
+                foreach (var registration in otherRegistrations)
+                    ms.Write(WriteStyleXf(_styleComponents[registration.XfIndex]));
+                WriteBrtRecord(ms, 0x0273, Array.Empty<byte>());
+            }
 
             // Find the end of the cellXFs section to copy the rest of the template after it.
             int cellXfSectionEnd = IndexOfBytes(_stylesBin, _endCellXfsMarker, cellXfRecStart + 3);
@@ -3814,21 +3852,57 @@ namespace SpreadSheetTasks
 
             WriteBrtRecord(ms, 0x026A, Array.Empty<byte>());
 
-            // ── Copy remaining template, splicing in registered DXFs ──
+            // ── Copy remaining template, splicing in named styles and registered DXFs ──
             int afterCellXf = cellXfSectionEnd + 3;
+            int segmentStart = afterCellXf;
+            if (namedRegistrations.Count > 0)
+            {
+                int cellStylesBegin = FindBrtRecord(_stylesBin, afterCellXf, 0x26B);
+                int cellStylesEnd = cellStylesBegin < 0 ? -1 : FindBrtRecord(_stylesBin, cellStylesBegin + 1, 0x26C);
+                if (cellStylesBegin < 0 || cellStylesEnd < 0)
+                {
+                    throw new InvalidOperationException("XLSB styles template has no cell styles section.");
+                }
+                ms.Write(_stylesBin, segmentStart, cellStylesBegin - segmentStart);
+                var cellStyleCount = new byte[4];
+                BitConverter.TryWriteBytes(cellStyleCount, (uint)(otherRegistrations.Count + 1));
+                WriteBrtRecord(ms, 0x26B, cellStyleCount);
+                void WriteCellStyleRecord(string name, uint ixf, int? builtinId, bool hidden, bool forceBuiltin)
+                {
+                    ushort grbit = (ushort)((forceBuiltin || builtinId is not null ? 0x01 : 0) | (hidden ? 0x02 : 0));
+                    byte[] nameBytes = Encoding.Unicode.GetBytes(name);
+                    byte[] payload = new byte[12 + nameBytes.Length];
+                    BitConverter.TryWriteBytes(payload.AsSpan(0, 4), ixf);
+                    BitConverter.TryWriteBytes(payload.AsSpan(4, 2), grbit);
+                    payload[6] = (byte)(builtinId ?? 0);
+                    payload[7] = 0xFF;
+                    BitConverter.TryWriteBytes(payload.AsSpan(8, 4), (uint)name.Length);
+                    nameBytes.CopyTo(payload.AsSpan(12));
+                    WriteBrtRecord(ms, 0x30, payload);
+                }
+                NamedStyle? normalStyle = normalRegistration.Style;
+                WriteCellStyleRecord("Normal", 0, normalStyle?.BuiltinId ?? 0, normalStyle?.Hidden ?? false, forceBuiltin: true);
+                for (int i = 0; i < otherRegistrations.Count; i++)
+                {
+                    NamedStyle style = otherRegistrations[i].Style;
+                    WriteCellStyleRecord(style.Name, (uint)(i + 1), style.BuiltinId, style.Hidden, forceBuiltin: false);
+                }
+                WriteBrtRecord(ms, 0x26C, Array.Empty<byte>());
+                segmentStart = SkipBrtRecord(_stylesBin, cellStylesEnd);
+            }
             if (_dxfPayloads.Count == 0)
             {
-                ms.Write(_stylesBin, afterCellXf, _stylesBin.Length - afterCellXf);
+                ms.Write(_stylesBin, segmentStart, _stylesBin.Length - segmentStart);
             }
             else
             {
-                int dxfsBegin = FindBrtRecord(_stylesBin, afterCellXf, 0x1F9);
+                int dxfsBegin = FindBrtRecord(_stylesBin, segmentStart, 0x1F9);
                 int dxfsEnd = dxfsBegin < 0 ? -1 : FindBrtRecord(_stylesBin, dxfsBegin + 1, 0x1FA);
                 if (dxfsBegin < 0 || dxfsEnd < 0)
                 {
                     throw new InvalidOperationException("XLSB styles template has no DXF section.");
                 }
-                ms.Write(_stylesBin, afterCellXf, dxfsBegin - afterCellXf);
+                ms.Write(_stylesBin, segmentStart, dxfsBegin - segmentStart);
                 using (var beginPayload = new MemoryStream())
                 {
                     Span<byte> countBytes = stackalloc byte[4];

@@ -1,4 +1,7 @@
 using System.Globalization;
+using System.IO.Compression;
+using System.Text;
+using System.Xml.Linq;
 
 namespace SpreadSheetTasks;
 
@@ -16,15 +19,22 @@ public sealed class Workbook : IDisposable
     private bool _isNew;
     private readonly List<Worksheet> _sheets;
     private List<string> _originalSheetOrder;
+    private readonly List<NamedStyle> _namedStyles;
+    private readonly HashSet<string> _persistedNamedStyles;
     private bool _disposed;
 
-    private Workbook(string? sourcePath, bool isXlsb, List<Worksheet> sheets, bool isNew = false)
+    private Workbook(string? sourcePath, bool isXlsb, List<Worksheet> sheets, bool isNew = false,
+        List<NamedStyle>? namedStyles = null)
     {
         _sourcePath = sourcePath;
         _isXlsb = isXlsb;
         _sheets = sheets;
         _isNew = isNew;
         _originalSheetOrder = isNew ? [] : sheets.Select(sheet => sheet.Name).ToList();
+        _namedStyles = namedStyles ?? [];
+        _persistedNamedStyles = new HashSet<string>(
+            isNew ? [] : _namedStyles.Select(style => style.Name),
+            StringComparer.OrdinalIgnoreCase);
     }
 
     /// <summary>
@@ -69,7 +79,224 @@ public sealed class Workbook : IDisposable
                 sheets.Add(new Worksheet(sheetName, cells));
             }
         }
-        return new Workbook(remote ? null : Path.GetFullPath(path), isXlsb, sheets);
+        List<NamedStyle> namedStyles = remote
+            ? []
+            : ParseNamedStyles(Path.GetFullPath(path), isXlsb);
+        return new Workbook(remote ? null : Path.GetFullPath(path), isXlsb, sheets, namedStyles: namedStyles);
+    }
+
+    /// <summary>Named cell styles registered on this workbook (Normal first for loaded files).</summary>
+    public IReadOnlyList<NamedStyle> NamedStyles
+    {
+        get
+        {
+            ThrowIfDisposed();
+            return _namedStyles;
+        }
+    }
+
+    /// <summary>
+    /// Registers a named cell style, replacing any style with the same name.
+    /// Loaded workbooks refuse new definitions on save (they need updater
+    /// support); workbooks from <see cref="Create"/> write them through the
+    /// streaming writers.
+    /// </summary>
+    public void AddNamedStyle(NamedStyle style)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(style);
+        int existing = _namedStyles.FindIndex(entry =>
+            string.Equals(entry.Name, style.Name, StringComparison.OrdinalIgnoreCase));
+        if (existing >= 0)
+            _namedStyles[existing] = style;
+        else
+            _namedStyles.Add(style);
+    }
+
+    private static List<NamedStyle> ParseNamedStyles(string fullPath, bool isXlsb)
+    {
+        try
+        {
+            using var archive = ZipFile.OpenRead(fullPath);
+            if (isXlsb)
+            {
+                var entry = archive.GetEntry("xl/styles.bin");
+                if (entry is null)
+                    return [];
+                using var stream = entry.Open();
+                using var memory = new MemoryStream();
+                stream.CopyTo(memory);
+                byte[] data = memory.ToArray();
+                var result = new List<NamedStyle>();
+                foreach (var record in XlsbFormulaContext.ReadRecords(data))
+                {
+                    if (record.Id != 0x30 || record.DataEnd - record.DataStart < 12)
+                        continue;
+                    uint ixf = BitConverter.ToUInt32(data, record.DataStart);
+                    ushort grbit = BitConverter.ToUInt16(data, record.DataStart + 4);
+                    byte builtin = data[record.DataStart + 6];
+                    uint count = BitConverter.ToUInt32(data, record.DataStart + 8);
+                    int available = (record.DataEnd - record.DataStart - 12) / 2;
+                    string name = Encoding.Unicode.GetString(data, record.DataStart + 12, (int)Math.Min(count, (uint)available) * 2);
+                    if (name.Length == 0)
+                        continue;
+                    _ = ixf;
+                    result.Add(new NamedStyle(name)
+                    {
+                        BuiltinId = (grbit & 0x01) != 0 ? builtin : null,
+                        Hidden = (grbit & 0x02) != 0,
+                    });
+                }
+                return result;
+            }
+
+            var stylesEntry = archive.GetEntry("xl/styles.xml");
+            if (stylesEntry is null)
+                return [];
+            using var stylesStream = stylesEntry.Open();
+            XDocument document = XDocument.Load(stylesStream);
+            XElement root = document.Root!;
+            XNamespace ns = root.Name.Namespace;
+            var formats = new Dictionary<int, string>();
+            foreach (XElement numFmt in root.Element(ns + "numFmts")?.Elements(ns + "numFmt") ?? [])
+            {
+                if (int.TryParse(numFmt.Attribute("numFmtId")?.Value, out int id)
+                    && numFmt.Attribute("formatCode")?.Value is { } code)
+                {
+                    formats[id] = code;
+                }
+            }
+            var fonts = new List<Font?>();
+            foreach (XElement fontElement in root.Element(ns + "fonts")?.Elements(ns + "font") ?? [])
+                fonts.Add(ParseFont(fontElement, ns));
+            var fills = new List<IFill?>();
+            foreach (XElement fillElement in root.Element(ns + "fills")?.Elements(ns + "fill") ?? [])
+                fills.Add(ParseFill(fillElement, ns));
+            var styleXfs = root.Element(ns + "cellStyleXfs")?.Elements(ns + "xf").ToList() ?? [];
+            var result2 = new List<NamedStyle>();
+            foreach (XElement cellStyle in root.Element(ns + "cellStyles")?.Elements(ns + "cellStyle") ?? [])
+            {
+                string name = cellStyle.Attribute("name")?.Value ?? string.Empty;
+                if (name.Length == 0)
+                    continue;
+                int ixf = int.TryParse(cellStyle.Attribute("xfId")?.Value, out int parsed) ? parsed : 0;
+                var named = new NamedStyle(name)
+                {
+                    BuiltinId = int.TryParse(cellStyle.Attribute("builtinId")?.Value, out int builtin) ? builtin : null,
+                    Hidden = cellStyle.Attribute("hidden")?.Value is "1" or "true",
+                };
+                if (ixf >= 0 && ixf < styleXfs.Count)
+                {
+                    XElement xf = styleXfs[ixf];
+                    named.Font = fonts.ElementAtOrDefault(GetInt(xf, "fontId")) ?? fonts.ElementAtOrDefault(0);
+                    named.Fill = fills.ElementAtOrDefault(GetInt(xf, "fillId"));
+                    int numFmtId = GetInt(xf, "numFmtId");
+                    named.NumberFormat = numFmtId != 0 && formats.TryGetValue(numFmtId, out string? code) ? code : null;
+                    named.Alignment = ParseAlignment(xf.Element(ns + "alignment"), ns);
+                    named.Protection = ParseProtection(xf.Element(ns + "protection"));
+                }
+                result2.Add(named);
+            }
+            return result2;
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException or System.Xml.XmlException)
+        {
+            return [];
+        }
+    }
+
+    private static int GetInt(XElement element, string attribute)
+        => int.TryParse(element.Attribute(attribute)?.Value, out int value) ? value : 0;
+
+    private static bool Flag(XElement? element)
+        => element is not null && element.Attribute("val")?.Value is not ("0" or "false");
+
+    private static Color? ParseColor(XElement? element)
+    {
+        if (element is null)
+            return null;
+        if (element.Attribute("rgb")?.Value is { } rgb)
+            return new Color(rgb: rgb);
+        if (int.TryParse(element.Attribute("indexed")?.Value, out int indexed))
+            return new Color(indexed: indexed);
+        if (int.TryParse(element.Attribute("theme")?.Value, out int theme))
+        {
+            double? tint = double.TryParse(element.Attribute("tint")?.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out double parsed)
+                ? parsed
+                : null;
+            return new Color(theme: theme, tint: tint);
+        }
+        return null;
+    }
+
+    private static Font? ParseFont(XElement element, XNamespace ns)
+    {
+        try
+        {
+            string? name = element.Element(ns + "name")?.Attribute("val")?.Value;
+            double? size = double.TryParse(element.Element(ns + "sz")?.Attribute("val")?.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out double sz)
+                ? sz
+                : null;
+            string? underline = element.Element(ns + "u") is { } u
+                ? u.Attribute("val")?.Value ?? "single"
+                : null;
+            return new Font(
+                name: name,
+                size: size,
+                bold: element.Element(ns + "b") is { } b ? Flag(b) : null,
+                italic: element.Element(ns + "i") is { } i ? Flag(i) : null,
+                strike: element.Element(ns + "strike") is { } s ? Flag(s) : null,
+                underline: underline,
+                vertAlign: element.Element(ns + "vertAlign")?.Attribute("val")?.Value,
+                color: ParseColor(element.Element(ns + "color")));
+        }
+        catch (Exception ex) when (ex is ArgumentException or FormatException)
+        {
+            return null;
+        }
+    }
+
+    private static IFill? ParseFill(XElement element, XNamespace ns)
+    {
+        try
+        {
+            XElement? pattern = element.Element(ns + "patternFill");
+            if (pattern is null)
+                return null;
+            return new PatternFill(
+                pattern.Attribute("patternType")?.Value,
+                ParseColor(pattern.Element(ns + "fgColor")),
+                ParseColor(pattern.Element(ns + "bgColor")));
+        }
+        catch (Exception ex) when (ex is ArgumentException or FormatException)
+        {
+            return null;
+        }
+    }
+
+    private static Alignment? ParseAlignment(XElement? element, XNamespace ns)
+    {
+        if (element is null)
+            return null;
+        bool? BoolAttr(string name) => element.Attribute(name)?.Value is { } v ? v is "1" or "true" : null;
+        int? IntAttr(string name) => int.TryParse(element.Attribute(name)?.Value, out int v) ? v : null;
+        var alignment = new Alignment(
+            horizontal: element.Attribute("horizontal")?.Value,
+            vertical: element.Attribute("vertical")?.Value,
+            wrapText: BoolAttr("wrapText"),
+            shrinkToFit: BoolAttr("shrinkToFit"),
+            indent: IntAttr("indent"),
+            textRotation: IntAttr("textRotation"));
+        return alignment.IsEmpty ? null : alignment;
+    }
+
+    private static Protection? ParseProtection(XElement? element)
+    {
+        if (element is null)
+            return null;
+        bool? BoolAttr(string name) => element.Attribute(name)?.Value is { } v ? v is "1" or "true" : null;
+        var protection = new Protection(BoolAttr("locked"), BoolAttr("hidden"));
+        return protection.IsEmpty ? null : protection;
     }
 
     /// <summary>Worksheets in workbook order.</summary>
@@ -198,6 +425,14 @@ public sealed class Workbook : IDisposable
             throw new NotSupportedException(
                 "A workbook loaded from a remote (http/https) URI is read-only and cannot be saved.");
         }
+        bool hasNewNamedStyles = _namedStyles.Any(style => !_persistedNamedStyles.Contains(style.Name));
+        bool hasStyleAssignments = _sheets.Any(sheet => sheet.StyleAssignments.Count > 0);
+        if (hasNewNamedStyles || hasStyleAssignments)
+        {
+            throw new UnsupportedFeatureException(
+                "Registering named styles or assigning cell styles on a loaded workbook is not supported yet; "
+                + "named styles can be defined and applied in a workbook built with Workbook.Create().");
+        }
         using IDisposable updater = _isXlsb
             ? new XlsbUpdater(_sourcePath)
             : (IDisposable)new XlsxUpdater(_sourcePath);
@@ -264,14 +499,33 @@ public sealed class Workbook : IDisposable
             throw new ArgumentException(
                 $"Unsupported workbook extension '{extension}'; expected '.xlsx', '.xlsm' or '.xlsb'.", nameof(path));
         }
+        var stylesByName = new Dictionary<string, NamedStyle>(StringComparer.OrdinalIgnoreCase);
+        foreach (NamedStyle style in _namedStyles)
+            stylesByName[style.Name] = style;
+        foreach (Worksheet sheet in _sheets)
+        {
+            foreach (string styleName in sheet.StyleAssignments.Values)
+            {
+                if (!string.Equals(styleName, "Normal", StringComparison.OrdinalIgnoreCase)
+                    && !stylesByName.ContainsKey(styleName))
+                {
+                    throw new ArgumentException(
+                        $"Worksheet '{sheet.Name}' uses named style '{styleName}' which is not registered on this workbook; call AddNamedStyle first.");
+                }
+            }
+        }
         using (ExcelWriter writer = isXlsb ? new XlsbWriter(fullPath) : new XlsxWriter(fullPath))
         {
+            foreach (NamedStyle style in _namedStyles)
+                writer.AddNamedStyle(style);
             foreach (Worksheet sheet in _sheets)
             {
                 writer.AddSheet(sheet.Name);
-                writer.WriteSheet(sheet.GetValues(), headers: false);
+                writer.WriteSheet(sheet.GetValuesWithStyles(stylesByName), headers: false);
             }
         }
+        foreach (NamedStyle style in _namedStyles)
+            _persistedNamedStyles.Add(style.Name);
         _sourcePath = fullPath;
         _isXlsb = isXlsb;
         _isNew = false;
@@ -365,6 +619,7 @@ public sealed class Worksheet
 {
     private readonly Dictionary<(int Row, int Column), object?> _cells;
     private readonly Dictionary<(int Row, int Column), object?> _original;
+    private readonly Dictionary<string, string> _styleAssignments = new(StringComparer.Ordinal);
 
     internal Worksheet(string name, Dictionary<(int Row, int Column), object?> cells)
     {
@@ -410,6 +665,77 @@ public sealed class Worksheet
             _cells.Remove((row, column));
         else
             _cells[(row, column)] = value;
+    }
+
+    /// <summary>
+    /// Assigns a named style (registered with <c>Workbook.AddNamedStyle</c>) to
+    /// the cell at an A1 reference; null clears the assignment. Assignments are
+    /// written when a created workbook is saved; on a loaded workbook, saving
+    /// with assignments is refused until updater support lands.
+    /// </summary>
+    public void SetCellStyleName(string reference, string? styleName)
+    {
+        (int row, int column) = ParseCell(reference);
+        string key = UpdaterXmlUtils.ColumnToLetters(column) + (row + 1).ToString(CultureInfo.InvariantCulture);
+        if (string.IsNullOrWhiteSpace(styleName))
+            _styleAssignments.Remove(key);
+        else
+            _styleAssignments[key] = styleName;
+    }
+
+    /// <summary>The named style assigned to the cell at an A1 reference, or null.</summary>
+    public string? GetCellStyleName(string reference)
+    {
+        (int row, int column) = ParseCell(reference);
+        string key = UpdaterXmlUtils.ColumnToLetters(column) + (row + 1).ToString(CultureInfo.InvariantCulture);
+        return _styleAssignments.TryGetValue(key, out string? styleName) ? styleName : null;
+    }
+
+    internal IReadOnlyDictionary<string, string> StyleAssignments => _styleAssignments;
+
+    internal object?[][] GetValuesWithStyles(IReadOnlyDictionary<string, NamedStyle> stylesByName)
+    {
+        object?[][] values = GetValues();
+        if (_styleAssignments.Count == 0)
+            return values;
+        if (values.Length == 0)
+        {
+            int maxRow = 0;
+            int maxColumn = 0;
+            foreach (string key in _styleAssignments.Keys)
+            {
+                var bounds = A1Reference.ParseRangeBounds(key);
+                maxRow = Math.Max(maxRow, bounds.FirstRow + 1);
+                maxColumn = Math.Max(maxColumn, bounds.FirstColumn + 1);
+            }
+            values = new object?[maxRow][];
+            for (int r = 0; r < maxRow; r++)
+                values[r] = new object?[maxColumn];
+        }
+        foreach (var (reference, styleName) in _styleAssignments)
+        {
+            if (string.Equals(styleName, "Normal", StringComparison.OrdinalIgnoreCase))
+                continue;
+            var bounds = A1Reference.ParseRangeBounds(reference);
+            if (bounds.FirstRow >= values.Length || bounds.FirstColumn >= values[bounds.FirstRow].Length)
+            {
+                int newRows = Math.Max(values.Length, bounds.FirstRow + 1);
+                int newColumns = Math.Max(bounds.FirstColumn + 1, values.Length > 0 ? values[0].Length : 0);
+                Array.Resize(ref values, newRows);
+                for (int r = 0; r < values.Length; r++)
+                {
+                    if (values[r] is null || values[r].Length < newColumns)
+                    {
+                        var row = new object?[newColumns];
+                        values[r]?.CopyTo(row, 0);
+                        values[r] = row;
+                    }
+                }
+            }
+            values[bounds.FirstRow][bounds.FirstColumn] =
+                new StyledCell(values[bounds.FirstRow][bounds.FirstColumn], stylesByName[styleName].ToCellStyle());
+        }
+        return values;
     }
 
     /// <summary>One-based row index of the last row holding a value (1 for an empty sheet).</summary>

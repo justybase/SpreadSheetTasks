@@ -3186,8 +3186,40 @@ namespace SpreadSheetTasks
                 {
                     writer.Write(border);
                 }
+                string BuildNamedStyleXfXml(StyleComponent component)
+                {
+                    CellStyle style = component.Style;
+                    var xf = new StringBuilder("<xf ");
+                    xf.Append($"numFmtId=\"{component.NumFmtId}\" fontId=\"{component.FontId}\" fillId=\"{component.FillId}\" borderId=\"{component.BorderId}\"");
+                    if (component.NumFmtId != 0) xf.Append(" applyNumberFormat=\"1\"");
+                    if (component.FontId != 0) xf.Append(" applyFont=\"1\"");
+                    if (component.FillId != 0) xf.Append(" applyFill=\"1\"");
+                    if (component.BorderId != 0) xf.Append(" applyBorder=\"1\"");
+                    Alignment? alignment = StyleResolver.ResolveAlignment(style);
+                    if (alignment is not null) xf.Append(" applyAlignment=\"1\"");
+                    Protection? protection = StyleResolver.ResolveProtection(style);
+                    if (protection is not null) xf.Append(" applyProtection=\"1\"");
+                    xf.Append('>');
+                    xf.Append(StyleXml.AlignmentXml(alignment));
+                    xf.Append(StyleXml.ProtectionXml(protection));
+                    xf.Append("</xf>");
+                    return xf.ToString();
+                }
+
+                var namedRegistrations = NamedStyleRegistrations;
+                var normalRegistration = namedRegistrations.FirstOrDefault(entry =>
+                    string.Equals(entry.Style.Name, "Normal", StringComparison.OrdinalIgnoreCase));
+                var otherRegistrations = namedRegistrations
+                    .Where(entry => !string.Equals(entry.Style.Name, "Normal", StringComparison.OrdinalIgnoreCase))
+                    .ToList();
                 writer.Write("</borders><cellStyleXfs ");
-                writer.Write("count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>");
+                writer.Write($"count=\"{otherRegistrations.Count + 1}\">");
+                writer.Write(normalRegistration.Style is null
+                    ? "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/>"
+                    : BuildNamedStyleXfXml(_styleComponents[normalRegistration.XfIndex]));
+                foreach (var registration in otherRegistrations)
+                    writer.Write(BuildNamedStyleXfXml(_styleComponents[registration.XfIndex]));
+                writer.Write("</cellStyleXfs>");
 
                 // Format XFs and style XFs share one index space, so they must be emitted
                 // in index order: the position in cellXfs is the value a cell references
@@ -3235,7 +3267,17 @@ namespace SpreadSheetTasks
 
                 writer.Write("</cellXfs>");
                 writer.Write("<cellStyles ");
-                writer.Write("count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/>");
+                writer.Write($"count=\"{otherRegistrations.Count + 1}\">");
+                NamedStyle? normalStyle = normalRegistration.Style;
+                writer.Write($"<cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"{normalStyle?.BuiltinId ?? 0}\""
+                    + (normalStyle?.Hidden == true ? " hidden=\"1\"" : "") + "/>");
+                for (int i = 0; i < otherRegistrations.Count; i++)
+                {
+                    NamedStyle style = otherRegistrations[i].Style;
+                    writer.Write($"<cellStyle name=\"{EscapeXmlAttribute(style.Name)}\" xfId=\"{i + 1}\""
+                        + (style.BuiltinId is { } builtinId ? $" builtinId=\"{builtinId}\"" : "")
+                        + (style.Hidden ? " hidden=\"1\"" : "") + "/>");
+                }
                 writer.Write("</cellStyles>");
                 writer.Write(BuildDxfsXml());
                 writer.Write("<tableStyles count=\"0\" defaultTableStyle=\"TableStyleMedium9\" ");

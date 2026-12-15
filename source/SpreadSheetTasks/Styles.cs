@@ -664,6 +664,18 @@ namespace SpreadSheetTasks
             BuiltinId = builtinId;
             Hidden = hidden;
         }
+
+        /// <summary>The direct cell formatting equivalent of this named style.</summary>
+        public CellStyle ToCellStyle() => new()
+        {
+            Font = Font,
+            PatternFill = Fill as PatternFill,
+            GradientFill = Fill as GradientFill,
+            Border = Border,
+            Alignment = Alignment,
+            NumberFormat = NumberFormat,
+            Protection = Protection,
+        };
     }
 
     internal static class StyleValidation
