@@ -624,6 +624,58 @@ public class WorkbookModelTests
         }
     }
 
+    [Theory]
+    [InlineData(".xlsx")]
+    [InlineData(".xlsb")]
+    public void Workbook_Load_ParsesCharts(string extension)
+    {
+        string path = SylvanInteropTestHelpers.CreateTempExcelPath(extension);
+        try
+        {
+            using (var writer = ExcelWriter.CreateWriter(path))
+            {
+                writer.AddSheet("Data");
+                writer.WriteSheet(new object?[][]
+                {
+                    ["Quarter", "Sales", "Lit"],
+                    ["Q1", 10, 5],
+                    ["Q2", 30, 12],
+                    ["Q3", 20, 9],
+                }, new SheetOptions
+                {
+                    Charts =
+                    [
+                        new Chart(
+                            "bar",
+                            [
+                                new ChartSeries("B2:B4", titleCell: "B1", categories: "A2:A4"),
+                                new ChartSeries("C2:C4", title: "Lit", categories: "A2:A4"),
+                            ],
+                            title: "Sales",
+                            anchor: "E2"),
+                    ],
+                }, headers: false);
+            }
+
+            using var workbook = Workbook.Load(path);
+            ChartInfo chart = Assert.Single(workbook["Data"].Charts);
+            Assert.Equal("bar", chart.ChartType);
+            Assert.Equal("Sales", chart.Title);
+            Assert.Equal("E2", chart.Anchor);
+            Assert.Equal(2, chart.Series.Count);
+            Assert.Contains("B1", chart.Series[0].TitleFormula);
+            Assert.Contains("$B$2", chart.Series[0].ValuesFormula);
+            Assert.Contains("$B$4", chart.Series[0].ValuesFormula);
+            Assert.Contains("$A$2", chart.Series[0].CategoriesFormula);
+            Assert.Contains("$A$4", chart.Series[0].CategoriesFormula);
+            Assert.Equal("Lit", chart.Series[1].TitleText);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
     [Fact]
     public void Workbook_SaveInPlace_OverwritesSource()
     {

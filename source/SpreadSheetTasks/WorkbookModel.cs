@@ -88,6 +88,7 @@ public sealed class Workbook : IDisposable
             workbook.ParseLoadedPivots(Path.GetFullPath(path), isXlsb);
             workbook.ParseLoadedSlicers(Path.GetFullPath(path), isXlsb);
             workbook.ParseLoadedHyperlinks(Path.GetFullPath(path), isXlsb);
+            workbook.ParseLoadedCharts(Path.GetFullPath(path), isXlsb);
         }
         return workbook;
     }
@@ -581,6 +582,178 @@ public sealed class Workbook : IDisposable
                 bySheet[sheetName] = pivots;
         }
         return bySheet;
+    }
+
+    private void ParseLoadedCharts(string fullPath, bool isXlsb)
+    {
+        try
+        {
+            using var archive = ZipFile.OpenRead(fullPath);
+            Dictionary<string, List<ChartInfo>> bySheet;
+            if (isXlsb)
+            {
+                bySheet = ParseChartsCommon(archive, isXlsb: true);
+            }
+            else
+            {
+                bySheet = ParseChartsCommon(archive, isXlsb: false);
+            }
+            foreach (Worksheet sheet in _sheets)
+            {
+                if (bySheet.TryGetValue(sheet.Name, out var charts))
+                    sheet.SetCharts(charts);
+            }
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException or System.Xml.XmlException or KeyNotFoundException)
+        {
+            // Chart exposure is best-effort, like the other object parsers.
+        }
+    }
+
+    private static Dictionary<string, List<ChartInfo>> ParseChartsCommon(ZipArchive archive, bool isXlsb)
+    {
+        var bySheet = new Dictionary<string, List<ChartInfo>>(StringComparer.OrdinalIgnoreCase);
+        var sheetNameByPart = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (isXlsb)
+        {
+            byte[]? workbookBytes = ReadEntryBytes(archive, "xl/workbook.bin");
+            if (workbookBytes is null)
+                return bySheet;
+            Dictionary<string, string> wbRels = ReadRelationships(archive, "xl/_rels/workbook.bin.rels");
+            foreach (var record in XlsbFormulaContext.ReadRecords(workbookBytes))
+            {
+                if (record.Id != 0x9C || record.DataEnd - record.DataStart < 12)
+                    continue;
+                int cursor = record.DataStart + 8;
+                (string relId, int afterRel) = ReadWideString(workbookBytes, cursor, record.DataEnd);
+                (string name, _) = ReadWideString(workbookBytes, afterRel, record.DataEnd);
+                if (relId.Length > 0 && wbRels.TryGetValue(relId, out string? target))
+                    sheetNameByPart[NormalizePivotTarget("xl", target)] = name;
+            }
+        }
+        else
+        {
+            byte[]? workbookBytes = ReadEntryBytes(archive, "xl/workbook.xml");
+            if (workbookBytes is null)
+                return bySheet;
+            XNamespace relNs = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+            using var wbStream = new MemoryStream(workbookBytes, writable: false);
+            XDocument workbook = XDocument.Load(wbStream);
+            XNamespace ns = workbook.Root!.Name.Namespace;
+            Dictionary<string, string> wbRels = ReadRelationships(archive, "xl/_rels/workbook.xml.rels");
+            foreach (XElement sheetElement in workbook.Root.Element(ns + "sheets")?.Elements(ns + "sheet") ?? [])
+            {
+                string sheetName = sheetElement.Attribute("name")?.Value ?? string.Empty;
+                string? rid = sheetElement.Attribute(relNs + "id")?.Value;
+                if (rid is not null && wbRels.TryGetValue(rid, out string? target))
+                    sheetNameByPart[NormalizePivotTarget("xl", target)] = sheetName;
+            }
+        }
+
+        foreach ((string sheetPart, string sheetName) in sheetNameByPart)
+        {
+            string directory = sheetPart[..sheetPart.LastIndexOf('/')];
+            string fileName = sheetPart[(sheetPart.LastIndexOf('/') + 1)..];
+            var sheetRels = ReadTypedRelationships(archive, $"{directory}/_rels/{fileName}.rels");
+            string? drawingPart = null;
+            foreach (var (_, target, type) in sheetRels)
+            {
+                if (type.EndsWith("/drawing", StringComparison.Ordinal))
+                    drawingPart = NormalizePivotTarget(directory, target);
+            }
+            if (drawingPart is null || ReadEntryBytes(archive, drawingPart) is not { } drawingBytes)
+                continue;
+            string drawingDirectory = drawingPart[..drawingPart.LastIndexOf('/')];
+            string drawingFile = drawingPart[(drawingPart.LastIndexOf('/') + 1)..];
+            Dictionary<string, string> drawingRels = ReadRelationships(archive, $"{drawingDirectory}/_rels/{drawingFile}.rels");
+            using var drawingStream = new MemoryStream(drawingBytes, writable: false);
+            XDocument drawing = XDocument.Load(drawingStream);
+            var charts = new List<ChartInfo>();
+            foreach (XElement anchorElement in drawing.Root!.Descendants()
+                .Where(e => e.Name.LocalName is "oneCellAnchor" or "twoCellAnchor"))
+            {
+                string? name = anchorElement.Descendants().FirstOrDefault(e => e.Name.LocalName == "cNvPr")?.Attribute("name")?.Value;
+                XElement? chartElement = anchorElement.Descendants().FirstOrDefault(e => e.Name.LocalName == "chart");
+                if (name is null || chartElement is null)
+                    continue;
+                string? relId = chartElement.Attributes().FirstOrDefault(a => a.Name.LocalName == "id")?.Value;
+                if (relId is null || !drawingRels.TryGetValue(relId, out string? chartTarget))
+                    continue;
+                string chartPart = NormalizePivotTarget(drawingDirectory, chartTarget);
+                if (ReadEntryBytes(archive, chartPart) is not { } chartBytes)
+                    continue;
+                string? anchor = null;
+                XElement? from = anchorElement.Descendants().FirstOrDefault(e => e.Name.LocalName == "from");
+                if (from is not null
+                    && int.TryParse(from.Descendants().FirstOrDefault(e => e.Name.LocalName == "col")?.Value, out int col)
+                    && int.TryParse(from.Descendants().FirstOrDefault(e => e.Name.LocalName == "row")?.Value, out int row))
+                {
+                    anchor = $"{UpdaterXmlUtils.ColumnToLetters(col)}{row + 1}";
+                }
+                charts.Add(ParseChartXml(chartBytes, name, anchor));
+            }
+            if (charts.Count > 0)
+                bySheet[sheetName] = charts;
+        }
+        return bySheet;
+    }
+
+    private static ChartInfo ParseChartXml(byte[] bytes, string name, string? anchor)
+    {
+        using var stream = new MemoryStream(bytes, writable: false);
+        XDocument document = XDocument.Load(stream);
+        XElement? chart = document.Descendants().FirstOrDefault(e => e.Name.LocalName == "chart");
+        XElement? plotArea = chart?.Descendants().FirstOrDefault(e => e.Name.LocalName == "plotArea");
+        XElement? plot = plotArea?.Elements().FirstOrDefault(e => e.Name.LocalName.EndsWith("Chart", StringComparison.Ordinal));
+        string chartType = plot?.Name.LocalName switch
+        {
+            "barChart" => plot.Descendants().FirstOrDefault(e => e.Name.LocalName == "barDir")?.Attribute("val")?.Value == "bar"
+                ? "barh"
+                : "bar",
+            "lineChart" => "line",
+            "areaChart" => "area",
+            "pieChart" => "pie",
+            "doughnutChart" => "doughnut",
+            "scatterChart" => "scatter",
+            "radarChart" => "radar",
+            var other => other ?? "unknown",
+        };
+        string? title = null;
+        XElement? titleElement = chart?.Elements().FirstOrDefault(e => e.Name.LocalName == "title");
+        if (titleElement is not null)
+        {
+            string text = string.Concat(titleElement.Descendants().Where(e => e.Name.LocalName == "t").Select(e => e.Value));
+            title = text.Length > 0 ? text : null;
+        }
+        var series = new List<ChartSeriesInfo>();
+        if (plotArea is not null)
+        {
+            foreach (XElement ser in plotArea.Descendants().Where(e => e.Name.LocalName == "ser"))
+            {
+                string? RefOf(string tag)
+                    => ser.Elements().FirstOrDefault(e => e.Name.LocalName == tag)
+                        ?.Descendants().FirstOrDefault(e => e.Name.LocalName == "f")?.Value;
+                XElement? tx = ser.Elements().FirstOrDefault(e => e.Name.LocalName == "tx");
+                series.Add(new ChartSeriesInfo
+                {
+                    TitleFormula = tx?.Descendants().FirstOrDefault(e => e.Name.LocalName == "strRef") is not null
+                        ? RefOf("tx")
+                        : null,
+                    TitleText = tx?.Elements().FirstOrDefault(e => e.Name.LocalName == "v")?.Value,
+                    ValuesFormula = RefOf("val") ?? RefOf("yVal"),
+                    CategoriesFormula = RefOf("cat"),
+                    XValuesFormula = RefOf("xVal"),
+                });
+            }
+        }
+        return new ChartInfo
+        {
+            Name = name,
+            Anchor = anchor,
+            ChartType = chartType,
+            Title = title,
+            Series = series,
+        };
     }
 
     private void ParseLoadedHyperlinks(string fullPath, bool isXlsb)
@@ -2026,6 +2199,28 @@ public sealed class HyperlinkInfo
     public string? Display { get; init; }
 }
 
+/// <summary>One series of a loaded chart.</summary>
+public sealed class ChartSeriesInfo
+{
+    public string? TitleFormula { get; init; }
+    public string? TitleText { get; init; }
+    public string? ValuesFormula { get; init; }
+    public string? CategoriesFormula { get; init; }
+    public string? XValuesFormula { get; init; }
+}
+
+/// <summary>A chart loaded from the file (hosted on <see cref="Worksheet.Charts"/>).</summary>
+public sealed class ChartInfo
+{
+    public required string Name { get; init; }
+    public string? Anchor { get; init; }
+
+    /// <summary>Chart type: bar, barh, line, area, pie, doughnut, scatter or radar.</summary>
+    public required string ChartType { get; init; }
+    public string? Title { get; init; }
+    public IReadOnlyList<ChartSeriesInfo> Series { get; init; } = [];
+}
+
 /// <summary>
 /// One worksheet of a loaded <see cref="Workbook"/>: cell values keyed by
 /// absolute zero-based row/column, edited through A1 references such as
@@ -2082,6 +2277,13 @@ public sealed class Worksheet
     public IReadOnlyList<HyperlinkInfo> Hyperlinks => _hyperlinks;
 
     internal void SetHyperlinks(List<HyperlinkInfo> hyperlinks) => _hyperlinks = hyperlinks;
+
+    private List<ChartInfo> _charts = [];
+
+    /// <summary>Charts hosted on this worksheet (loaded workbooks only; empty otherwise).</summary>
+    public IReadOnlyList<ChartInfo> Charts => _charts;
+
+    internal void SetCharts(List<ChartInfo> charts) => _charts = charts;
 
     private readonly List<(string OldName, string NewName)> _renamedSlicers = [];
     private readonly List<string> _removedSlicers = [];
