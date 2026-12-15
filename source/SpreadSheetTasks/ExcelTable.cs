@@ -620,7 +620,7 @@ namespace SpreadSheetTasks
             return stream.ToArray();
         }
 
-        private static Guid Uuid5(Guid namespaceId, string name)
+        internal static Guid Uuid5(Guid namespaceId, string name)
         {
             byte[] nsBytes = namespaceId.ToByteArray();
             // Namespace bytes in UUID big-endian order, as Python uuid.bytes.

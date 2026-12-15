@@ -567,6 +567,15 @@ built-in filter/print names; removing a name leaves a tombstone slot so formula
 name indexes stay stable, and a formula referencing an undefined name (or an
 unknown worksheet) fails the save without touching the target file.
 
+To create a macro-enabled workbook, embed a VBA project with
+`XlsxWriter.AddVbaProject` (a path, `byte[]`, `ReadOnlyMemory<byte>` or binary
+`Stream`; empty projects are refused) and optionally name it with
+`SetVbaName`. The package becomes macro-enabled — `xl/vbaProject.bin` is copied
+byte-for-byte, the workbook content type switches to
+`application/vnd.ms-excel.sheet.macroEnabled.main+xml`, and the workbook carries
+the deterministic `codeName` GUID and project name — so save it with an
+`.xlsm` extension:
+
 ### Comments
 
 Classic cell notes are written by both `XlsxWriter` and `XlsbWriter` through

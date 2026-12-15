@@ -8,6 +8,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- VBA project embedding in `XlsxWriter`: `AddVbaProject` (path, bytes, memory
+  or stream; empty projects refused) embeds `xl/vbaProject.bin` byte-for-byte
+  and switches the package to the macro-enabled workbook content type with its
+  `vbaProject` relationship; `SetVbaName` sets the workbook code name and the
+  deterministic `codeName` GUID xlspy writes (`uuid5` of `xlspy:vba:` + name).
+  Content-type, relationship and workbook-XML semantics match xlspy.
 - XLSM read/update in the XML pipeline: the reader opens `.xlsm` workbooks,
   and `XlsxUpdater` accepts `.xlsx`/`.xlsm`, preserving `xl/vbaProject.bin`
   byte-for-byte together with its content type, workbook relationship and the

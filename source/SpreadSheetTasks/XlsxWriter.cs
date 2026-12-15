@@ -30,6 +30,8 @@ namespace SpreadSheetTasks
         private readonly Dictionary<int, List<SheetThreadedComment>> _sheetThreadedComments = [];
         private readonly Dictionary<int, string> _threadedXmlBySheet = [];
         private string? _personsXml;
+        private byte[]? _vbaProject;
+        private string? _vbaName;
         private bool _threadedPrepared;
         private bool HasDrawings => _sheetImages.Count > 0 || _sheetCharts.Count > 0;
 
@@ -1998,6 +2000,72 @@ namespace SpreadSheetTasks
         }
 
         private const string _filterDefinedName = "_xlnm._FilterDatabase";
+        /// <summary>
+        /// Embeds a VBA project (<c>xl/vbaProject.bin</c>) in the workbook. The
+        /// package becomes macro-enabled, so save it with an <c>.xlsm</c> (or
+        /// <c>.xltm</c>) extension. A later call replaces the earlier project.
+        /// </summary>
+        public void AddVbaProject(byte[] project)
+        {
+            ThrowIfWriterClosed();
+            ArgumentNullException.ThrowIfNull(project);
+            if (project.Length == 0)
+                throw new ArgumentException("the VBA project is empty");
+            _vbaProject = project.ToArray();
+        }
+
+        /// <summary>Embeds a VBA project read from memory. See <see cref="AddVbaProject(byte[])"/>.</summary>
+        public void AddVbaProject(ReadOnlyMemory<byte> project)
+            => AddVbaProject(project.ToArray());
+
+        /// <summary>Embeds a VBA project read from a binary stream. See <see cref="AddVbaProject(byte[])"/>.</summary>
+        public void AddVbaProject(Stream project)
+        {
+            ThrowIfWriterClosed();
+            ArgumentNullException.ThrowIfNull(project);
+            using var memory = new MemoryStream();
+            project.CopyTo(memory);
+            AddVbaProject(memory.ToArray());
+        }
+
+        /// <summary>Embeds a VBA project read from a file. See <see cref="AddVbaProject(byte[])"/>.</summary>
+        public void AddVbaProject(string path)
+        {
+            ThrowIfWriterClosed();
+            ArgumentNullException.ThrowIfNull(path);
+            AddVbaProject(File.ReadAllBytes(path));
+        }
+
+        /// <summary>
+        /// Sets the workbook code name (<c>workbookPr/@codeName</c>) for the VBA
+        /// project. Takes effect when a VBA project is embedded.
+        /// </summary>
+        public void SetVbaName(string name)
+        {
+            ThrowIfWriterClosed();
+            ArgumentNullException.ThrowIfNull(name);
+            if (name.Length == 0)
+                throw new ArgumentException("the VBA project name must not be empty");
+            if (name.Any(character => character < 32))
+                throw new ArgumentException("the VBA project name must not contain control characters");
+            _vbaName = name;
+        }
+
+        private void ThrowIfWriterClosed()
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_aborted)
+                throw new InvalidOperationException("a previous write failed; the workbook is incomplete and was not saved");
+        }
+
+        private string VbaCodeNameGuid()
+        {
+            Guid guid = TableRules.Uuid5(
+                new Guid("6ba7b811-9dad-11d1-80b4-00c04fd430c8"),
+                "xlspy:vba:" + (_vbaName ?? "ThisWorkbook"));
+            return guid.ToString().ToUpperInvariant();
+        }
+
         private void ValidateDefinedNames()
         {
             if (_definedNames.Count == 0)
@@ -2046,7 +2114,13 @@ namespace SpreadSheetTasks
                 //{
                 //    writer.Write("<Override PartName=\"/xl/theme/theme1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.theme+xml\"/>");
                 //}
-                writer.Write("<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>");
+                if (_vbaProject is not null)
+                {
+                    writer.Write("<Default Extension=\"bin\" ContentType=\"application/vnd.ms-office.vbaProject\"/>");
+                }
+                writer.Write(_vbaProject is not null
+                    ? "<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.ms-excel.sheet.macroEnabled.main+xml\"/>"
+                    : "<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>");
 
                 foreach (var (_, _, _, _, nameInArchive, _, _) in _sheetList)
                 {
@@ -2120,7 +2194,18 @@ namespace SpreadSheetTasks
                 writer.Write("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><workbook ");
                 writer.Write("xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" ");
                 writer.Write("xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><fileVersion ");
-                writer.Write("appName=\"xl\" lastEdited=\"4\" lowestEdited=\"4\" rupBuild=\"4505\"/><workbookPr ");
+                if (_vbaProject is not null)
+                {
+                    writer.Write($"appName=\"xl\" lastEdited=\"4\" lowestEdited=\"4\" rupBuild=\"4505\" codeName=\"{{{VbaCodeNameGuid()}}}\"/><workbookPr ");
+                    if (_vbaName is not null)
+                    {
+                        writer.Write($"codeName=\"{EscapeXmlAttribute(_vbaName)}\" ");
+                    }
+                }
+                else
+                {
+                    writer.Write("appName=\"xl\" lastEdited=\"4\" lowestEdited=\"4\" rupBuild=\"4505\"/><workbookPr ");
+                }
                 writer.Write("defaultThemeVersion=\"124226\"/>");
                 if (_workbookProtection is { } workbookProtection)
                 {
@@ -2189,6 +2274,13 @@ namespace SpreadSheetTasks
                 writer.Write("<calcPr calcId=\"124519\" fullCalcOnLoad=\"1\"/></workbook>");
             }
 
+            if (_vbaProject is not null)
+            {
+                var vbaEntry = _excelArchiveFile.CreateEntry("xl/vbaProject.bin");
+                using var vbaStream = vbaEntry.Open();
+                vbaStream.Write(_vbaProject, 0, _vbaProject.Length);
+            }
+
             var e4 = _excelArchiveFile.CreateEntry("xl/_rels/workbook.xml.rels");
             using (var writer = new FormattingStreamWriter(e4.Open(), CultureInfo.InvariantCulture.NumberFormat))
             {
@@ -2213,6 +2305,11 @@ namespace SpreadSheetTasks
                 {
                     relationCount++;
                     writer.Write($"<Relationship Id=\"rId{relationCount}\" Type=\"{ThreadedCommentParts.PersonRelationshipType}\" Target=\"persons/person.xml\"/>");
+                }
+                if (_vbaProject is not null)
+                {
+                    relationCount++;
+                    writer.Write($"<Relationship Id=\"rId{relationCount}\" Type=\"http://schemas.microsoft.com/office/2006/relationships/vbaProject\" Target=\"vbaProject.bin\"/>");
                 }
                 writer.Write($"</Relationships>");
             }
