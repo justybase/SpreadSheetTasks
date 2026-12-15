@@ -169,7 +169,7 @@ namespace SpreadSheetTasks
 
         internal FontKey ToFontKey() => new(FontColor, Bold, Italic, Underline);
 
-        private static string? NormalizeColor(string? value, string propertyName)
+        internal static string? NormalizeColor(string? value, string propertyName)
         {
             if (value is null)
             {

@@ -814,4 +814,34 @@ public class DocsExamplesTests
         }
         finally { if (File.Exists(path)) File.Delete(path); }
     }
+
+    [Fact]
+    public void Example_SheetOptions()
+    {
+        var path = GetTempPath(".xlsx");
+        try
+        {
+            using (var writer = new XlsxWriter(path))
+            {
+                writer.AddSheet("Data");
+                writer.WriteSheet(new object?[][]
+                {
+                    new object?[] { "Product", "Quantity" },
+                    new object?[] { "Apples", 1200 },
+                }, new SheetOptions
+                {
+                    HeaderStyle = new CellStyle { Fill = "008000", FontColor = "FFFFFF" },
+                    AutoFilter = true,
+                    Merges = ["A1:B1"],
+                    FreezePanes = "A2",
+                    TabColor = "1F4E78",
+                    Zoom = 90,
+                    ColumnWidths = new Dictionary<string, double> { ["B"] = 18 },
+                });
+            }
+
+            Assert.True(File.Exists(path));
+        }
+        finally { if (File.Exists(path)) File.Delete(path); }
+    }
 }

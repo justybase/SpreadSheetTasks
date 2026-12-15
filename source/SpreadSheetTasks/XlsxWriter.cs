@@ -36,7 +36,8 @@ namespace SpreadSheetTasks
 
         /// <summary>
         /// Creates a new XLSX writer that will write to a file at <paramref name="filePath"/>.
-        /// The file is overwritten if it already exists.
+        /// The file is replaced atomically when the workbook is saved; a failed write
+        /// leaves any existing file at <paramref name="filePath"/> unchanged.
         /// </summary>
         /// <param name="filePath">Path of the .xlsx file to create.</param>
         /// <param name="bufferSize">Size of the I/O write buffer.</param>
@@ -55,7 +56,9 @@ namespace SpreadSheetTasks
             FileStream fs = null!;
             try
             {
-                fs = new FileStream(filePath, FileMode.Create);
+                // Write to a staging file next to the target and publish it atomically
+                // in ExcelWriter.Save, so a failed write leaves any existing file intact.
+                fs = new FileStream(ConfigureStagedOutput(filePath), FileMode.CreateNew);
                 _newExcelFileStream = fs;
                 _bufferSize = bufferSize;
                 _inMemoryMode = InMemoryMode;
@@ -349,6 +352,53 @@ namespace SpreadSheetTasks
         }
 
         public bool TryToSpecifyWidthForMemoryMode { get; set; }
+
+        private bool HasFixedColumnWidths => _activeSheetOptions is { ColumnWidths.Count: > 0 };
+
+        private string BuildSheetPrXml()
+        {
+            return _activeSheetOptions?.TabColorRgb is { } rgb
+                ? $"<sheetPr><tabColor rgb=\"{rgb}\"/></sheetPr>"
+                : string.Empty;
+        }
+
+        private string BuildSheetViewsXml(bool doAutofilter)
+        {
+            string tabSelected = sheetCnt == 0 ? " tabSelected=\"1\"" : string.Empty;
+            string viewAttributes = _activeSheetOptions?.SheetViewAttributes() ?? string.Empty;
+            string pane;
+            if (_activeSheetOptions?.Freeze is { } freeze)
+            {
+                string splits = string.Empty;
+                if (freeze.XSplit > 0) splits += $" xSplit=\"{freeze.XSplit}\"";
+                if (freeze.YSplit > 0) splits += $" ySplit=\"{freeze.YSplit}\"";
+                pane = $"<pane{splits} topLeftCell=\"{freeze.TopLeftCell}\" activePane=\"{freeze.ActivePane}\" state=\"frozen\"/>"
+                    + $"<selection pane=\"{freeze.ActivePane}\" activeCell=\"{freeze.TopLeftCell}\" sqref=\"{freeze.TopLeftCell}\"/>";
+            }
+            else if (doAutofilter)
+            {
+                // Legacy behaviour: an AutoFilter sheet also froze the header row.
+                pane = "<pane ySplit=\"1\" topLeftCell=\"A2\" activePane=\"bottomLeft\" state=\"frozen\"/><selection pane=\"bottomLeft\"/>";
+            }
+            else
+            {
+                pane = string.Empty;
+            }
+
+            return $"<sheetViews><sheetView{tabSelected} workbookViewId=\"0\"{viewAttributes}>{pane}</sheetView></sheetViews><sheetFormatPr defaultRowHeight=\"15\"/>";
+        }
+
+        private string BuildMergeCellsXml()
+        {
+            if (_activeSheetOptions is null || _activeSheetOptions.Merges.Length == 0)
+                return string.Empty;
+            var builder = new StringBuilder();
+            builder.Append("<mergeCells count=\"").Append(_activeSheetOptions.Merges.Length).Append("\">");
+            foreach (string merge in _activeSheetOptions.Merges)
+                builder.Append("<mergeCell ref=\"").Append(merge).Append("\"/>");
+            builder.Append("</mergeCells>");
+            return builder.ToString();
+        }
         private int WriteSheet(StreamWriter sheetWritter, int startingRow, int startingColumn, bool doAutofilter = false)
         {
             _currentStartingColumn = startingColumn;
@@ -369,6 +419,7 @@ namespace SpreadSheetTasks
             {
                 sheetWritter.Write("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>");
                 sheetWritter.Write("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">");
+                sheetWritter.Write(BuildSheetPrXml());
 
                 if (TryToSpecifyWidthForMemoryMode && _dataColReader._dataReader != null)
                 {
@@ -429,29 +480,22 @@ namespace SpreadSheetTasks
                     sheetWritter.Write($"<dimension ref=\"{_letters[startingColumn]}{startingRow + 1}:{_letters[ColumnCount - 1 + startingColumn]}{_dataColReader._dataTableRowsCount + 1 + startingRow}\"/>");
                 }
 
-                if (doAutofilter)
+                if (doAutofilter || (_activeSheetOptions?.HasSheetViewSettings ?? false))
                 {
-                    if (sheetCnt == 0)
-                        sheetWritter.Write("<sheetViews><sheetView tabSelected=\"1\" workbookViewId=\"0\"><pane ySplit=\"1\" topLeftCell=\"A2\" activePane=\"bottomLeft\" state=\"frozen\"/><selection pane=\"bottomLeft\"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight=\"15\"/>");
-                    else
-                        sheetWritter.Write("<sheetViews><sheetView workbookViewId=\"0\"><pane ySplit=\"1\" topLeftCell=\"A2\" activePane=\"bottomLeft\" state=\"frozen\"/><selection pane=\"bottomLeft\"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight=\"15\"/>");
+                    sheetWritter.Write(BuildSheetViewsXml(doAutofilter));
                 }
 
-                if (TryToSpecifyWidthForMemoryMode && _dataColReader._dataReader != null)
+                bool emitCols = (TryToSpecifyWidthForMemoryMode && (_dataColReader._dataReader != null || _dataColReader._dataTable != null)) || HasFixedColumnWidths;
+                if (emitCols)
                 {
                     sheetWritter.Write("<cols>");
                     for (int l = 1; l <= ColumnCount; l++)
                     {
-                        sheetWritter.Write(String.Format(CultureInfo.InvariantCulture.NumberFormat, "<col min=\"{0}\" max=\"{0}\" width=\"{1}\" bestFit = \"1\" customWidth=\"1\" />", l + startingColumn, _colWidthsArray[l - 1]));
-                    }
-                    sheetWritter.Write("</cols>");
-                }
-                else if (TryToSpecifyWidthForMemoryMode && _dataColReader._dataTable != null)
-                {
-                    sheetWritter.Write("<cols>");
-                    for (int l = 1; l <= ColumnCount; l++)
-                    {
-                        sheetWritter.Write(String.Format(CultureInfo.InvariantCulture.NumberFormat, "<col min=\"{0}\" max=\"{0}\" width=\"{1}\" bestFit = \"1\" customWidth=\"1\" />", l + startingColumn, _colWidthsArray[l - 1]));
+                        bool hasFixed = TryGetFixedColumnWidth(l - 1 + startingColumn, out double fixedWidth);
+                        if (!TryToSpecifyWidthForMemoryMode && !hasFixed)
+                            continue;
+                        double width = hasFixed ? fixedWidth : _colWidthsArray[l - 1];
+                        sheetWritter.Write(String.Format(CultureInfo.InvariantCulture.NumberFormat, "<col min=\"{0}\" max=\"{0}\" width=\"{1}\" bestFit = \"1\" customWidth=\"1\" />", l + startingColumn, width));
                     }
                     sheetWritter.Write("</cols>");
                 }
@@ -469,9 +513,9 @@ namespace SpreadSheetTasks
 
             while (_dataColReader.Read())
             {
-                if (rowNum == 0 || this._areHeaders && rowNum == 1)
+                if (rowNum == 0 || this._areHeaders && rowNum <= CurrentHeaderRows)
                 {
-                    if (rowNum == 0 && this._areHeaders)
+                    if (rowNum < CurrentHeaderRows && this._areHeaders)
                     {
                         for (int i = 0; i < ColumnCount; i++)
                         {
@@ -497,7 +541,7 @@ namespace SpreadSheetTasks
                 }
 
                 Dictionary<int, CellStyle>? rowStyles = GetRowStyles(rowNum, startingRow, startingColumn, ColumnCount);
-                WriteRow(ColumnCount, rowNum + 1 + startingRow, rowStyles, boldedStyle: _areHeaders && rowNum == 0);
+                WriteRow(ColumnCount, rowNum + 1 + startingRow, rowStyles, boldedStyle: _areHeaders && rowNum < CurrentHeaderRows);
 
                 rowNum++;
                 WriteStringToBuffer("</row>");
@@ -520,11 +564,13 @@ namespace SpreadSheetTasks
             sheetWritter.Write("</sheetData>");
             if (doAutofilter)
             {
+                int filterFirstRow = startingRow + (_areHeaders ? CurrentHeaderRows : 1);
                 (string name, string pathInArchive, string pathOnDisc, bool isHidden, string nameInArchive, int sheetId, string _) = this._sheetList[^1];
-                this._sheetList[^1] = (name, pathInArchive, pathOnDisc, isHidden, nameInArchive, sheetId, $"{name}!${_letters[startingColumn]}${startingRow + 1}:${_letters[ColumnCount - 1 + startingColumn]}${rowNum}");
+                this._sheetList[^1] = (name, pathInArchive, pathOnDisc, isHidden, nameInArchive, sheetId, $"{name}!${_letters[startingColumn]}${filterFirstRow}:${_letters[ColumnCount - 1 + startingColumn]}${rowNum + startingRow}");
 
-                sheetWritter.Write($"<autoFilter ref=\"{_letters[startingColumn]}{startingRow + 1}:{_letters[ColumnCount - 1 + startingColumn]}{rowNum + startingRow}\"/>");
+                sheetWritter.Write($"<autoFilter ref=\"{_letters[startingColumn]}{filterFirstRow}:{_letters[ColumnCount - 1 + startingColumn]}{rowNum + startingRow}\"/>");
             }
+            sheetWritter.Write(BuildMergeCellsXml());
             sheetWritter.Write("<pageMargins left=\"0.7\" right=\"0.7\" top=\"0.75\" bottom=\"0.75\" header=\"0.3\" footer=\"0.3\"/></worksheet>");
 
             //System.NotSupportedException: 'This stream from ZipArchiveEntry does not support seeking.'
@@ -534,46 +580,31 @@ namespace SpreadSheetTasks
                 sheetWritter.BaseStream.Position = 0;
                 sheetWritter.Write("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>");
                 sheetWritter.Write("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">");
+                sheetWritter.Write(BuildSheetPrXml());
                 sheetWritter.Write(String.Format("<dimension ref=\"A1:{0}{1}\"/>", _letters[ColumnCount - 1], rowNum + 1));
-
-                if (doAutofilter)
-                {
-                    if (sheetCnt == 0)
-                    {
-                        sheetWritter.Write("<sheetViews><sheetView tabSelected=\"1\" workbookViewId=\"0\"><pane ySplit=\"1\" topLeftCell=\"A2\" activePane=\"bottomLeft\" state=\"frozen\" /> <selection pane=\"bottomLeft\" /></sheetView></sheetViews><sheetFormatPr defaultRowHeight=\"15\"/>");
-                    }
-                    else
-                    {
-                        sheetWritter.Write("<sheetViews><sheetView workbookViewId=\"0\"><pane ySplit=\"1\" topLeftCell=\"A2\" activePane=\"bottomLeft\" state=\"frozen\" /> <selection pane=\"bottomLeft\" /></sheetView></sheetViews><sheetFormatPr defaultRowHeight=\"15\"/>");
-                    }
-                }
-                else
-                {
-                    if (sheetCnt == 0)
-                    {
-                        sheetWritter.Write("<sheetViews><sheetView tabSelected=\"1\" workbookViewId=\"0\"/></sheetViews><sheetFormatPr defaultRowHeight=\"15\"/>");
-                    }
-                    else
-                    {
-                        sheetWritter.Write("<sheetViews><sheetView workbookViewId=\"0\"/></sheetViews><sheetFormatPr defaultRowHeight=\"15\"/>");
-                    }
-                }
+                sheetWritter.Write(BuildSheetViewsXml(doAutofilter));
 
                 List<double> colWidth2 = _colWidthsArray.ToArray().ToList();//??
+                for (int i = 0; i < colWidth2.Count; i++)
+                {
+                    if (TryGetFixedColumnWidth(i + startingColumn, out double fixedWidth))
+                        colWidth2[i] = fixedWidth;
+                }
                 List<double> colWidth3 = colWidth2.FindAll(x => x != 1.0);
 
-                if (colWidth3.Count > 0)
+                if (colWidth3.Count > 0 || HasFixedColumnWidths)
                 {
                     sheetWritter.Write("<cols>");
                     int l = 1;
                     foreach (var item in colWidth2)
                     {
-                        if (item == 1.0)
+                        bool hasFixed = TryGetFixedColumnWidth(l - 1 + startingColumn, out _);
+                        if (item == 1.0 && !hasFixed)
                         {
                             l++;
                             continue;
                         }
-                        sheetWritter.Write(String.Format(CultureInfo.InvariantCulture.NumberFormat, "<col min=\"{0}\" max=\"{0}\" width=\"{1}\" bestFit = \"1\" customWidth=\"1\" />", l + startingColumn, Math.Min(item, _MAX_WIDTH)));
+                        sheetWritter.Write(String.Format(CultureInfo.InvariantCulture.NumberFormat, "<col min=\"{0}\" max=\"{0}\" width=\"{1}\" bestFit = \"1\" customWidth=\"1\" />", l + startingColumn, hasFixed ? item : Math.Min(item, _MAX_WIDTH)));
                         l++;
                     }
                     sheetWritter.Write("</cols>");

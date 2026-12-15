@@ -19,6 +19,7 @@ without requiring Microsoft Excel.
 - Write from `DataTable`, `IDataReader`, object arrays or typed row lists.
 - Support multiple sheets, autofilters, hidden sheets and cell formatting.
 - Apply reusable cell styles (fills, font properties, number formats and XLSX alignment) by header or A1 range.
+- Bundle sheet layout in `SheetOptions`: merges, freeze panes, tab colour, zoom, view flags, fixed column widths and multi-row headers. Path-based writers now publish atomically — a failed write leaves any existing file unchanged. See the [xlspy parity matrix](docs/parity.md).
 - Update existing `.xlsx` and `.xlsb` sheets while preserving the rest of the workbook.
 - Update worksheet-backed pivot-cache ranges and mark dependent pivot tables for refresh.
 - Targets `net8.0`, `net9.0`, `net10.0` and `net11.0`.

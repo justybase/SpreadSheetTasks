@@ -1,0 +1,196 @@
+using System.Globalization;
+
+namespace SpreadSheetTasks;
+
+/// <summary>
+/// Sheet-level options for a <c>WriteSheet</c> call, bundled in one object so a
+/// sheet layout can be built once and reused. Pass it to the
+/// <c>WriteSheet(..., SheetOptions)</c> overloads; the classic overloads keep
+/// working unchanged.
+/// </summary>
+/// <remarks>
+/// Options are validated before any row is written, so a rejected call leaves
+/// the writer usable. A few options are not yet representable in XLSB output;
+/// the XLSB writer refuses them with <see cref="UnsupportedFeatureException"/>
+/// instead of silently dropping them.
+/// </remarks>
+public sealed class SheetOptions
+{
+    /// <summary>Style applied to the header row(s); see <see cref="HeaderRows"/>.</summary>
+    public CellStyle? HeaderStyle { get; init; }
+
+    /// <summary>Styles for absolute A1 cells or rectangular ranges.</summary>
+    public IReadOnlyDictionary<string, CellStyle>? Styles { get; init; }
+
+    /// <summary>Adds an AutoFilter over the written range (starting at the last header row).</summary>
+    public bool AutoFilter { get; init; }
+
+    /// <summary>Merged cell ranges such as <c>"A1:C1"</c>. Overlapping or single-cell ranges are rejected.</summary>
+    public IReadOnlyList<string>? Merges { get; init; }
+
+    /// <summary>Freeze panes at a cell such as <c>"B2"</c> (rows above and columns left of it stay visible).</summary>
+    public string? FreezePanes { get; init; }
+
+    /// <summary>Sheet tab colour as a six-digit RGB hex string, with or without <c>#</c>.</summary>
+    public string? TabColor { get; init; }
+
+    /// <summary>Worksheet zoom percentage, 10–400.</summary>
+    public int? Zoom { get; init; }
+
+    /// <summary>Whether grid lines are shown. Defaults to <c>true</c>.</summary>
+    public bool ShowGridLines { get; init; } = true;
+
+    /// <summary>Whether row/column headings are shown. Defaults to <c>true</c>.</summary>
+    public bool ShowRowColHeaders { get; init; } = true;
+
+    /// <summary>Whether zero values are shown. Defaults to <c>true</c>.</summary>
+    public bool ShowZeroValues { get; init; } = true;
+
+    /// <summary>Whether column A is placed on the right.</summary>
+    public bool RightToLeft { get; init; }
+
+    /// <summary>
+    /// Fixed widths for chosen worksheet columns, keyed by column letters
+    /// (<c>"A"</c>, <c>"AB"</c>) with widths in Excel character units (0.5–255).
+    /// Columns not listed keep their computed width.
+    /// </summary>
+    public IReadOnlyDictionary<string, double>? ColumnWidths { get; init; }
+
+    /// <summary>
+    /// Number of leading rows treated as the header (default 1). The header
+    /// style and the default bold cover every header row, and an AutoFilter
+    /// starts at the last header row.
+    /// </summary>
+    public int HeaderRows { get; init; } = 1;
+}
+
+/// <summary>Validated, format-independent form of <see cref="SheetOptions"/>.</summary>
+internal sealed class ResolvedSheetOptions
+{
+    public required SheetOptions Source { get; init; }
+    public required string[] Merges { get; init; }
+    public required Dictionary<int, double> ColumnWidths { get; init; }
+    public (int XSplit, int YSplit, string TopLeftCell, string ActivePane)? Freeze { get; init; }
+    public string? TabColorRgb { get; init; }
+
+    public bool HasSheetViewSettings =>
+        Freeze is not null
+        || !Source.ShowGridLines
+        || Source.Zoom is not null
+        || !Source.ShowRowColHeaders
+        || !Source.ShowZeroValues
+        || Source.RightToLeft;
+
+    /// <summary>Names of the options that are set to a non-default value (for per-format support checks).</summary>
+    public IEnumerable<string> NonDefaultOptionNames()
+    {
+        if (Merges.Length > 0) yield return nameof(SheetOptions.Merges);
+        if (Freeze is not null) yield return nameof(SheetOptions.FreezePanes);
+        if (TabColorRgb is not null) yield return nameof(SheetOptions.TabColor);
+        if (Source.Zoom is not null) yield return nameof(SheetOptions.Zoom);
+        if (!Source.ShowGridLines) yield return nameof(SheetOptions.ShowGridLines);
+        if (!Source.ShowRowColHeaders) yield return nameof(SheetOptions.ShowRowColHeaders);
+        if (!Source.ShowZeroValues) yield return nameof(SheetOptions.ShowZeroValues);
+        if (Source.RightToLeft) yield return nameof(SheetOptions.RightToLeft);
+    }
+
+    public static ResolvedSheetOptions Resolve(SheetOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        if (options.HeaderRows < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options.HeaderRows), options.HeaderRows, "HeaderRows must be at least 1.");
+        }
+
+        if (options.Zoom is { } zoom && (zoom < 10 || zoom > 400))
+        {
+            throw new ArgumentOutOfRangeException(nameof(options.Zoom), zoom, "Zoom must be between 10 and 400.");
+        }
+
+        string[] merges = options.Merges is null ? [] : A1Reference.NormalizeMergeRanges(options.Merges);
+        (int XSplit, int YSplit, string TopLeftCell, string ActivePane)? freeze = null;
+        if (!string.IsNullOrWhiteSpace(options.FreezePanes))
+        {
+            var bounds = A1Reference.ParseRangeBounds(options.FreezePanes);
+            if (bounds.FirstRow != bounds.LastRow || bounds.FirstColumn != bounds.LastColumn)
+            {
+                throw new ArgumentException($"FreezePanes must be a single cell, got '{options.FreezePanes}'.", nameof(options.FreezePanes));
+            }
+
+            int xSplit = bounds.FirstColumn;
+            int ySplit = bounds.FirstRow;
+            if (xSplit > 0 || ySplit > 0)
+            {
+                string topLeft = $"{UpdaterXmlUtils.ColumnToLetters(bounds.FirstColumn)}{bounds.FirstRow + 1}";
+                string activePane = (xSplit > 0, ySplit > 0) switch
+                {
+                    (true, true) => "bottomRight",
+                    (true, false) => "topRight",
+                    _ => "bottomLeft",
+                };
+                freeze = (xSplit, ySplit, topLeft, activePane);
+            }
+        }
+
+        string? tabColor = CellStyle.NormalizeColor(options.TabColor, nameof(options.TabColor));
+        var widths = new Dictionary<int, double>();
+        if (options.ColumnWidths is not null)
+        {
+            foreach (var (key, width) in options.ColumnWidths)
+            {
+                int column = ColumnLettersToIndex(key);
+                if (!double.IsFinite(width) || width < 0.5 || width > 255)
+                {
+                    throw new ArgumentOutOfRangeException(nameof(options.ColumnWidths), width, $"Column width for '{key}' must be between 0.5 and 255.");
+                }
+
+                widths[column] = width;
+            }
+        }
+
+        return new ResolvedSheetOptions
+        {
+            Source = options,
+            Merges = merges,
+            ColumnWidths = widths,
+            Freeze = freeze,
+            TabColorRgb = tabColor is null ? null : "FF" + tabColor,
+        };
+    }
+
+    private static int ColumnLettersToIndex(string letters)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(letters);
+        long column = 0;
+        foreach (char c in letters)
+        {
+            if (!char.IsAsciiLetter(c))
+            {
+                throw new ArgumentException($"Column width key '{letters}' must be column letters such as 'A' or 'AB'.", nameof(letters));
+            }
+
+            column = column * 26 + (char.ToUpperInvariant(c) - 'A' + 1);
+            if (column > 16_384)
+            {
+                throw new ArgumentException($"Column width key '{letters}' is past column XFD.", nameof(letters));
+            }
+        }
+
+        return (int)column - 1;
+    }
+
+    /// <summary>Fixed width for an absolute worksheet column, when one was configured.</summary>
+    public bool TryGetColumnWidth(int absoluteColumn, out double width) => ColumnWidths.TryGetValue(absoluteColumn, out width);
+
+    /// <summary>XML attributes for the <c>sheetView</c> element implied by the view options.</summary>
+    public string SheetViewAttributes()
+    {
+        var parts = new List<string>(5);
+        if (!Source.ShowGridLines) parts.Add("showGridLines=\"0\"");
+        if (!Source.ShowRowColHeaders) parts.Add("showRowColHeaders=\"0\"");
+        if (!Source.ShowZeroValues) parts.Add("showZeros=\"0\"");
+        if (Source.RightToLeft) parts.Add("rightToLeft=\"1\"");
+        if (Source.Zoom is { } zoom) parts.Add($"zoomScale=\"{zoom.ToString(CultureInfo.InvariantCulture)}\"");
+        return parts.Count == 0 ? string.Empty : " " + string.Join(" ", parts);
+    }
+}

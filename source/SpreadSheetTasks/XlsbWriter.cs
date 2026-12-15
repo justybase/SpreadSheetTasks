@@ -230,7 +230,8 @@ namespace SpreadSheetTasks
 
         /// <summary>
         /// Creates a new XLSB writer that will write to a file at <paramref name="path"/>.
-        /// The file is overwritten if it already exists.
+        /// The file is replaced atomically when the workbook is saved; a failed write
+        /// leaves any existing file at <paramref name="path"/> unchanged.
         /// </summary>
         /// <param name="path">Path of the .xlsb file to create.</param>
         /// <param name="compressionLevel">
@@ -251,7 +252,9 @@ namespace SpreadSheetTasks
             FileStream fs = null!;
             try
             {
-                fs = new FileStream(path, FileMode.Create);
+                // Write to a staging file next to the target and publish it atomically
+                // in ExcelWriter.Save, so a failed write leaves any existing file intact.
+                fs = new FileStream(ConfigureStagedOutput(path), FileMode.CreateNew);
                 sheetCnt = 0;
                 _useSharedStrings = useSharedStrings;
                 _newExcelFileStream = fs;
@@ -293,6 +296,20 @@ namespace SpreadSheetTasks
         {
             sheetCnt++;
             _sheetList.Add((sheetName, $"xl/worksheets/sheet{sheetCnt}.bin", null, hidden, $"sheet{sheetCnt}.bin", sheetCnt,null));
+        }
+
+        internal override void EnsureSheetOptionsSupported(ResolvedSheetOptions options)
+        {
+            // The XLSB sheet is built from a fixed record template; sheet-view,
+            // merge and tab-colour records are not emitted yet. Refuse them here,
+            // before any row is written, instead of silently dropping them.
+            var unsupported = options.NonDefaultOptionNames().ToList();
+            if (unsupported.Count > 0)
+            {
+                throw new UnsupportedFeatureException(
+                    $"XLSB output does not support these SheetOptions yet: {string.Join(", ", unsupported)}. " +
+                    "Write XLSX for them, or omit the options.");
+            }
         }
 
         internal record FilterData
@@ -388,9 +405,9 @@ namespace SpreadSheetTasks
                 int writtenRowNum = 0;
                 while (_dataColReader.Read())
                 {
-                    if (rowNum == 0 || _areHeaders && rowNum == 1)
+                    if (rowNum == 0 || _areHeaders && rowNum <= CurrentHeaderRows)
                     {
-                        if (rowNum == 0 && _areHeaders)
+                        if (rowNum < CurrentHeaderRows && _areHeaders)
                         {
                             for (int i = 0; i < _columnCount; i++)
                             {
@@ -406,7 +423,7 @@ namespace SpreadSheetTasks
 
                     InitRow(writtenRowNum + startingRow);
                     Dictionary<int, CellStyle>? rowStyles = GetRowStyles(rowNum, startingRow, startingColumn, _columnCount);
-                    WriteRow(writtenRowNum == 0, rowStyles);
+                    WriteRow(writtenRowNum == 0 || (_areHeaders && writtenRowNum < CurrentHeaderRows), rowStyles);
                     writtenRowNum++;
 
                     if (rowNum % 10000 == 0)
@@ -422,9 +439,10 @@ namespace SpreadSheetTasks
 
                 if (doAutofilter)
                 {
+                    int filterStartRow = startingRow + (_areHeaders ? CurrentHeaderRows - 1 : 0);
                     Span<byte> buff = stackalloc byte[8];
                     _stream.Write(_autoFilterStartBytes);
-                    Int32ToSpecificBuffer(buff, startingRow, 0);
+                    Int32ToSpecificBuffer(buff, filterStartRow, 0);
                     Int32ToSpecificBuffer(buff, startingRow + _rowsCount, 4);
                     _stream.Write(buff);
                     Int32ToSpecificBuffer(buff, startingColumn, 0);
@@ -437,7 +455,7 @@ namespace SpreadSheetTasks
                        SheetIndex = (byte)(_sheetList.Count - 1),
                         StartColumn = startingColumn,
                         EndColumn = startingColumn + _columnCount - 1,
-                        StartRow = startingRow,
+                        StartRow = filterStartRow,
                         EndRow = startingRow + _rowsCount,
                     });
                 }
@@ -738,7 +756,8 @@ namespace SpreadSheetTasks
                 _stream.Write(BitConverter.GetBytes(i));
                 //width
                 _stream.WriteByte(0);
-                _stream.WriteByte((byte)(_colWidthsArray[l])); // .. x 7 = pixels
+                double effectiveWidth = TryGetFixedColumnWidth((int)i, out double fixedWidth) ? fixedWidth : _colWidthsArray[l];
+                _stream.WriteByte((byte)(effectiveWidth)); // .. x 7 = pixels
                 _stream.WriteByte(0);
                 _stream.WriteByte(0);
 

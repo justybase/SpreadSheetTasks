@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 
 namespace SpreadSheetTasks
 {
@@ -82,6 +83,69 @@ namespace SpreadSheetTasks
                 throw new ArgumentException($"Range end precedes its start in '{reference}'.", nameof(reference));
             }
             return new StyleRange(firstRow, firstColumn, lastRow, lastColumn, style);
+        }
+
+        /// <summary>Parses a single cell or a rectangular A1 range into zero-based bounds.</summary>
+        internal static (int FirstRow, int FirstColumn, int LastRow, int LastColumn) ParseRangeBounds(string reference)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(reference);
+            int colon = reference.IndexOf(':');
+            if (colon >= 0 && reference.IndexOf(':', colon + 1) >= 0)
+            {
+                throw new ArgumentException($"Invalid range '{reference}'.", nameof(reference));
+            }
+
+            string startPart = colon < 0 ? reference : reference[..colon];
+            string endPart = colon < 0 ? reference : reference[(colon + 1)..];
+            (int firstRow, int firstColumn) = ParseCell(startPart, reference);
+            (int lastRow, int lastColumn) = colon < 0 ? (firstRow, firstColumn) : ParseCell(endPart, reference);
+            if (lastRow < firstRow || lastColumn < firstColumn)
+            {
+                throw new ArgumentException($"Range end precedes its start in '{reference}'.", nameof(reference));
+            }
+
+            return (firstRow, firstColumn, lastRow, lastColumn);
+        }
+
+        /// <summary>
+        /// Validates merged ranges and returns them in canonical form without
+        /// absolute markers. Overlapping ranges and single-cell ranges are
+        /// rejected, as Excel refuses them.
+        /// </summary>
+        internal static string[] NormalizeMergeRanges(IEnumerable<string> merges)
+        {
+            ArgumentNullException.ThrowIfNull(merges);
+            var parsed = new List<(int FirstRow, int FirstColumn, int LastRow, int LastColumn, string Reference)>();
+            foreach (string merge in merges)
+            {
+                var bounds = ParseRangeBounds(merge);
+                if (bounds.FirstRow == bounds.LastRow && bounds.FirstColumn == bounds.LastColumn)
+                {
+                    throw new ArgumentException($"Merged range '{merge}' must span more than one cell.", nameof(merges));
+                }
+
+                string canonical = bounds.FirstRow == bounds.LastRow && bounds.FirstColumn == bounds.LastColumn
+                    ? string.Empty
+                    : $"{UpdaterXmlUtils.ColumnToLetters(bounds.FirstColumn)}{bounds.FirstRow + 1}:{UpdaterXmlUtils.ColumnToLetters(bounds.LastColumn)}{bounds.LastRow + 1}";
+                parsed.Add((bounds.FirstRow, bounds.FirstColumn, bounds.LastRow, bounds.LastColumn, canonical));
+            }
+
+            for (int i = 0; i < parsed.Count; i++)
+            {
+                for (int j = i + 1; j < parsed.Count; j++)
+                {
+                    var a = parsed[i];
+                    var b = parsed[j];
+                    bool overlaps = a.FirstRow <= b.LastRow && b.FirstRow <= a.LastRow
+                        && a.FirstColumn <= b.LastColumn && b.FirstColumn <= a.LastColumn;
+                    if (overlaps)
+                    {
+                        throw new ArgumentException($"Merged ranges '{a.Reference}' and '{b.Reference}' overlap.", nameof(merges));
+                    }
+                }
+            }
+
+            return parsed.Select(p => p.Reference).ToArray();
         }
 
         private static (int row, int column) ParseCell(string cell, string reference)

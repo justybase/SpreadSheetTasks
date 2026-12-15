@@ -33,6 +33,15 @@ namespace SpreadSheetTasks
 
         internal List<StyleRange>? _styleRanges;
         internal CellStyle? _headerStyle;
+        internal ResolvedSheetOptions? _activeSheetOptions;
+
+        /// <summary>Number of leading rows treated as the header for the sheet being written.</summary>
+        internal int CurrentHeaderRows => _activeSheetOptions?.Source.HeaderRows ?? 1;
+
+        /// <summary>Checks the resolved options against what this writer's format can represent.</summary>
+        internal virtual void EnsureSheetOptionsSupported(ResolvedSheetOptions options)
+        {
+        }
         /// <summary>Reused by <see cref="GetRowStyles"/>; only valid until the next call.</summary>
         private readonly Dictionary<int, CellStyle> _rowStylesScratch = new();
 
@@ -118,6 +127,36 @@ namespace SpreadSheetTasks
         }
 
         /// <summary>
+        /// Validates sheet options and makes them active for the next sheet write.
+        /// Runs before any row is written, so a rejected call leaves the writer usable.
+        /// </summary>
+        internal void SetSheetOptions(SheetOptions options)
+        {
+            var resolved = ResolvedSheetOptions.Resolve(options);
+            EnsureSheetOptionsSupported(resolved);
+            _activeSheetOptions = resolved;
+            SetStyles(options.HeaderStyle, options.Styles);
+        }
+
+        internal void ClearSheetOptions()
+        {
+            _activeSheetOptions = null;
+            SetStyles(null, null);
+        }
+
+        /// <summary>Fixed width configured for an absolute worksheet column, when one was configured.</summary>
+        internal bool TryGetFixedColumnWidth(int absoluteColumn, out double width)
+        {
+            if (_activeSheetOptions is not null && _activeSheetOptions.TryGetColumnWidth(absoluteColumn, out width))
+            {
+                return true;
+            }
+
+            width = 0;
+            return false;
+        }
+
+        /// <summary>
         /// Throws when any configured style needs alignment/wrapping, which is not yet
         /// supported by the XLSB writer.
         /// </summary>
@@ -157,7 +196,8 @@ namespace SpreadSheetTasks
 
             _rowStylesScratch.Clear();
             bool anyStyle = false;
-            if (rowNum == 0 && _headerStyle is not null)
+            int headerRowCount = CurrentHeaderRows;
+            if (rowNum < headerRowCount && _headerStyle is not null)
             {
                 CellStyle effectiveHeader = CellStyle.Merge(new CellStyle { Bold = true }, _headerStyle);
                 for (int column = 0; column < columnCount; column++)
@@ -172,7 +212,7 @@ namespace SpreadSheetTasks
                 // In a headed write a range style on the first row is merged on top of the
                 // same bold default that header strings receive, so styling a header cell
                 // does not silently drop the bold.
-                bool defaultBoldHeaderRow = rowNum == 0 && _areHeaders && _headerStyle is null;
+                bool defaultBoldHeaderRow = rowNum < headerRowCount && _areHeaders && _headerStyle is null;
                 int absoluteRow = rowNum + startingRow;
                 foreach (StyleRange range in _styleRanges)
                 {
@@ -700,10 +740,124 @@ namespace SpreadSheetTasks
             }
         }
 
+        /// <summary>Writes rows from an <see cref="IDataReader"/> applying the given sheet options.</summary>
+        public void WriteSheet(IDataReader dataReader, SheetOptions options, Boolean headers = true, int maxRows = -1, int startingRow = 0, int startingColumn = 0)
+        {
+            ArgumentNullException.ThrowIfNull(dataReader);
+            SetSheetOptions(options);
+            try
+            {
+                WriteSheet(dataReader, headers, maxRows, startingRow, startingColumn, options.AutoFilter);
+            }
+            finally
+            {
+                ClearSheetOptions();
+            }
+        }
+
+        /// <summary>Writes a <see cref="DataTable"/> applying the given sheet options.</summary>
+        public void WriteSheet(DataTable dataTable, SheetOptions options, Boolean headers = true, int maxRows = -1, int startingRow = 0, int startingColumn = 0)
+        {
+            ArgumentNullException.ThrowIfNull(dataTable);
+            SetSheetOptions(options);
+            try
+            {
+                WriteSheet(dataTable, headers, maxRows, startingRow, startingColumn, options.AutoFilter);
+            }
+            finally
+            {
+                ClearSheetOptions();
+            }
+        }
+
+        /// <summary>Writes typed rows applying the given sheet options.</summary>
+        public void WriteSheet(List<string> headersList, List<TypeCode> typeCodes, List<object?[]> rows, SheetOptions options, Boolean headers = true, int maxRows = -1, int startingRow = 0, int startingColumn = 0)
+        {
+            ArgumentNullException.ThrowIfNull(rows);
+            SetSheetOptions(options);
+            try
+            {
+                WriteSheet(headersList, typeCodes, rows, headers, maxRows, startingRow, startingColumn, options.AutoFilter);
+            }
+            finally
+            {
+                ClearSheetOptions();
+            }
+        }
+
+        /// <summary>Writes raw rows applying the given sheet options.</summary>
+        public void WriteSheet(object?[][] rows, SheetOptions options, int startingRow = 0, int startingColumn = 0, bool headers = true)
+        {
+            ArgumentNullException.ThrowIfNull(rows);
+            SetSheetOptions(options);
+            try
+            {
+                WriteSheet(rows, startingRow, startingColumn, options.AutoFilter, headers);
+            }
+            finally
+            {
+                ClearSheetOptions();
+            }
+        }
+
+        /// <summary>Writes formatted rows applying the given sheet options.</summary>
+        public void WriteSheet(FormattedCell?[][] rows, SheetOptions options, int startingRow = 0, int startingColumn = 0, bool headers = true)
+        {
+            ArgumentNullException.ThrowIfNull(rows);
+            SetSheetOptions(options);
+            try
+            {
+                WriteSheet(rows, startingRow, startingColumn, options.AutoFilter, headers);
+            }
+            finally
+            {
+                ClearSheetOptions();
+            }
+        }
+
         public abstract void WriteSheet(string[] oneColumn);
 
         internal bool _excelStreamWasProvided = false;
         internal bool _disposed = false;
+
+        private string? _stagedFilePath;
+        private string? _publishTargetPath;
+
+        /// <summary>
+        /// Points a path-based writer at a staging file next to the target, so the
+        /// existing target file stays untouched until <see cref="Save"/> completes.
+        /// Returns the staging path to open. The directory is created if needed.
+        /// </summary>
+        internal string ConfigureStagedOutput(string targetPath)
+        {
+            string fullTarget = Path.GetFullPath(targetPath);
+            string? directory = Path.GetDirectoryName(fullTarget);
+            if (string.IsNullOrEmpty(directory))
+                throw new InvalidOperationException("The output path has no directory.");
+            Directory.CreateDirectory(directory);
+            _publishTargetPath = fullTarget;
+            _stagedFilePath = Path.Combine(directory, $".{Path.GetFileName(fullTarget)}.{Guid.NewGuid():N}.tmp");
+            return _stagedFilePath;
+        }
+
+        private void PublishStagedFile()
+        {
+            if (_stagedFilePath is null || _publishTargetPath is null)
+                return;
+            string staged = _stagedFilePath;
+            string target = _publishTargetPath;
+            _stagedFilePath = null;
+            _publishTargetPath = null;
+            File.Move(staged, target, overwrite: true);
+        }
+
+        private void DiscardStagedFile()
+        {
+            if (_stagedFilePath is not null && File.Exists(_stagedFilePath))
+                File.Delete(_stagedFilePath);
+            _stagedFilePath = null;
+            _publishTargetPath = null;
+        }
 
         /// <summary>
         /// Finalizes the workbook and writes it to the underlying stream/path.
@@ -713,13 +867,27 @@ namespace SpreadSheetTasks
         public virtual void Save()
         {
             if (_disposed) throw new ObjectDisposedException(nameof(ExcelWriter));
-            FinalizeFile();
-            _excelArchiveFile.Dispose();
-            if (!_excelStreamWasProvided)
+            try
             {
-                _newExcelFileStream.Dispose();
+                FinalizeFile();
+                _excelArchiveFile.Dispose();
+                if (!_excelStreamWasProvided)
+                {
+                    _newExcelFileStream.Dispose();
+                }
+            }
+            catch
+            {
+                try { _excelArchiveFile?.Dispose(); } catch { }
+                if (!_excelStreamWasProvided)
+                {
+                    try { _newExcelFileStream?.Dispose(); } catch { }
+                }
+                DiscardStagedFile();
+                throw;
             }
             _disposed = true;
+            PublishStagedFile();
         }
 
         public event Action? OnCompress;

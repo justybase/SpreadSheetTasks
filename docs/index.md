@@ -10,6 +10,7 @@
    - [Write from object\[\]\[\]](#write-from-object)
    - [Write with per-cell formatting (FormattedCell\[\]\[\])](#write-with-per-cell-formatting-formattedcell)
    - [Cell styles](#cell-styles)
+   - [Sheet options](#sheet-options)
    - [Multi-sheet write](#multi-sheet-write)
    - [Write with Autofilter](#write-with-autofilter)
    - [Write with formatted cells](#write-with-formatted-cells)
@@ -209,6 +210,42 @@ references are also accepted.
 The same `headerStyle` and `styles` arguments are available on `WriteSheet`
 overloads for `DataTable`, `IDataReader`, typed lists, `object[][]` and
 `FormattedCell?[][]`.
+
+### Sheet options
+
+`SheetOptions` bundles the sheet-level settings of one `WriteSheet` call —
+merges, freeze panes, tab colour, zoom, view flags, fixed column widths,
+AutoFilter and the number of header rows — so a layout can be built once and
+reused. Options are validated before any row is written.
+
+```csharp
+using SpreadSheetTasks;
+
+using var writer = new XlsxWriter("report.xlsx"); // XlsbWriter: see below
+writer.AddSheet("Data");
+writer.WriteSheet(new object?[][]
+{
+    new object?[] { "Product", "Quantity" },
+    new object?[] { "Apples", 1200 },
+}, new SheetOptions
+{
+    HeaderStyle = new CellStyle { Fill = "008000", FontColor = "FFFFFF" },
+    AutoFilter = true,
+    Merges = ["A1:B1"],
+    FreezePanes = "A2",
+    TabColor = "1F4E78",
+    Zoom = 90,
+    ColumnWidths = new Dictionary<string, double> { ["B"] = 18 },
+});
+```
+
+XLSX honours every option. XLSB currently honours `ColumnWidths`,
+`HeaderRows`, `AutoFilter` and styles, and refuses merges, freeze panes,
+tab colour, zoom and view flags with `UnsupportedFeatureException` instead
+of silently dropping them. Two path-based writers share one behaviour: the
+workbook is written to a staging file and published to the target path only
+when `Save()` succeeds, so a failed write leaves any existing file intact.
+See [the parity matrix](parity.md) for what is implemented per format.
 
 ### Multi-sheet write
 

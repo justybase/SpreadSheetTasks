@@ -1,0 +1,126 @@
+# Parity with xlspy
+
+This document tracks feature parity with
+[xlspy](https://github.com/justybase/xlspy) — the reference implementation whose
+file-format behaviour SpreadSheetTasks aims to match. It is the living matrix
+behind the roadmap: a feature counts as at parity only when its row says so
+**and** the evidence exists (round-trip tests, Excel COM validation where
+applicable).
+
+Status levels:
+
+| Level | Meaning |
+|---|---|
+| L0 | Not supported |
+| L1 | Write/create only |
+| L2 | Read + preserve, no editing |
+| L3 | Read + edit + save |
+| L4 | xlspy-equivalent behaviour, including edge cases |
+
+## Core streaming paths
+
+| Feature | XLSX | XLSB | Notes |
+|---|---|---|---|
+| Stream rows as values (`IDataReader`-style reader, `CurrentRow`) | L4 | L4 | Fast byte scanner for XLSX with `XmlReader` fallback; differential corpus in `XlsxFastReaderParityTests`. |
+| Write from `DataTable` / `IDataReader` / typed lists / `object[][]` / `FormattedCell[][]` | L4 | L4 | The .NET analogue of xlspy's DataFrame path. |
+| Shared strings / inline strings | L4 | L4 | XLSB `useSharedStrings: false`; XLSX always shared strings. |
+| Compression levels (default zlib 3) | L4 | L4 | Built-in ZIP writer for the default; `ZipArchive` for explicit levels. |
+| Number formats (`F.*`, custom strings) | L4 | L4 | Constant sets already match xlspy's. |
+| 1904 date system | L4 | L4 | Honoured on read and write paths that carry dates. |
+| Strict Open XML read | L0 | n/a | Planned (Faza 4): read support, edits refused. |
+| XLSM read / update (preserve VBA) | L0 | n/a | Planned (Faza 3): same XML updater, `vbaProject.bin` copied byte-for-byte. |
+| Remote (`scheme://`) locations | L0 | L0 | Planned (Faza 4): handler abstraction, core stays dependency-free; `Stream` already supported. |
+
+## Styles and sheet layout
+
+| Feature | XLSX | XLSB | Notes |
+|---|---|---|---|
+| Flat style (fill / font colour / bold / italic / underline / number format) | L4 | L4 | `CellStyle`; deduplicated style records. |
+| Alignment + wrap | L3 | L0 | XLSX only today; XLSB throws `NotSupportedException`. Structured `Alignment` planned (Faza 1). |
+| Structured style (`Font`, `PatternFill`, `GradientFill`, `Border`, `Protection`, `Color`) | L0 | L0 | Planned (Faza 1) alongside flat `CellStyle`. |
+| Named styles | L0 | L0 | Planned (Faza 1/5). |
+| Header style + A1 range styles | L4 | L4 | Closed ranges only today; open ranges (`B:D`, `1:1`) planned. |
+| Per-cell `(value, Style)` | L0 | L0 | `FormattedCell` covers `(value, format)`; planned as `StyledCell` (Faza 1). |
+| `SheetOptions`: merges, freeze panes, tab colour, zoom, grid lines, view flags | L1 | L0 | XLSX write implemented (Faza 1); XLSB refuses with `UnsupportedFeatureException` until the records are emitted (Faza 2/5). |
+| `SheetOptions`: fixed column widths | L1 | L1 | Applied over the computed width in both writers. |
+| `SheetOptions`: multiple header rows | L1 | L1 | Header style and AutoFilter start follow the last header row. |
+| Automatic column widths | L2 | L2 | Heuristic today (`1.25·len + 2`, capped); Excel-AutoFit-accurate metrics planned (Faza 6). |
+| Hidden rows/columns, row heights, outline groups | L0 | L0 | Planned (Faza 1–2). |
+| Print settings (margins, area, titles, breaks, header/footer) | L0 | L0 | Planned (Faza 2). |
+
+## Cell values beyond scalars
+
+| Feature | XLSX | XLSB | Notes |
+|---|---|---|---|
+| Formulas: write (`Formula`, cached value) | L0 | L0 | Planned (Faza 1 XLSX, Faza 3 BIFF12 compiler for XLSB). |
+| Formulas: read text (`data_only=False` analogue) | L0 | L0 | Reader returns cached values today. Planned with write support. |
+| Array / spill / data-table formulas | L0 | L0 | Planned (Faza 1/3). |
+| Hyperlinks | L0 | L0 | Planned (Faza 1). |
+| Rich text cells | L0 | L0 | Read back as plain text today. Planned (Faza 1). |
+| Input coercion (`strings_to_*`, NaN/Inf policy) | L0 | L0 | Planned (Faza 1). |
+
+## Workbook objects (writer)
+
+| Feature | XLSX | XLSB | Notes |
+|---|---|---|---|
+| Excel tables (ListObject) | L0 | L0 | Planned (Faza 2). |
+| Conditional formatting (all rule families) | L0 | L0 | Planned (Faza 2). |
+| Data validation | L0 | L0 | Planned (Faza 2). |
+| Images | L0 | L0 | Planned (Faza 2), shared drawing registry. |
+| Charts | L0 | L0 | Planned (Faza 2): bar/barh/line/area/pie/doughnut/scatter/radar. |
+| Sparklines, shapes, table slicers | L0 | L0 | Planned (Faza 3). |
+| Pivot tables (create, compact layout) | L0 | L0 | Planned (Faza 3). Updaters already retarget existing pivot caches. |
+| Pivot slicers / timelines | L0 | L0 | Planned (Faza 3, after pivot creation). |
+| Classic comments | L0 | L0 | Planned (Faza 2). |
+| Threaded comments | L0 | L0 | Planned (Faza 2). |
+| Defined names (writer CRUD) | L0 | L0 | Only the internal AutoFilter name is emitted today. Planned (Faza 2). |
+| Sheet / workbook protection | L0 | L0 | Planned (Faza 2/3). |
+| Document properties beyond program name | L1 | L1 | `DocPropertyProgramName` only; full set + custom planned (Faza 1). |
+| VBA project embed (new `.xlsm`) | L0 | n/a | Planned (Faza 3). |
+
+## Updating existing workbooks
+
+| Feature | XLSX | XLSB | Notes |
+|---|---|---|---|
+| `ReplaceSheetData` (+ pivot-cache retarget, `refreshOnLoad`) | L4 | L4 | Existing behaviour; large inputs staged to disk. |
+| Streaming replace from one-pass rows | L2 | L2 | `IDataReader` path stages internally above 4 096 rows; public `IEnumerable` streaming planned (Faza 3). |
+| `UpdateCells` (sparse edits) | L0 | L0 | Planned (Faza 3). |
+| Set merges / validations / hyperlinks / comments | L0 | L0 | Planned (Faza 3). |
+| Defined names CRUD, protection setters | L0 | L0 | Planned (Faza 3). |
+| Sheet management (add/remove/rename/reorder/states/active) | L0 | L0 | Planned (Faza 3), incl. reference rewrites and orphan cleanup. |
+| Atomic publish on save | L4 | L4 | Staged temp file + move; failed save leaves the target intact. |
+
+## Writer failure behaviour
+
+| Feature | Path-based | Stream-based | Notes |
+|---|---|---|---|
+| Failed write leaves existing target unchanged | L3 | L2 | Path writers stage to a temp file in the target directory and publish on successful `Save()` (Faza 0). Stream writers still write directly today; spooling planned. |
+| Typed errors (`InvalidFileException`, `UnsupportedFeatureException`) | L1 | L1 | Hierarchy added (Faza 0); new APIs throw them, legacy throw sites migrate gradually. |
+
+## Workbook model (`load_workbook` analogue)
+
+| Feature | XLSX | XLSB | Notes |
+|---|---|---|---|
+| Load to editable model, random access by coordinate | L0 | L0 | Planned (Faza 5). |
+| Read-only streaming model | L0 | L0 | The `IDataRecord` reader covers bulk extraction today. |
+| Write-only append model | L0 | L0 | Planned (Faza 5), delegating to the streaming writers. |
+| Edit loaded pivots / slicers / timelines | L0 | L0 | Planned (Faza 5d). |
+
+## Tooling
+
+| Feature | Status | Notes |
+|---|---|---|
+| CLI (`inspect`/`extract`/`convert`/`diff`/`replace`…) | L0 | Planned (Faza 6) as a separate tool project. |
+| Excel COM conformance suite | L2 | In-repo cases exist (`ExcelComConformanceTests`, `tools/Validate-ExcelCom.ps1`); shared spec/fixtures to be vendored (Faza 0). |
+| Benchmarks vs xlspy scenario (50k×50) | L1 | BenchmarkDotNet projects exist; published comparison table planned (Faza 6). |
+| Fuzz differential (corrupt input, fast vs fallback path) | L1 | Scanner-vs-`XmlReader` parity corpus exists; corrupt-input fuzzer planned (Faza 6). |
+
+## Roadmap
+
+Faza 0 foundations (parity matrix, shared options front-end, atomic publish,
+typed errors) → Faza 1 quick wins (`SheetOptions`, XLSX formulas/hyperlinks,
+structured styles) → Faza 2 writer objects (tables, CF, validation, images,
+print, comments, charts) → Faza 3 BIFF12 formula compiler, created pivots/
+slicers/sparklines/shapes, updater parity, XLSM → Faza 4 reader parity +
+remote locations → Faza 5 workbook model → Faza 6 CLI, Excel-accurate
+autofit widths, benchmark/fuzz hardening. See the project plan for details.
