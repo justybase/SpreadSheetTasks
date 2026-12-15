@@ -16,6 +16,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   records are emitted. Options are validated before any row is written.
 - Typed exception hierarchy: `SpreadSheetTasksException` (base),
   `InvalidFileException` and `UnsupportedFeatureException`.
+- XLSX formulas: write `Formula` values (with cached results, legacy array
+  ranges via `ArrayFormula`/`Formula.ArrayRef`, and What-If data tables via
+  `DataTableFormula`); post-2007 functions are stored with the `_xlfn.`
+  prefix and `LET`/`LAMBDA` parameters with `_xlpm.`. Read formula text back
+  with the reader's new `ReturnFormulas` option (shared formulas expanded
+  per cell; `ExcelDataType.Formula`). XLSB formula writing/reading refuses
+  with `UnsupportedFeatureException` until the BIFF12 compiler lands.
 - `docs/parity.md`: a living feature-parity matrix against xlspy that tracks
   what is implemented, per format, and what is planned.
 

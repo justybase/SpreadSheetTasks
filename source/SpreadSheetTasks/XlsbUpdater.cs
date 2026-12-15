@@ -721,6 +721,8 @@ public sealed class XlsbUpdater : IDisposable
     private byte[] BuildValueCell(object value, int column, IReadOnlyDictionary<int, int> styles, int? dateStyle)
     {
         value = UpdaterRows.Unwrap(value)!;
+        if (value is Formula or DataTableFormula)
+            throw new UnsupportedFeatureException("Writing formulas through the updater is not supported yet (planned with UpdateCells); pass the cached value only.");
         int style = styles.GetValueOrDefault(column);
 
         if (value is DateTime dateTime)

@@ -52,9 +52,10 @@ Status levels:
 
 | Feature | XLSX | XLSB | Notes |
 |---|---|---|---|
-| Formulas: write (`Formula`, cached value) | L0 | L0 | Planned (Faza 1 XLSX, Faza 3 BIFF12 compiler for XLSB). |
-| Formulas: read text (`data_only=False` analogue) | L0 | L0 | Reader returns cached values today. Planned with write support. |
-| Array / spill / data-table formulas | L0 | L0 | Planned (Faza 1/3). |
+| Formulas: write (`Formula`, cached value) | L1 | L0 | XLSX implemented (Faza 1): cached values of any scalar type, error literals. XLSB refused with `UnsupportedFeatureException` until the BIFF12 compiler (Faza 3). |
+| Formulas: read text (`ReturnFormulas`) | L1 | L0 | XLSX implemented: plain, array and shared formulas (expanded per cell) in both the fast scanner and the `XmlReader` path. XLSB refused at open. |
+| Array / spill / data-table formulas | L1 | L0 | Legacy array (`ArrayFormula`/`Formula.ArrayRef`) and data-table (`DataTableFormula`) write in XLSX; read back at their anchor. Dynamic-array spill is refused in the `Formula` constructor until `xl/metadata.xml` support lands. |
+| Future functions (`_xlfn.`) / `LET`/`LAMBDA` (`_xlpm.`) | L1 | L0 | XLSX writer prefixes post-2007 functions and `LET`/`LAMBDA` parameters. |
 | Hyperlinks | L0 | L0 | Planned (Faza 1). |
 | Rich text cells | L0 | L0 | Read back as plain text today. Planned (Faza 1). |
 | Input coercion (`strings_to_*`, NaN/Inf policy) | L0 | L0 | Planned (Faza 1). |

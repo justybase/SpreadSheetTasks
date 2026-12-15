@@ -503,6 +503,12 @@ namespace SpreadSheetTasks
                 }
 
                 wroteAnyCell = true;
+                if (rawVal is Formula or DataTableFormula)
+                {
+                    throw new UnsupportedFeatureException(
+                        "Writing formulas to XLSB is not supported yet (the BIFF12 formula compiler is planned); write XLSX, or pass the cached value only.");
+                }
+
                 if (rawVal is FormattedCell fc)
                 {
                     int fmtXfIndex = cellStyle is not null
@@ -668,6 +674,12 @@ namespace SpreadSheetTasks
 
         private void WriteFormattedCellXlsb(object val, int xfIndex, int column)
         {
+            if (val is Formula or DataTableFormula)
+            {
+                throw new UnsupportedFeatureException(
+                    "Writing formulas to XLSB is not supported yet (the BIFF12 formula compiler is planned); write XLSX, or pass the cached value only.");
+            }
+
             if (val is string s)
             {
                 WriteString(s, column, bolded: false, styleOverride: xfIndex);

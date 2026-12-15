@@ -793,6 +793,8 @@ public sealed class XlsxUpdater : IDisposable
         string reference = $"{UpdaterXmlUtils.ColumnToLetters(column)}{row}";
         string styleAttribute = style > 0 ? $" s=\"{style}\"" : string.Empty;
         value = UpdaterRows.Unwrap(value)!;
+        if (value is Formula or DataTableFormula)
+            throw new UnsupportedFeatureException("Writing formulas through the updater is not supported yet (planned with UpdateCells); pass the cached value only.");
 
         if (value is DateTime dateTime)
         {

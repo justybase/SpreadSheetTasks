@@ -78,6 +78,7 @@ namespace SpreadSheetTasks
                 ExcelDataType.Double => typeof(Double),
                 ExcelDataType.DateTime => typeof(DateTime),
                 ExcelDataType.Boolean => typeof(bool),
+                ExcelDataType.Formula => typeof(string),
                 _ => typeof(string),
             };
         }
@@ -95,6 +96,7 @@ namespace SpreadSheetTasks
                 ExcelDataType.DateTime => w.dtValue,
                 ExcelDataType.Boolean => w.boolValue,
                 ExcelDataType.String => w.strValue,
+                ExcelDataType.Formula => w.strValue,
                 //case ExcelDataType.Error:
                 //    return "error in cell";
                 _ => null,
@@ -116,6 +118,7 @@ namespace SpreadSheetTasks
                     ExcelDataType.DateTime => w.dtValue,
                     ExcelDataType.Boolean => w.boolValue,
                     ExcelDataType.String => w.strValue,
+                    ExcelDataType.Formula => w.strValue,
                     _ => null,
                 };
             }
@@ -188,16 +191,27 @@ namespace SpreadSheetTasks
                 ExcelDataType.DateTime => w.dtValue,
                 ExcelDataType.Boolean => w.boolValue,
                 ExcelDataType.String => w.strValue,
+                ExcelDataType.Formula => w.strValue,
                 _ => null,
             };
         }
 
         public bool TreatAllColumnsAsText { get; set; } = false;
+
+        /// <summary>
+        /// When <c>true</c>, formula cells are returned as their formula text
+        /// (starting with <c>=</c>) instead of the cached result: <see cref="GetValue"/>
+        /// and <see cref="GetString"/> return the text, and <see cref="GetExcelDataType"/>
+        /// reports <see cref="ExcelDataType.Formula"/>. Shared formulas are expanded
+        /// to each cell. XLSX only for now — opening an XLSB workbook with this set
+        /// throws <see cref="UnsupportedFeatureException"/>.
+        /// </summary>
+        public bool ReturnFormulas { get; set; } = false;
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public virtual string GetString(int i)
         {
             ref var w = ref innerRow[i];
-            if (w.type == ExcelDataType.String)
+            if (w.type == ExcelDataType.String || w.type == ExcelDataType.Formula)
             {
                 return w.strValue ?? string.Empty;
             }
@@ -352,6 +366,12 @@ namespace SpreadSheetTasks
         /// A formula cell that contains an error.
         /// </summary>
         Error,
+
+        /// <summary>
+        /// A formula cell read in formulas mode (<see cref="ExcelReaderAbstract.ReturnFormulas"/>);
+        /// <c>strValue</c> holds the formula text starting with <c>=</c>.
+        /// </summary>
+        Formula,
     }
 
 }

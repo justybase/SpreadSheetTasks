@@ -682,7 +682,7 @@ public sealed partial class XlsxOrXlsbReadOrEdit
                 continue;
             }
 
-            if (!FastParseCellContent(ref p, type, styleId, cellPreservesWhitespace, ref valueX))
+            if (!FastParseCellContent(ref p, type, styleId, cellPreservesWhitespace, col, _fastRowNumber, ref valueX))
             {
                 return false;
             }
@@ -812,12 +812,16 @@ public sealed partial class XlsxOrXlsbReadOrEdit
     }
 
     /// <summary>Parses the children of one &lt;c&gt; element and applies the value to <paramref name="valueX"/>.</summary>
-    private bool FastParseCellContent(ref int p, char type, int styleId, bool cellPreservesWhitespace, ref FieldInfo valueX)
+    private bool FastParseCellContent(ref int p, char type, int styleId, bool cellPreservesWhitespace, int cellColumn, int cellRow, ref FieldInfo valueX)
     {
         int valueStart = -1;
         int valueEnd = -1;
         bool valueSelfClosing = false;
         bool sawValue = false;
+        bool sawFormula = false;
+        string? formulaText = null;
+        string? formulaType = null;
+        string? sharedIndex = null;
         bool sawInline = false;
         int inlineStart = -1;
         int inlineEnd = -1;
@@ -905,11 +909,49 @@ public sealed partial class XlsxOrXlsbReadOrEdit
             }
             else if (name.SequenceEqual("f"u8))
             {
-                if (!FastSkipElement(p, out int afterFormula))
+                if (ReturnFormulas)
+                {
+                    if (!FastReadStartTagFrom(p, out int formulaContent, out bool formulaSelfClosing))
+                    {
+                        return false;
+                    }
+
+                    sawFormula = true;
+                    if (FastTryGetAttribute(p, formulaContent, "t"u8, out ReadOnlySpan<byte> formulaTypeBytes))
+                        formulaType = Encoding.UTF8.GetString(formulaTypeBytes);
+                    if (FastTryGetAttribute(p, formulaContent, "si"u8, out ReadOnlySpan<byte> sharedIndexBytes))
+                        sharedIndex = Encoding.UTF8.GetString(sharedIndexBytes);
+
+                    if (formulaSelfClosing)
+                    {
+                        formulaText = string.Empty;
+                        p = formulaContent;
+                    }
+                    else
+                    {
+                        int close = formulaContent;
+                        if (!FastFindSequence("</f>"u8, ref close))
+                        {
+                            return false;
+                        }
+
+                        if (!FastXmlText.TryDecodeText(_fastBuffer.AsSpan(formulaContent, close - formulaContent), out string decodedFormula))
+                        {
+                            return false;
+                        }
+
+                        formulaText = decodedFormula;
+                        p = close + 4;
+                    }
+                }
+                else if (!FastSkipElement(p, out int afterFormula))
                 {
                     return false;
                 }
-                p = afterFormula;
+                else
+                {
+                    p = afterFormula;
+                }
             }
             else if (name.SequenceEqual("is"u8))
             {
@@ -990,6 +1032,17 @@ public sealed partial class XlsxOrXlsbReadOrEdit
         }
 
     ValueReady:
+        if (ReturnFormulas && sawFormula)
+        {
+            string? resolved = ResolveFormulaText(formulaText, formulaType, sharedIndex, cellColumn, cellRow);
+            if (resolved is not null)
+            {
+                valueX.type = ExcelDataType.Formula;
+                valueX.strValue = "=" + DecodeXstring(resolved);
+                return true;
+            }
+        }
+
         if (sawInline)
         {
             valueX.type = ExcelDataType.String;
@@ -1058,12 +1111,12 @@ public sealed partial class XlsxOrXlsbReadOrEdit
             }
             else
             {
-                if (!FastXmlText.TryDecodeText(value, out string formulaText))
+                if (!FastXmlText.TryDecodeText(value, out string strFormulaText))
                 {
                     return false;
                 }
                 valueX.type = ExcelDataType.String;
-                valueX.strValue = DecodeXstring(formulaText);
+                valueX.strValue = DecodeXstring(strFormulaText);
             }
             return true;
         }

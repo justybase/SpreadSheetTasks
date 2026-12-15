@@ -844,4 +844,32 @@ public class DocsExamplesTests
         }
         finally { if (File.Exists(path)) File.Delete(path); }
     }
+
+    [Fact]
+    public void Example_Formulas()
+    {
+        var path = GetTempPath(".xlsx");
+        try
+        {
+            using (var writer = new XlsxWriter(path))
+            {
+                writer.AddSheet("Report");
+                writer.WriteSheet(new object?[][]
+                {
+                    new object?[] { "A", "B", new Formula("A1*B1", value: 1200) },
+                    new object?[] { 10, 20, new Formula("SUM(A1:A2)", value: 30) },
+                }, headers: false);
+            }
+
+            using (var reader = new XlsxOrXlsbReadOrEdit { ReturnFormulas = true })
+            {
+                reader.Open(path);
+                reader.ActualSheetName = "Report";
+                Assert.True(reader.Read());
+                Assert.Equal(ExcelDataType.Formula, reader.GetExcelDataType(2));
+                Assert.Equal("=A1*B1", reader.GetString(2));
+            }
+        }
+        finally { if (File.Exists(path)) File.Delete(path); }
+    }
 }

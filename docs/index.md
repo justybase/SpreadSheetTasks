@@ -11,6 +11,7 @@
    - [Write with per-cell formatting (FormattedCell\[\]\[\])](#write-with-per-cell-formatting-formattedcell)
    - [Cell styles](#cell-styles)
    - [Sheet options](#sheet-options)
+   - [Formulas](#formulas)
    - [Multi-sheet write](#multi-sheet-write)
    - [Write with Autofilter](#write-with-autofilter)
    - [Write with formatted cells](#write-with-formatted-cells)
@@ -246,6 +247,48 @@ of silently dropping them. Two path-based writers share one behaviour: the
 workbook is written to a staging file and published to the target path only
 when `Save()` succeeds, so a failed write leaves any existing file intact.
 See [the parity matrix](parity.md) for what is implemented per format.
+
+### Formulas
+
+Wrap formula text in `Formula`; a plain string is always text, so a leading
+`=` in exported data never becomes a formula. `Value` is the cached result
+readers see until Excel recalculates. Post-2007 functions (`XLOOKUP`, `LET`,
+…) are stored with the `_xlfn.` prefix Excel requires — write them plain.
+
+```csharp
+using SpreadSheetTasks;
+
+using var writer = new XlsxWriter("report.xlsx");
+writer.AddSheet("Report");
+writer.WriteSheet(new object?[][]
+{
+    new object?[] { "A", "B", new Formula("A1*B1", value: 1200) },
+    new object?[] { 10, 20, new Formula("SUM(A1:A2)", value: 30) },
+}, headers: false);
+```
+
+Legacy CSE array formulas use `ArrayFormula("C2:C5", "A2:A5*B2:B5")` (or
+`Formula(..., arrayRef: "C2:C5")`) placed in the range's top-left cell;
+What-If data tables use `DataTableFormula`. Dynamic-array spill ranges are
+not supported yet and are refused.
+
+Read formula text back with `ReturnFormulas` (XLSX; shared formulas are
+expanded to each cell):
+
+```csharp
+using var reader = new XlsxOrXlsbReadOrEdit { ReturnFormulas = true };
+reader.Open("report.xlsx");
+reader.ActualSheetName = "Report";
+while (reader.Read())
+{
+    if (reader.GetExcelDataType(2) == ExcelDataType.Formula)
+        Console.WriteLine(reader.GetString(2)); // "=A1*B1"
+}
+```
+
+XLSB formula writing and reading are refused with
+`UnsupportedFeatureException` until the BIFF12 formula compiler lands; see
+[the parity matrix](parity.md).
 
 ### Multi-sheet write
 

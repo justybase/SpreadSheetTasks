@@ -56,6 +56,35 @@ public sealed partial class XlsxOrXlsbReadOrEdit : ExcelReaderAbstract, IDisposa
     private string[] _sharedStringArray;
     private StyleInfo[] _stylesCellXfsArray;
 
+    // Shared-formula masters for the current sheet: si -> (text without '=', master column, master row).
+    private Dictionary<string, (string Text, int Column, int Row)>? _sharedFormulas;
+
+    /// <summary>
+    /// Resolves the formula text for one cell in formulas mode. Returns the text
+    /// without the leading <c>=</c>, expanding shared-formula followers against
+    /// their master, or <c>null</c> when the cell carries no readable formula
+    /// (data-table anchors, unknown shared masters) and the cached value applies.
+    /// </summary>
+    private string? ResolveFormulaText(string? text, string? formulaType, string? sharedIndex, int column, int row)
+    {
+        if (formulaType == "dataTable")
+            return null;
+        if (formulaType != "shared")
+            return string.IsNullOrEmpty(text) ? null : text;
+        if (sharedIndex is null)
+            return null;
+        _sharedFormulas ??= new Dictionary<string, (string, int, int)>(StringComparer.Ordinal);
+        if (!string.IsNullOrEmpty(text))
+        {
+            _sharedFormulas[sharedIndex] = (text, column, row);
+            return text;
+        }
+
+        return _sharedFormulas.TryGetValue(sharedIndex, out var master)
+            ? ReferenceShifter.Shift(master.Text, row - master.Row, column - master.Column)
+            : null;
+    }
+
     private readonly Dictionary<int, Type> _numberFormatsTypeDictionary = new Dictionary<int, Type>()
     {
         // to do
@@ -304,6 +333,8 @@ public sealed partial class XlsxOrXlsbReadOrEdit : ExcelReaderAbstract, IDisposa
 
         if (path.EndsWith("xlsb", StringComparison.OrdinalIgnoreCase))
         {
+            if (ReturnFormulas)
+                throw new UnsupportedFeatureException("Reading XLSB formula text is not supported yet; read XLSX, or turn ReturnFormulas off for cached values.");
             _mode = Modes.xlsb;
             OpenXlsb(path, readSharedStrings);
         }
@@ -336,6 +367,8 @@ public sealed partial class XlsxOrXlsbReadOrEdit : ExcelReaderAbstract, IDisposa
         {
             if (archive.GetEntry("xl/workbook.bin") is not null)
             {
+                if (ReturnFormulas)
+                    throw new UnsupportedFeatureException("Reading XLSB formula text is not supported yet; read XLSX, or turn ReturnFormulas off for cached values.");
                 _xlsxArchive = archive;
                 _mode = Modes.xlsb;
                 OpenXlsbArchive(readSharedStrings);
@@ -1111,8 +1144,11 @@ public sealed partial class XlsxOrXlsbReadOrEdit : ExcelReaderAbstract, IDisposa
                 }
 
                 xmlReader.MoveToElement();
-                //bool success = false;
-                if (sstMark == 'i' && sstLen == 9)
+                if (ReturnFormulas && !(sstMark == 'i' && sstLen == 9))
+                {
+                    ReadFormulaCellFromXml(xmlReader, ref valueX, sstMark, styleId);
+                }
+                else if (sstMark == 'i' && sstLen == 9)
                 {
                     if (xmlReader.ReadToDescendant("is"))
                     {
@@ -1229,6 +1265,149 @@ public sealed partial class XlsxOrXlsbReadOrEdit : ExcelReaderAbstract, IDisposa
                 }
             }
         }
+    }
+
+    /// <summary>
+    /// Formulas-mode cell parse for the <see cref="XmlReader"/> path: walks the cell's
+    /// children (<c>f</c>, <c>v</c>, <c>is</c>) keeping the formula alongside the cached
+    /// value, and resolves shared formulas against their masters.
+    /// </summary>
+    private void ReadFormulaCellFromXml(XmlReader xmlReader, ref FieldInfo valueX, char sstMark, int styleId)
+    {
+        string? formulaText = null;
+        string? formulaType = null;
+        string? sharedIndex = null;
+        string? valueText = null;
+        string? inlineText = null;
+        bool sawValue = false;
+        bool sawFormulaElement = false;
+
+        int cellDepth = xmlReader.Depth;
+        while (xmlReader.Read())
+        {
+            if (xmlReader.Depth < cellDepth)
+                break;
+            if (xmlReader.Depth == cellDepth && xmlReader.NodeType == XmlNodeType.EndElement)
+                break;
+            if (xmlReader.NodeType != XmlNodeType.Element || xmlReader.Depth != cellDepth + 1)
+                continue;
+
+            if (xmlReader.LocalName == "f")
+            {
+                sawFormulaElement = true;
+                // SheetNameTable only interns a few one/two-letter names, so
+                // GetAttribute("si") misses by reference equality. Walk the
+                // attributes and compare names by value instead.
+                for (bool hasAttribute = xmlReader.MoveToFirstAttribute(); hasAttribute; hasAttribute = xmlReader.MoveToNextAttribute())
+                {
+                    if (xmlReader.Name == "t")
+                        formulaType = xmlReader.Value;
+                    else if (xmlReader.Name == "si")
+                        sharedIndex = xmlReader.Value;
+                }
+                xmlReader.MoveToElement();
+                formulaText = ReadElementDirectText(xmlReader);
+            }
+            else if (xmlReader.LocalName == "v")
+            {
+                sawValue = true;
+                valueText = ReadElementDirectText(xmlReader);
+            }
+            else if (xmlReader.LocalName == "is")
+            {
+                inlineText = ReadInlineStringText(xmlReader);
+            }
+        }
+
+        if (inlineText is not null)
+        {
+            valueX.type = ExcelDataType.String;
+            valueX.strValue = DecodeXstring(inlineText);
+            return;
+        }
+
+        // A plain <f> carries no t attribute; its presence is tracked separately.
+        string? resolved = sawFormulaElement
+            ? ResolveFormulaText(formulaText, formulaType, sharedIndex, _colNum, _prevRowNum)
+            : null;
+        if (resolved is not null)
+        {
+            valueX.type = ExcelDataType.Formula;
+            valueX.strValue = "=" + DecodeXstring(resolved);
+            return;
+        }
+
+        if (!sawValue || valueText is null)
+        {
+            valueX.type = ExcelDataType.Null;
+            return;
+        }
+
+        if (sstMark == 's')
+        {
+            int index = int.TryParse(valueText, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed) ? parsed : 0;
+            valueX.type = ExcelDataType.String;
+            valueX.strValue = _sharedStringArray[index];
+        }
+        else if (sstMark == 'f')
+        {
+            valueX.type = ExcelDataType.String;
+            valueX.strValue = DecodeXstring(valueText);
+        }
+        else if (TreatAllColumnsAsText)
+        {
+            valueX.type = ExcelDataType.String;
+            valueX.strValue = valueText;
+        }
+        else if (sstMark == 'b')
+        {
+            valueX.type = ExcelDataType.Boolean;
+            valueX.boolValue = valueText == "1";
+        }
+        else if (sstMark == 'e')
+        {
+            valueX.type = ExcelDataType.String;
+            valueX.strValue = "error in cell";
+        }
+        else if (styleId != -1 && _fastDateStyles is not null && styleId < _fastDateStyles.Length
+            && _fastDateStyles[styleId]
+            && double.TryParse(valueText, NumberStyles.Float, CultureInfo.InvariantCulture, out double doubleDate))
+        {
+            valueX.type = ExcelDataType.DateTime;
+            valueX.dtValue = ConvertFromOADate(doubleDate);
+        }
+        else if (valueText.IndexOfAny(['.', 'e', 'E']) >= 0
+            && double.TryParse(valueText, NumberStyles.Float, CultureInfo.InvariantCulture, out double doubleValue))
+        {
+            valueX.type = ExcelDataType.Double;
+            valueX.doubleValue = doubleValue;
+        }
+        else
+        {
+            valueX.type = ExcelDataType.Int64;
+            valueX.int64Value = long.TryParse(valueText, NumberStyles.Integer, CultureInfo.InvariantCulture, out long longValue) ? longValue : 0;
+        }
+    }
+
+    private static string ReadElementDirectText(XmlReader xmlReader)
+    {
+        if (xmlReader.IsEmptyElement)
+            return string.Empty;
+        int elementDepth = xmlReader.Depth;
+        var builder = new System.Text.StringBuilder();
+        while (xmlReader.Read())
+        {
+            if (xmlReader.NodeType == XmlNodeType.EndElement && xmlReader.Depth == elementDepth)
+                break;
+            if (xmlReader.Depth == elementDepth + 1
+                && xmlReader.NodeType is XmlNodeType.Text or XmlNodeType.CDATA
+                    or XmlNodeType.Whitespace or XmlNodeType.SignificantWhitespace)
+            {
+                builder.Append(xmlReader.Value);
+            }
+        }
+
+        return builder.ToString();
     }
 
     /// <summary>
@@ -1878,6 +2057,7 @@ public sealed partial class XlsxOrXlsbReadOrEdit : ExcelReaderAbstract, IDisposa
                 // state below is reset; dispose them here instead of leaking them until GC.
                 _xmlReader?.Dispose();
                 _sheetStream?.Dispose();
+                _sharedFormulas?.Clear();
                 _xlsxSheetReaderInitialized = false;
                 _isFirstRow = true;
                 _prevRowNum = -1;

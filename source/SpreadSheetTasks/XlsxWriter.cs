@@ -761,7 +761,27 @@ namespace SpreadSheetTasks
                     int fmtXfIndex = cellStyle is not null
                         ? RegisterStyle(CellStyle.Merge(cellStyle, new CellStyle { NumberFormat = fc.Format }))
                         : RegisterFormat(fc.Format);
-                    WriteFormattedCell(innerVal, fmtXfIndex, column, rowNumber, hasGap);
+                    if (innerVal is Formula innerFormula)
+                        WriteFormulaCell(innerFormula, hasGap, column, rowNumber, fmtXfIndex);
+                    else if (innerVal is DataTableFormula innerDataTable)
+                        WriteDataTableFormulaCell(innerDataTable, hasGap, column, rowNumber, fmtXfIndex);
+                    else
+                        WriteFormattedCell(innerVal, fmtXfIndex, column, rowNumber, hasGap);
+                    lastWrittenColumn = column;
+                    continue;
+                }
+
+                if (rawVal is DataTableFormula dataTableFormula)
+                {
+                    int dtStyleXf = cellStyle is not null ? RegisterStyle(cellStyle) : (boldedStyle ? XfStyleBoldHeader : -1);
+                    WriteDataTableFormulaCell(dataTableFormula, hasGap, column, rowNumber, dtStyleXf);
+                    lastWrittenColumn = column;
+                    continue;
+                }
+
+                if (rawVal is Formula formula)
+                {
+                    WriteFormulaCell(formula, hasGap, column, rowNumber, FormulaStyleXf(formula, cellStyle, boldedStyle));
                     lastWrittenColumn = column;
                     continue;
                 }
@@ -927,6 +947,100 @@ namespace SpreadSheetTasks
                 }
             }
         }
+        private int FormulaStyleXf(Formula formula, CellStyle? cellStyle, bool boldedStyle)
+        {
+            if (cellStyle is not null)
+            {
+                int numFmtOverride = formula.Value is DateTime dt
+                    ? (dt.TimeOfDay == TimeSpan.Zero ? NumFmtIdDate : NumFmtIdDateTime)
+                    : 0;
+                return RegisterStyle(cellStyle, numFmtOverride);
+            }
+
+            if (formula.Value is DateTime dateValue)
+                return dateValue.TimeOfDay == TimeSpan.Zero ? XfStyleDate : XfStyleDateTime;
+            return boldedStyle ? XfStyleBoldHeader : -1;
+        }
+
+        private static bool IsErrorLiteral(string value) => value switch
+        {
+            "#DIV/0!" or "#N/A" or "#NAME?" or "#NULL!" or "#NUM!" or "#REF!" or "#VALUE!" or "#GETTING_DATA" => true,
+            _ => false,
+        };
+
+        private void WriteFormulaCell(Formula formula, bool hasGap, int column, int rowNumber, int styleXf)
+        {
+            if (formula.ArrayRef is not null)
+            {
+                var bounds = A1Reference.ParseRangeBounds(formula.ArrayRef);
+                if (bounds.FirstColumn != column + _currentStartingColumn || bounds.FirstRow != rowNumber - 1)
+                {
+                    throw new ArgumentException(
+                        $"Array formula '{formula.ArrayRef}' must be placed in its top-left cell ({_letters[column + _currentStartingColumn]}{rowNumber}).");
+                }
+            }
+
+            WriteCellStart(hasGap, column, rowNumber, styleXf);
+            string? typeAttribute = formula.Value switch
+            {
+                bool => " t=\"b\"",
+                string text when IsErrorLiteral(text) => " t=\"e\"",
+                string => " t=\"str\"",
+                _ => null,
+            };
+            if (typeAttribute is not null)
+                WriteStringToBuffer(typeAttribute);
+            WriteStringToBuffer("><f");
+            if (formula.ArrayRef is not null)
+                WriteStringToBuffer(" t=\"array\" ref=\"" + formula.ArrayRef + "\"");
+            WriteStringToBuffer(">");
+            WriteXmlEscapedToBuffer(FormulaTextEncoder.Encode(formula.Text));
+            WriteStringToBuffer("</f>");
+
+            if (formula.Value is not null)
+            {
+                WriteStringToBuffer("<v>");
+                switch (formula.Value)
+                {
+                    case bool boolValue:
+                        _buffer[_currentBufferOffset++] = boolValue ? '1' : '0';
+                        break;
+                    case string stringValue:
+                        WriteXmlEscapedToBuffer(stringValue);
+                        break;
+                    case DateTime dateValue:
+                        WriteDoubleToBuffer(dateValue.ToOADate());
+                        break;
+                    case DateTimeOffset dateOffset:
+                        WriteDoubleToBuffer(dateOffset.DateTime.ToOADate());
+                        break;
+                    case sbyte or byte or short or ushort or int or uint or long or ulong:
+                        WriteInt64ToBuffer(Convert.ToInt64(formula.Value, CultureInfo.InvariantCulture));
+                        break;
+                    default:
+                        WriteDoubleToBuffer(Convert.ToDouble(formula.Value, CultureInfo.InvariantCulture));
+                        break;
+                }
+                WriteStringToBuffer("</v>");
+            }
+
+            WriteStringToBuffer("</c>");
+        }
+
+        private void WriteDataTableFormulaCell(DataTableFormula formula, bool hasGap, int column, int rowNumber, int styleXf)
+        {
+            WriteCellStart(hasGap, column, rowNumber, styleXf);
+            WriteStringToBuffer("<f t=\"dataTable\" ref=\"" + formula.Ref + "\"");
+            if (formula.Ca) WriteStringToBuffer(" ca=\"1\"");
+            if (formula.Dt2D) WriteStringToBuffer(" dt2D=\"1\"");
+            if (formula.Dtr) WriteStringToBuffer(" dtr=\"1\"");
+            if (formula.R1 is not null) WriteStringToBuffer(" r1=\"" + formula.R1 + "\"");
+            if (formula.R2 is not null) WriteStringToBuffer(" r2=\"" + formula.R2 + "\"");
+            if (formula.Del1) WriteStringToBuffer(" del1=\"1\"");
+            if (formula.Del2) WriteStringToBuffer(" del2=\"1\"");
+            WriteStringToBuffer("/></c>");
+        }
+
         private void WriteFormattedCell(object val, int xfIndex, int column, int rowNumber, bool hasGap)
         {
             bool writeReference = hasGap || _currentStartingColumn != 0;
