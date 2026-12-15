@@ -128,6 +128,15 @@ public sealed class SheetOptions
     public IReadOnlyDictionary<string, Comment>? Comments { get; init; }
 
     /// <summary>
+    /// Excel 365 threaded comment conversations keyed by single-cell A1
+    /// references. Each conversation is written with a classic companion note
+    /// carrying the same text so older Excel versions can display it; the cell
+    /// cannot also carry a classic note in <see cref="Comments"/>. Supported by
+    /// both writers.
+    /// </summary>
+    public IReadOnlyDictionary<string, ThreadedComment>? ThreadedComments { get; init; }
+
+    /// <summary>
     /// Print layout (page margins, paper/orientation, fit-to-page or scale,
     /// header/footer, print area, repeating titles and manual page breaks).
     /// Supported by both writers; print area and titles become built-in
@@ -159,6 +168,7 @@ internal sealed class ResolvedSheetOptions
     public required ConditionalFormatRule[] ConditionalFormats { get; init; }
     public required Image[] Images { get; init; }
     public required SheetComment[] Comments { get; init; }
+    public required SheetThreadedComment[] ThreadedComments { get; init; }
     public PrintSettings? PrintSettings { get; init; }
     public SheetProtection? SheetProtection { get; init; }
     public (int XSplit, int YSplit, string TopLeftCell, string ActivePane)? Freeze { get; init; }
@@ -353,14 +363,15 @@ internal sealed class ResolvedSheetOptions
             }
         }
 
+        var mergedBounds = new (int FirstRow, int FirstColumn, int LastRow, int LastColumn)[merges.Length];
+        for (int i = 0; i < merges.Length; i++)
+        {
+            mergedBounds[i] = A1Reference.ParseRangeBounds(merges[i]);
+        }
+
         SheetComment[] comments = [];
         if (options.Comments is not null)
         {
-            var mergedBounds = new (int FirstRow, int FirstColumn, int LastRow, int LastColumn)[merges.Length];
-            for (int i = 0; i < merges.Length; i++)
-            {
-                mergedBounds[i] = A1Reference.ParseRangeBounds(merges[i]);
-            }
             var seenReferences = new HashSet<string>(StringComparer.Ordinal);
             var commentList = new List<SheetComment>(options.Comments.Count);
             foreach (var pair in options.Comments)
@@ -391,6 +402,62 @@ internal sealed class ResolvedSheetOptions
             comments = commentList.ToArray();
         }
 
+        SheetThreadedComment[] threadedComments = [];
+        if (options.ThreadedComments is not null)
+        {
+            var seenReferences = new HashSet<string>(StringComparer.Ordinal);
+            var seenIds = new HashSet<string>(StringComparer.Ordinal);
+            var commentReferences = new HashSet<string>(StringComparer.Ordinal);
+            foreach (SheetComment comment in comments)
+            {
+                commentReferences.Add(comment.Reference);
+            }
+            var threadedList = new List<SheetThreadedComment>(options.ThreadedComments.Count);
+            foreach (var pair in options.ThreadedComments)
+            {
+                if (pair.Value is null)
+                {
+                    throw new ArgumentException("threaded comment values must be ThreadedComment objects.", nameof(options.ThreadedComments));
+                }
+                string reference = CommentParts.NormalizeReference(pair.Key);
+                if (!seenReferences.Add(reference))
+                {
+                    throw new ArgumentException($"duplicate threaded comment reference: {reference}", nameof(options.ThreadedComments));
+                }
+                if (commentReferences.Contains(reference))
+                {
+                    throw new ArgumentException($"cell {reference} cannot hold both a note and a threaded comment", nameof(options.ThreadedComments));
+                }
+                var bounds = A1Reference.ParseRangeBounds(reference);
+                foreach (var merged in mergedBounds)
+                {
+                    bool inside = bounds.FirstRow >= merged.FirstRow && bounds.FirstRow <= merged.LastRow
+                        && bounds.FirstColumn >= merged.FirstColumn && bounds.FirstColumn <= merged.LastColumn;
+                    if (inside && (bounds.FirstRow != merged.FirstRow || bounds.FirstColumn != merged.FirstColumn))
+                    {
+                        throw new ArgumentException(
+                            "threaded comments on merged cells must use the top-left cell",
+                            nameof(options.ThreadedComments));
+                    }
+                }
+                ThreadedComment thread = pair.Value;
+                thread.ValidateTree();
+                foreach (ThreadedComment message in thread.Messages)
+                {
+                    if (message.Id is not null)
+                    {
+                        string normalizedId = ThreadedCommentParts.NormalizeId(message.Id);
+                        if (!seenIds.Add(normalizedId))
+                        {
+                            throw new ArgumentException($"duplicate threaded comment id '{normalizedId}'", nameof(options.ThreadedComments));
+                        }
+                    }
+                }
+                threadedList.Add(new SheetThreadedComment(reference, thread));
+            }
+            threadedComments = threadedList.ToArray();
+        }
+
         return new ResolvedSheetOptions
         {
             Source = options,
@@ -406,6 +473,7 @@ internal sealed class ResolvedSheetOptions
             ConditionalFormats = conditionalFormats,
             Images = images,
             Comments = comments,
+            ThreadedComments = threadedComments,
             PrintSettings = options.PrintSettings,
             SheetProtection = options.SheetProtection,
             Freeze = freeze,

@@ -18,6 +18,7 @@
    - [Images](#images)
    - [Defined names and protection](#defined-names-and-protection)
    - [Comments](#comments)
+   - [Threaded comments](#threaded-comments)
    - [Formulas](#formulas)
    - [Rich text](#rich-text)
    - [Multi-sheet write](#multi-sheet-write)
@@ -591,6 +592,48 @@ shows them literally). XLSX writes `xl/comments/commentN.xml` plus
 plus the same VML, linked from the sheet with `BrtLegacyDrawing`. Only
 sheets with comments get these parts; relationships follow tables, hyperlinks
 and drawing relationships.
+
+### Threaded comments
+
+Excel 365 threaded conversations are written by both writers through
+`SheetOptions.ThreadedComments`. Each `ThreadedComment` has a text, an author,
+an optional creation timestamp and resolved flag; `Reply()` appends one level
+of replies. A cell cannot carry both a classic note and a threaded comment in
+the same call.
+
+```csharp
+using SpreadSheetTasks;
+
+using var writer = new XlsxWriter("review.xlsx"); // works the same with XlsbWriter
+writer.AddSheet("Data");
+var thread = new ThreadedComment("Confirm the amount", "Jan", resolved: true);
+thread.Reply("Confirmed", "Ola");
+writer.WriteSheet(
+    new object?[][] { ["Amount"], [1200] },
+    new SheetOptions
+    {
+        ThreadedComments = new Dictionary<string, ThreadedComment>
+        {
+            ["A2"] = thread,
+            ["C4"] = new ThreadedComment("Added by Ola", "Ola"),
+        },
+    });
+```
+
+References are normalized and validated before rows are written (duplicates,
+invalid addresses, merged-cell top-left rule and duplicate message ids are
+rejected). The writers generate deterministic message GUIDs when `Id` is null
+and record them back on the objects; timestamps are stored as ISO 8601 with
+milliseconds. XLSX and XLSB write `xl/threadedComments/threadedCommentN.xml`
+and the shared `xl/persons/person.xml`, with the sheet's threaded relationship
+after comments/VML and the workbook person relationship after theme.
+
+Excel links each conversation to a hidden classic companion note carrying the
+same text, so older Excel versions can still display it. The writers generate
+those companions automatically inside the sheet's comments and VML parts;
+Excel shows the threaded conversation on the cell and hides the companion, while
+a normal `Comment` on another cell stays a classic note. xlspy's reader reads
+both kinds separately; C# reader/updater methods are planned for a later phase.
 
 ### Formulas
 

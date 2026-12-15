@@ -8,6 +8,20 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Excel 365 threaded comments in both writers: `ThreadedComment` (text,
+  author, optional `Created` timestamp, `Resolved`, optional `Id`, one-level
+  `Replies` via `Reply()`, `Messages`, `ParentId`) through
+  `SheetOptions.ThreadedComments`, keyed by single-cell A1 references with the
+  same normalization, duplicate, merged-cell and note-vs-thread validation as
+  xlspy. XLSX and XLSB write `xl/threadedComments/threadedCommentN.xml` and
+  `xl/persons/person.xml` (deterministic UUIDv5 ids and people entries) plus
+  hidden classic companion notes in the sheet's comments/VML parts, with sheet
+  relationships after comments/VML, workbook person relationships, content-type
+  overrides, and `<legacyDrawing>`/`BrtLegacyDrawing` emitted even for
+  threaded-only sheets. The threaded XML, people part, VML and XLSB companion
+  comment binary match xlspy byte-for-byte for equivalent inputs. Verified with
+  xlspy's reader in both formats and Excel COM (threaded text, authors,
+  replies, resolved state, hidden companions and classic-only notes).
 - Classic cell comments in both writers: `Comment` (text, author, display
   width/height in pixels) through `SheetOptions.Comments`, keyed by
   single-cell A1 references with the same normalization, duplicate,

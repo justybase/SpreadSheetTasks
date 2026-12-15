@@ -25,6 +25,10 @@ namespace SpreadSheetTasks
         private readonly Dictionary<int, List<Image>> _sheetImages = [];
         private readonly Dictionary<int, List<string>> _sheetImageMedia = [];
         private readonly Dictionary<int, List<SheetComment>> _sheetComments = [];
+        private readonly Dictionary<int, List<SheetThreadedComment>> _sheetThreadedComments = [];
+        private readonly Dictionary<int, string> _threadedXmlBySheet = [];
+        private string? _personsXml;
+        private bool _threadedPrepared;
         private bool HasDrawings => _sheetImages.Count > 0;
         private List<TableWriteState>? _activeTables;
         private int? _hyperlinkStyleXf;
@@ -844,6 +848,16 @@ namespace SpreadSheetTasks
             _sheetComments[sheetCnt] = new List<SheetComment>(comments);
         }
 
+        private void BeginSheetThreadedComments()
+        {
+            SheetThreadedComment[] threaded = _activeSheetOptions?.ThreadedComments ?? [];
+            if (threaded.Length == 0)
+            {
+                return;
+            }
+            _sheetThreadedComments[sheetCnt] = new List<SheetThreadedComment>(threaded);
+        }
+
         private int ExternalHyperlinkCount(int sheetIndex)
         {
             return _sheetHyperlinks.TryGetValue(sheetIndex, out var links)
@@ -864,7 +878,9 @@ namespace SpreadSheetTasks
 
         private string BuildLegacyDrawingElementXml()
         {
-            if (!_sheetComments.TryGetValue(sheetCnt, out List<SheetComment>? comments) || comments.Count == 0)
+            bool hasComments = _sheetComments.TryGetValue(sheetCnt, out List<SheetComment>? comments) && comments.Count > 0;
+            bool hasThreaded = _sheetThreadedComments.TryGetValue(sheetCnt, out List<SheetThreadedComment>? threaded) && threaded.Count > 0;
+            if (!hasComments && !hasThreaded)
             {
                 return string.Empty;
             }
@@ -895,6 +911,7 @@ namespace SpreadSheetTasks
             BeginSheetTables();
             BeginSheetImages();
             BeginSheetComments();
+            BeginSheetThreadedComments();
 
             if (_inMemoryMode)
             {
@@ -1800,6 +1817,8 @@ namespace SpreadSheetTasks
                 sheetIndexes.Add(sheetIndex);
             foreach (int sheetIndex in _sheetComments.Keys)
                 sheetIndexes.Add(sheetIndex);
+            foreach (int sheetIndex in _sheetThreadedComments.Keys)
+                sheetIndexes.Add(sheetIndex);
             foreach (int sheetIndex in sheetIndexes)
             {
                 List<int>? tableIds = _sheetTableIds.TryGetValue(sheetIndex, out var ids) ? ids : null;
@@ -1811,7 +1830,10 @@ namespace SpreadSheetTasks
                 bool hasTables = tableIds is { Count: > 0 };
                 bool hasLinks = external is { Count: > 0 };
                 bool hasDrawing = _sheetImages.TryGetValue(sheetIndex, out List<Image>? images) && images.Count > 0;
-                bool hasComments = _sheetComments.TryGetValue(sheetIndex, out List<SheetComment>? sheetComments) && sheetComments.Count > 0;
+                bool hasThreaded = _sheetThreadedComments.TryGetValue(sheetIndex, out List<SheetThreadedComment>? threadedComments)
+                    && threadedComments.Count > 0;
+                bool hasComments = (_sheetComments.TryGetValue(sheetIndex, out List<SheetComment>? sheetComments) && sheetComments.Count > 0)
+                    || hasThreaded;
                 if (!hasTables && !hasLinks && !hasDrawing && !hasComments)
                     continue;
                 string archiveName = _sheetList[sheetIndex].nameInArchive;
@@ -1847,7 +1869,76 @@ namespace SpreadSheetTasks
                     relId++;
                     writer.Write($"<Relationship Id=\"rId{relId}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/vmlDrawing\" Target=\"../drawings/commentsDrawing{sheetIndex + 1}.vml\"/>");
                 }
+                if (hasThreaded)
+                {
+                    relId++;
+                    writer.Write($"<Relationship Id=\"rId{relId}\" Type=\"{ThreadedCommentParts.ThreadedRelationshipType}\" Target=\"../threadedComments/threadedComment{sheetIndex + 1}.xml\"/>");
+                }
                 writer.Write("</Relationships>");
+            }
+        }
+
+        private void PrepareThreadedParts()
+        {
+            if (_threadedPrepared || _sheetThreadedComments.Count == 0)
+            {
+                return;
+            }
+            var people = new Dictionary<string, ThreadedPerson>(StringComparer.Ordinal);
+            foreach (var pair in _sheetThreadedComments.OrderBy(entry => entry.Key))
+            {
+                int sheetIndex = pair.Key;
+                string scope = $"xl/worksheets/sheet{sheetIndex + 1}.xml";
+                string xml = ThreadedCommentParts.BuildThreadedCommentsXml(pair.Value, scope, out Dictionary<string, ThreadedPerson> sheetPeople);
+                _threadedXmlBySheet[sheetIndex] = xml;
+                foreach (ThreadedPerson person in sheetPeople.Values)
+                {
+                    people[person.Id] = person;
+                }
+                if (!_sheetComments.TryGetValue(sheetIndex, out List<SheetComment>? comments))
+                {
+                    comments = [];
+                    _sheetComments[sheetIndex] = comments;
+                }
+                foreach (SheetThreadedComment entry in pair.Value)
+                {
+                    bool exists = false;
+                    foreach (SheetComment existing in comments)
+                    {
+                        if (existing.Reference == entry.Reference)
+                        {
+                            exists = true;
+                            break;
+                        }
+                    }
+                    if (!exists)
+                    {
+                        comments.Add(new SheetComment(
+                            entry.Reference,
+                            ThreadedCommentParts.ClassicCompanion(entry.Thread, entry.Thread.Id!)));
+                    }
+                }
+            }
+            if (people.Count > 0)
+            {
+                _personsXml = ThreadedCommentParts.BuildPersonsXml(people);
+            }
+            _threadedPrepared = true;
+        }
+
+        private void WriteThreadedParts()
+        {
+            foreach (var pair in _threadedXmlBySheet.OrderBy(entry => entry.Key))
+            {
+                var entry = _excelArchiveFile.CreateEntry($"xl/threadedComments/threadedComment{pair.Key + 1}.xml");
+                using var writer = new StreamWriter(entry.Open(), new UTF8Encoding(false));
+                writer.Write(pair.Value);
+            }
+            if (_personsXml is not null)
+            {
+                var entry = _excelArchiveFile.CreateEntry(ThreadedCommentParts.PersonsPartPath);
+                using var writer = new StreamWriter(entry.Open(), new UTF8Encoding(false));
+                writer.Write(_personsXml);
             }
         }
 
@@ -1869,6 +1960,7 @@ namespace SpreadSheetTasks
         {
             ValidateDefinedNames();
             ValidateHyperlinkTargets();
+            PrepareThreadedParts();
             WriteSheetRels();
 
             var e1 = _excelArchiveFile.CreateEntry("[Content_Types].xml");
@@ -1915,6 +2007,14 @@ namespace SpreadSheetTasks
                 foreach (int sheetIndex in _sheetComments.Keys.OrderBy(index => index))
                 {
                     writer.Write($"<Override PartName=\"/xl/comments/comment{sheetIndex + 1}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml\"/>");
+                }
+                foreach (int sheetIndex in _sheetThreadedComments.Keys.OrderBy(index => index))
+                {
+                    writer.Write($"<Override PartName=\"/xl/threadedComments/threadedComment{sheetIndex + 1}.xml\" ContentType=\"{ThreadedCommentParts.ThreadedCommentsContentType}\"/>");
+                }
+                if (_sheetThreadedComments.Count > 0)
+                {
+                    writer.Write($"<Override PartName=\"/{ThreadedCommentParts.PersonsPartPath}\" ContentType=\"{ThreadedCommentParts.PersonsContentType}\"/>");
                 }
                 if (HasDrawings)
                 {
@@ -2048,6 +2148,11 @@ namespace SpreadSheetTasks
                 {
                     relationCount++;
                     writer.Write($"<Relationship Id=\"rId{relationCount}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme\" Target=\"theme/theme1.xml\"/>");
+                }
+                if (_sheetThreadedComments.Count > 0)
+                {
+                    relationCount++;
+                    writer.Write($"<Relationship Id=\"rId{relationCount}\" Type=\"{ThreadedCommentParts.PersonRelationshipType}\" Target=\"persons/person.xml\"/>");
                 }
                 writer.Write($"</Relationships>");
             }
@@ -2271,6 +2376,8 @@ namespace SpreadSheetTasks
                 using var vmlWriter = new StreamWriter(vmlEntry.Open(), new UTF8Encoding(false));
                 vmlWriter.Write(CommentParts.BuildVmlXml(_sheetComments[sheetIndex]));
             }
+
+            WriteThreadedParts();
 
             foreach (var (mediaName, mediaData) in _mediaParts.Parts)
             {
