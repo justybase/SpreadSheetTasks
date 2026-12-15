@@ -928,6 +928,10 @@ namespace SpreadSheetTasks
                 }
             }
             sheetWritter.Write(BuildMergeCellsXml());
+            if (_activeSheetOptions is not null)
+            {
+                sheetWritter.Write(DataValidationXml.BuildDataValidationsXml(_activeSheetOptions.DataValidations));
+            }
             sheetWritter.Write(BuildHyperlinksXml());
             try
             {

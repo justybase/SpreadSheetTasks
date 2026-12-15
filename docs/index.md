@@ -12,6 +12,7 @@
    - [Cell styles](#cell-styles)
    - [Sheet options](#sheet-options)
    - [Excel tables](#excel-tables)
+   - [Data validation](#data-validation)
    - [Formulas](#formulas)
    - [Rich text](#rich-text)
    - [Multi-sheet write](#multi-sheet-write)
@@ -358,6 +359,46 @@ becomes `sum` and a formula becomes `custom`, or give explicit
 range as `AutoFilter` replaces the sheet-level filter. Headerless tables use
 `headerRow: false`. XLSB refuses `custom` totals formulas with
 `UnsupportedFeatureException` until the BIFF12 formula compiler lands.
+
+### Data validation
+
+Add dropdown lists, numeric/date limits and custom checks with
+`DataValidation` rules in `SheetOptions.DataValidations`. Dates become Excel
+serials, a leading `=` on formula text is stripped, and a literal list must
+be wrapped in double quotes (`"\"New,Active,Closed\""`). XLSB currently
+refuses validations with `UnsupportedFeatureException`.
+
+```csharp
+using SpreadSheetTasks;
+
+using var writer = new XlsxWriter("validated.xlsx");
+writer.AddSheet("Data");
+writer.WriteSheet(new object?[][]
+{
+    new object?[] { "Status", "Qty", "Date" },
+    new object?[] { "New", 5, new DateTime(2026, 1, 5) },
+}, new SheetOptions
+{
+    DataValidations =
+    [
+        new DataValidation("list", "A2:A50", "\"New,Active,Closed\"",
+            promptTitle: "Status", prompt: "Choose one", showInputMessage: true,
+            errorTitle: "Error", error: "Only values from the list"),
+        new DataValidation("whole", "B2:B50", 1, 100, errorStyle: "warning"),
+        new DataValidation("date", "C2:C50", new DateTime(2026, 1, 1),
+            operatorName: "greater_than"),
+        new DataValidation("custom", "B2:B50", "MOD(B2,2)=0"),
+    ],
+}, headers: false);
+```
+
+Types are `list`, `whole`, `decimal`, `date`, `time`, `text_length` and
+`custom`; operators are `between` (default for range types), `not_between`,
+`equal`, `not_equal`, `greater_than`, `less_than`, `greater_than_or_equal`
+and `less_than_or_equal`. Use `showDropDown: false` to hide the list arrow,
+`allowBlank` to accept empty cells, and `promptTitle`/`prompt` with
+`showInputMessage: true` (or `errorTitle`/`error` with
+`showErrorMessage: true`).
 
 ### Formulas
 

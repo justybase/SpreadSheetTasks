@@ -101,6 +101,9 @@ public sealed class SheetOptions
     /// names must be unique in the workbook (ignoring case).
     /// </summary>
     public IReadOnlyList<ExcelTable>? Tables { get; init; }
+
+    /// <summary>Data validation rules (dropdown lists, input checks) written with the sheet.</summary>
+    public IReadOnlyList<DataValidation>? DataValidations { get; init; }
 }
 
 /// <summary>Validated, format-independent form of <see cref="SheetOptions"/>.</summary>
@@ -115,6 +118,7 @@ internal sealed class ResolvedSheetOptions
     public OutlineIndex? RowOutline { get; init; }
     public OutlineIndex? ColumnOutline { get; init; }
     public required ExcelTable[] Tables { get; init; }
+    public required DataValidation[] DataValidations { get; init; }
     public (int XSplit, int YSplit, string TopLeftCell, string ActivePane)? Freeze { get; init; }
     public string? TabColorRgb { get; init; }
 
@@ -137,6 +141,7 @@ internal sealed class ResolvedSheetOptions
         if (!Source.ShowRowColHeaders) yield return nameof(SheetOptions.ShowRowColHeaders);
         if (!Source.ShowZeroValues) yield return nameof(SheetOptions.ShowZeroValues);
         if (Source.RightToLeft) yield return nameof(SheetOptions.RightToLeft);
+        if (DataValidations.Length > 0) yield return nameof(SheetOptions.DataValidations);
     }
 
     public static ResolvedSheetOptions Resolve(SheetOptions options)
@@ -251,6 +256,17 @@ internal sealed class ResolvedSheetOptions
             }
         }
 
+        DataValidation[] dataValidations = [];
+        if (options.DataValidations is not null)
+        {
+            dataValidations = new DataValidation[options.DataValidations.Count];
+            for (int i = 0; i < dataValidations.Length; i++)
+            {
+                dataValidations[i] = options.DataValidations[i]
+                    ?? throw new ArgumentException("DataValidations cannot contain null entries.", nameof(options.DataValidations));
+            }
+        }
+
         return new ResolvedSheetOptions
         {
             Source = options,
@@ -262,6 +278,7 @@ internal sealed class ResolvedSheetOptions
             RowOutline = rowOutline,
             ColumnOutline = columnOutline,
             Tables = tables,
+            DataValidations = dataValidations,
             Freeze = freeze,
             TabColorRgb = tabColor is null ? null : "FF" + tabColor,
         };
