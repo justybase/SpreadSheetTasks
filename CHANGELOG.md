@@ -54,11 +54,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   registration) to loaded workbooks, the model writes pending
   definitions and applies per-cell style assignments on save of a
   loaded file (through the updaters' new `UpdateCellsWithStyles`).
-- Excel-accurate automatic column widths: measured with embedded Calibri 11
-  pixel advances (regular/bold) instead of the `1.25·len + 2` heuristic,
-  including AutoFit margin/spare pixel, cell padding, the autofilter button
-  allowance, General-format number room and longest-locale date/boolean
-  renderings. Stored widths match xlspy.
+- Excel-accurate automatic column widths: measured with embedded Calibri
+  design-unit advances (regular/bold/italic at any size, with per-size GDI
+  hinting, fallback fonts, margin and italic slant) instead of the
+  `1.25·len + 2` heuristic, including AutoFit margin/spare pixel, cell
+  padding, the autofilter button allowance, General-format number room and
+  longest-locale date/boolean renderings. Stored widths match xlspy.
 - Editable Workbook model (`Workbook.Load`, `Worksheet`): sheets loaded by
   absolute coordinate, A1 get/set (`sheet["B2"]`, null clears, `Formula`
   supported), `GetValues()`/`MaxRow`/`MaxColumn`, and `Save()`/`Save(path)`

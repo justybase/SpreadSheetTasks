@@ -2092,8 +2092,11 @@ namespace SpreadSheetTasks
 
                     if (!_inMemoryMode)
                     {
-                        bool bold = boldedStyle || (cellStyle is not null && StyleResolver.ResolveFont(cellStyle)?.Bold == true);
-                        double width = TextWidths.MeasureColumnWidth(stringValue, bold);
+                        Font? resolvedFont = cellStyle is null ? null : StyleResolver.ResolveFont(cellStyle);
+                        bool bold = boldedStyle || resolvedFont?.Bold == true;
+                        double width = TextWidths.MeasureColumnWidth(stringValue, bold,
+                            italic: resolvedFont?.Italic == true,
+                            sizePoints: resolvedFont?.Size ?? 11.0);
                         if (_colWidthsArray[column] < width)
                         {
                             _colWidthsArray[column] = width;

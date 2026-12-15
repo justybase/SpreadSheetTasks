@@ -138,6 +138,32 @@ public class AutofitTests
     }
 
     [Fact]
+    public void XlsxWriter_Autofit_StyledSizesAndItalicMatchXlspy()
+    {
+        string path = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsx");
+        try
+        {
+            using (var writer = new XlsxWriter(path, InMemoryMode: false))
+            {
+                writer.AddSheet("Data");
+                writer.WriteSheet(new object?[][]
+                {
+                    [
+                        new StyledCell("MMMMMM", new CellStyle { Font = new Font(size: 16) }),
+                        new StyledCell("MMMMMM", new CellStyle { Font = new Font(size: 16, italic: true) }),
+                        new StyledCell("WWWW", new CellStyle { Font = new Font(size: 20, bold: true) }),
+                    ],
+                }, headers: false);
+            }
+            Assert.Equal([17.0, 18.29, 15.57], ReadXlsxColWidths(path));
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
     public void XlsbWriter_Autofit_WidthsMatchXlspyAndOmitDefault()
     {
         string path = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsb");
