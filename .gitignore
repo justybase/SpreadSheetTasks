@@ -390,6 +390,9 @@ FodyWeavers.xsd
 .commandcode/
 *.xlsb
 *.xlsx
+!source/Tests/Fixtures/
+!source/Tests/Fixtures/*.xlsx
+!source/Tests/Fixtures/*.xlsb
 /test_output/updater_pivot_*.json
 /test_output/fast-reader-fixtures/
 /source/TestFiles/testExcel.xlsx
