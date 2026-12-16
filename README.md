@@ -21,6 +21,10 @@ without requiring Microsoft Excel.
 - Apply reusable cell styles (fills, font properties, number formats and XLSX alignment) by header or A1 range.
 - Bundle sheet layout in `SheetOptions`: merges, freeze panes, tab colour, zoom, view flags, fixed column widths and multi-row headers. Path-based writers now publish atomically — a failed write leaves any existing file unchanged. See the [xlspy parity matrix](docs/parity.md).
 - Update existing `.xlsx` and `.xlsb` sheets while preserving the rest of the workbook.
+- Edit loaded workbooks through the `Workbook` model (`Load`/`Create`/`Save`, A1 access, sheet management, named styles, pivots, slicers, timelines, hyperlinks, charts and chartsheets); write-only row appending is available via `WriteOnlyWorkbook`.
+- Author Excel objects in both formats: tables, conditional formatting, data validation, images, classic and threaded comments, charts and chartsheets, shapes, sparklines, pivot tables, slicers and timelines.
+- Edit loaded workbooks in place with the updaters: sparse cell edits, named styles, sheet management, comments/threaded comments, hyperlinks, validations, merges, pivot tables, slicers, timelines and charts.
+- Excel-accurate automatic column widths for xlspy's font families, plus a `SpreadSheetTasks.Cli` command-line tool (`inspect`, `sheets`, `validate`, `convert`, `extract`, `replace`, `diff`).
 - Update worksheet-backed pivot-cache ranges and mark dependent pivot tables for refresh.
 - Targets `net8.0`, `net9.0`, `net10.0` and `net11.0`.
 - NativeAOT and trimming analyzers enabled for the library.
@@ -28,13 +32,13 @@ without requiring Microsoft Excel.
 ## Installation
 
 ```bash
-dotnet add package SpreadSheetTasks --version 2.2.0
+dotnet add package SpreadSheetTasks --version 2.3.0
 ```
 
 Or add the package reference manually:
 
 ```xml
-<PackageReference Include="SpreadSheetTasks" Version="2.2.0" />
+<PackageReference Include="SpreadSheetTasks" Version="2.3.0" />
 ```
 
 ## Quick start
@@ -251,6 +255,17 @@ Version 1.0.0 introduced the following corrected names:
 | `UseMemoryStreamInXlsb` field | `UseMemoryStreamInXlsb` property |
 
 The old members remain available with `[Obsolete]` warnings where applicable.
+
+Version 2.3.0 adds the editable `Workbook` model (`Load`, `Create`, `Save`,
+sheet management, named styles, loaded pivots/slicers/timelines/hyperlinks/
+charts/chartsheets with editing) and `WriteOnlyWorkbook`, broad object
+authoring and in-place editing in both XLSX and XLSB (tables, conditional
+formatting, data validation, images, comments and threaded comments, charts
+and chartsheets, shapes, sparklines, pivot tables, slicers and timelines),
+Excel-accurate automatic column widths, streaming `ReplaceSheetData` and
+spooled stream writers, strict/remote reads, and the `SpreadSheetTasks.Cli`
+tool. It also fixes multi-field pivot value headers and hardens the reader
+against corrupt packages. Existing public APIs remain compatible.
 
 Version 2.2.0 adds a byte-level XLSX worksheet and shared-string scanner with an
 `XmlReader` fallback, precomputed XLSB date styles, faster XLSB UTF-16LE string

@@ -62,7 +62,7 @@ dotnet add package SpreadSheetTasks
 ```
 
 ```xml
-<PackageReference Include="SpreadSheetTasks" Version="2.1.0" />
+<PackageReference Include="SpreadSheetTasks" Version="2.3.0" />
 ```
 
 ## Performance and NativeAOT
@@ -292,14 +292,12 @@ writer.WriteSheet(new object?[][]
 });
 ```
 
-XLSX honours every option. XLSB currently honours `ColumnWidths`,
-`HeaderRows`, `AutoFilter`, row/column layout options and styles, and refuses
-merges, freeze panes, tab colour, zoom and view flags with
-`UnsupportedFeatureException` instead of silently dropping them. Two
-path-based writers share one behaviour: the workbook is written to a staging
-file and published to the target path only when `Save()` succeeds, so a failed
-write leaves any existing file intact. See [the parity matrix](parity.md) for
-what is implemented per format.
+Both `XlsxWriter` and `XlsbWriter` honour every option above, including merged
+cells, freeze panes, tab colour, zoom, view flags, hidden rows/columns, row
+heights and outline groups. Two path-based writers share one behaviour: the
+workbook is written to a staging file and published to the target path only
+when `Save()` succeeds, so a failed write leaves any existing file intact.
+See [the parity matrix](parity.md) for what is implemented per format.
 
 Hide rows or columns, set row heights in points and group rows/columns with
 Excel outline buttons. Group indexes are zero-based; columns can also be given
@@ -609,7 +607,8 @@ shows them literally). XLSX writes `xl/comments/commentN.xml` plus
 `xl/drawings/commentsDrawingN.vml`; XLSB writes `xl/comments/commentN.bin`
 plus the same VML, linked from the sheet with `BrtLegacyDrawing`. Only
 sheets with comments get these parts; relationships follow tables, hyperlinks
-and drawing relationships.
+and drawing relationships. The updaters patch notes per cell through
+`GetComments`/`SetComments` in both formats.
 
 ### Threaded comments
 
@@ -651,7 +650,8 @@ same text, so older Excel versions can still display it. The writers generate
 those companions automatically inside the sheet's comments and VML parts;
 Excel shows the threaded conversation on the cell and hides the companion, while
 a normal `Comment` on another cell stays a classic note. xlspy's reader reads
-both kinds separately; C# reader/updater methods are planned for a later phase.
+both kinds separately; the updaters expose `GetThreadedComments`/
+`SetThreadedComments` for per-cell conversation patches in both formats.
 
 ### Charts
 
@@ -713,8 +713,13 @@ without recalculating, and uses explicit legacy colours, titles, axis
 attributes and style extensions to render like the XLSX version. Both formats
 share drawing XML with chart frames first and pictures after them; sheets can
 combine charts with tables, comments, threaded comments, hyperlinks and
-images. Reader/updater chart support and chartsheets are planned for later
-phases.
+images. Loaded workbooks expose charts on `Worksheet.Charts` (`ChartInfo` with
+title, anchor, type and series formulas) and chartsheets on
+`Workbook.Chartsheets`; chart titles, series formulas/title text and removal
+are edited through the model or the updaters (`SetChartTitle`,
+`SetChartSeriesFormula`, `SetChartSeriesTitle`, `RemoveChart` in both
+formats), and `Workbook.AddChartsheet` writes new chartsheets in XLSX and
+XLSB.
 
 ### Sparklines
 
@@ -765,19 +770,20 @@ writer.WriteSheet(rows, new SheetOptions
 });
 ```
 
-### Pivot tables (XLSX)
+### Pivot tables
 
-`XlsxWriter` creates compact-layout pivot tables over an `ExcelTable`
-written by the same `WriteSheet` call, through `SheetOptions.Pivots`. The
-pivot aggregates the table's rows as they stream past, renders its own
-cells, and writes a pivot cache with `saveData="0"` and
+Both `XlsxWriter` and `XlsbWriter` create compact-layout pivot tables over an
+`ExcelTable` written by the same `WriteSheet` call, through
+`SheetOptions.Pivots`. The pivot aggregates the table's rows as they stream
+past, renders its own cells, and writes a pivot cache with `saveData="0"` and
 `refreshOnLoad="1"`, so Excel rebuilds the report from the source table on
-open. One row field, at most one column field, page (filter) fields above
-the pivot, and any number of value fields (`sum`, `count`, `average`,
-`min`, `max`, with captions and number formats) are supported. Without
-`Sheet` the pivot lands on the source sheet below the data; with `Sheet`
-(or a sheet-qualified `location`) it lands on that sheet, which must be
-written after the source sheet.
+open. Any number of row fields and column fields, page (filter) fields above
+the pivot, and any number of value fields (`sum`, `count`, `average`, `min`,
+`max`, with captions and number formats) are supported; multi-field and
+multi-value layouts use Excel's outline subtotal lines/columns and encoded
+items. Without `Sheet` the pivot lands on the source sheet below the data;
+with `Sheet` (or a sheet-qualified `location`) it lands on that sheet, which
+must be written after the source sheet.
 
 ```csharp
 var sales = new ExcelTable("SalesTable", "A1:C4");
@@ -787,7 +793,11 @@ writer.WriteSheet(rows, new SheetOptions
     Pivots =
     [
         new PivotTable(sales, rows: "Region", columns: "Quarter",
-            values: [new PivotValue("Sales", numberFormat: "#,##0")],
+            values:
+            [
+                new PivotValue("Sales", numberFormat: "#,##0"),
+                new PivotValue("Sales", "count", name: "Orders"),
+            ],
             location: "Summary!B3", sheet: "Summary"),
     ],
 });
@@ -795,12 +805,17 @@ writer.WriteSheet(rows, new SheetOptions
 
 ### Slicers
 
-`XlsxWriter` writes table slicers through `SheetOptions.Slicers`. A
-`Slicer` names the table (written by the same call) and one of its columns;
-`Anchor`, pixel `Width`/`Height`, `Caption`, `Name` and the button
-`Columns` count mirror xlspy's model. Each slicer gets its cache part, a
-drawing frame with an old-Excel fallback shape, the sheet's slicer-list
-extension and the `Slicer_<column>` defined name Excel uses to link them.
+Both `XlsxWriter` and `XlsbWriter` write table slicers through
+`SheetOptions.Slicers`. A `Slicer` names the table (written by the same call)
+and one of its columns; `Anchor`, pixel `Width`/`Height`, `Caption`, `Name`
+and the button `Columns` count mirror xlspy's model. Each slicer gets its
+cache part, a drawing frame with an old-Excel fallback shape, the sheet's
+slicer-list extension and the `Slicer_<column>` defined name Excel uses to
+link them. Pivot slicers (`SheetOptions.PivotSlicers` with `PivotSlicer`) and
+timelines (`SheetOptions.Timelines` with `Timeline`) are also supported by
+both writers: pivot slicers select every item initially, timeline caches
+carry the date field's year bounds, and cache names/relationships follow
+xlspy.
 
 ```csharp
 writer.WriteSheet(rows, new SheetOptions
@@ -834,8 +849,8 @@ Legacy CSE array formulas use `ArrayFormula("C2:C5", "A2:A5*B2:B5")` (or
 What-If data tables use `DataTableFormula` (XLSX only; XLSB refuses them).
 Dynamic-array spill ranges are not supported yet and are refused.
 
-Read formula text back with `ReturnFormulas` (XLSX; shared formulas are
-expanded to each cell):
+Read formula text back with `ReturnFormulas` in both formats (shared formulas
+are expanded to each cell):
 
 ```csharp
 using var reader = new XlsxOrXlsbReadOrEdit { ReturnFormulas = true };
@@ -885,8 +900,9 @@ writer.WriteSheet(new object?[][]
 ```
 
 `RunsXml(prefix)` returns the SpreadsheetML `<r>` runs (empty text renders
-`<t/>`); `ToString()` and `AsList()` give the plain text. Rich-text model
-reading lands with the Workbook model; see [the parity matrix](parity.md).
+`<t/>`); `ToString()` and `AsList()` give the plain text. Streaming readers
+return the concatenated plain text; see [the parity matrix](parity.md) for
+the current rich-text model status.
 
 ### Hyperlinks
 
@@ -1473,7 +1489,11 @@ workbook.Save("copy.xlsx");         // …or save to a new path (rebinds the mod
 `Worksheet` also offers `GetCell`/`SetCell`, `MaxRow`/`MaxColumn` (one-based)
 and `GetValues()` (the sheet as a null-padded jagged array from A1).
 Workbooks loaded from an `http://`/`https://` URI are read-only:
-`Save` throws `NotSupportedException`.
+`Save` throws `NotSupportedException`. Saving a loaded workbook to the other
+format (`.xlsx`/`.xlsm` ↔ `.xlsb`) rewrites it through the streaming writers
+with values, named styles and style assignments; formulas, file cell styles
+and package objects are not carried over, and the model rebinds to the new
+file.
 
 Sheet structure is managed on the model and staged on save through the
 updaters (formulas referencing a renamed sheet are rewritten):
@@ -1517,6 +1537,40 @@ writers for `Workbook.Create()` workbooks and through
 files; per-cell assignments on loaded workbooks are applied on save
 through the updaters' `UpdateCellsWithStyles`). `Worksheet.AppendRow`
 adds a row after the last used row.
+
+Loaded workbooks also expose their objects: `Worksheet.Pivots` exposes
+`PivotInfo` (mutable `RowFieldIndexes`/`ColumnFieldIndexes`/`PageFieldIndexes`
+and `Values`), `Worksheet.Slicers`/`Timelines` expose `SlicerInfo`/`TimelineInfo`
+(mutable captions, pivot-slicer `SelectedIndexes` and timeline `Start`/`End`),
+`Worksheet.Hyperlinks` exposes `HyperlinkInfo`, `Worksheet.Charts` exposes
+`ChartInfo` (mutable `Title` and series formulas/title text), and
+`Workbook.Chartsheets` exposes chartsheets with their `LoadedChart`.
+`RenamePivot`/`RemovePivot`, `RenameSlicer`/`RemoveSlicer`,
+`RenameTimeline`/`RemoveTimeline` and `RemoveChart` stage object cleanup;
+property edits are detected against the loaded snapshot on `Save`. Pivot
+definition edits re-render the pivot from the current source table values
+(or patch only the changed data fields when the layout is unchanged), and
+slicer/timeline caption, selection and bounds edits are written in place:
+
+```csharp
+using var workbook = Workbook.Load("report.xlsx"); // or .xlsb / .xlsm
+PivotInfo pivot = workbook["Data"].Pivots[0];
+pivot.ColumnFieldIndexes = [2, 1];
+pivot.Values =
+[
+    new PivotValueInfo(3, "sum", "SumSales"),
+    new PivotValueInfo(3, "count", "CountSales"),
+];
+if (workbook["Data"].Slicers.Count > 0 && workbook["Data"].Slicers[0].IsPivotSlicer)
+    workbook["Data"].Slicers[0].SelectedIndexes = [0];
+if (workbook["Data"].Charts.Count > 0)
+    workbook["Data"].Charts[0].Title = "Updated chart";
+workbook.Save();
+```
+
+New chartsheets are added with
+`workbook.AddChartsheet("Chart1", chart, sourceSheet: "Data")`; the chart,
+drawing and chartsheet parts are written on save in both formats.
 
 For append-only building without loading anything back, use the
 write-only workbook (rows are buffered and streamed through the writers

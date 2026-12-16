@@ -13,11 +13,11 @@
     <Description>High-performance .NET library for reading and writing Excel files (.xlsx, .xlsb), with streaming APIs and NativeAOT validation.</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
 	<PackageReadmeFile>README.md</PackageReadmeFile>
-    <AssemblyVersion>2.2.0.0</AssemblyVersion>
-    <FileVersion>2.2.0.0</FileVersion>
-	 <Version>2.2.0</Version>
+    <AssemblyVersion>2.3.0.0</AssemblyVersion>
+    <FileVersion>2.3.0.0</FileVersion>
+	 <Version>2.3.0</Version>
 	<LangVersion>latest</LangVersion>
-    <PackageReleaseNotes>Default ZIP compression is now zlib level 3 for both XLSX and XLSB through a built-in ZIP writer, making writes 13-21% faster at a slightly larger file size; pass an explicit CompressionLevel to keep the previous enum-based behaviour. XLSB adds useSharedStrings: false for inline strings, row writes are buffered, shared strings are encoded in bulk, and ExcelReaderAbstract.CurrentRow exposes the current row as ReadOnlySpan&lt;FieldInfo&gt; without boxing. XLSX reads now use byte scanners for worksheets and shared strings, preserving rich text, entities, xml:space and _xHHHH_ escapes while falling back to XmlReader for unsupported markup; worksheet UTF-8 is validated incrementally, and the 1904 date system is honored for both XLSX and XLSB. Readers now open files read-only with FileShare.Read, so read-only files and concurrent readers work.</PackageReleaseNotes>
+    <PackageReleaseNotes>Highlights: editable Workbook model (Workbook.Load/Create/Save, A1 cell access, sheet management, named styles, loaded pivots/slicers/timelines/hyperlinks/charts/chartsheets with editing, plus append-only WriteOnlyWorkbook); object authoring in both XLSX and XLSB writers (tables, conditional formatting, data validation, images, classic and threaded comments, charts, chartsheets, shapes, sparklines, table slicers, pivot slicers, timelines and compact-layout pivot tables with multiple row/column/value fields); updater editing APIs (sparse UpdateCells edits, named styles, comments, threaded comments, hyperlinks, merges, validations, sheet management, pivots, slicers, timelines and charts); Excel-accurate automatic column widths for xlspy's font families; streaming ReplaceSheetData from IEnumerable; spooled stream writers so failed writes leave the target untouched; SpreadSheetTasks.Cli (inspect/sheets/validate/convert/extract/replace/diff); Strict Open XML and remote http/https reads; deterministic fuzz hardening and NativeAOT smoke coverage. Existing public APIs remain compatible.</PackageReleaseNotes>
     <PackageTags>xlsx;xlsb;excel;spreadsheets;nativeaot;aot;trimming</PackageTags>
     <GeneratePackageOnBuild>true</GeneratePackageOnBuild>
     <RepositoryUrl>https://github.com/KrzysztofDusko/SpreadSheetTasks</RepositoryUrl>

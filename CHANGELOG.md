@@ -4,7 +4,7 @@ All notable changes to this project are documented in this file. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and the
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.3.0] - 2026-12-16
 
 ### Added
 
@@ -115,8 +115,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Table slicers in `XlsxWriter` (`SheetOptions.Slicers` with the `Slicer`
   model mirroring xlspy): slicer and slicer-cache parts, drawing frames
   with fallback shapes, sheet/workbook slicer extensions, cache defined
-  names and rels. Parts are byte-identical to xlspy; XLSB slicer parts and
-  pivot slicers/timelines are planned.
+  names and rels. Parts are byte-identical to xlspy; XLSB table slicers,
+  pivot slicers and timelines are implemented through `XlsbWriter` and the
+  entries above.
 - Deterministic corrupt-input fuzz tests for the reader (truncated archives
   and per-entry mutations for XLSX/XLSB), which fixed an infinite loop in
   the XLSB first-cell scan on truncated sheets, untyped
@@ -140,15 +141,16 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `PivotTable`/`PivotValue` models mirroring xlspy): streaming aggregation
   over a same-call table, compact-layout rendering (same-sheet below the
   data or cross-sheet overlay), and pivot cache/table parts with
-  `refreshOnLoad` (XLSB creation planned). Cache definitions are
-  byte-identical to xlspy and table definitions identical modulo the
-  custom number-format id; rendered values match.
+  `refreshOnLoad` (XLSB creation is implemented by the binary writer entry
+  above). Cache definitions are byte-identical to xlspy and table
+  definitions identical modulo the custom number-format id; rendered values
+  match.
 - Command-line tool (`source/Cli`, `SpreadSheetTasks.Cli`): `inspect`,
-  `sheets`, `validate`, `convert --values-only`, `extract`
+  `sheets`, `validate`, `convert` (full fidelity through the Workbook model;
+  see the Faza 5 entry above) and `convert --values-only`, `extract`
   (csv/jsonl/json, `--formulas`, `--limit`, `--all-sheets`, atomic writes),
   `replace` (CSV/JSONL/JSON with `--coerce` through the updaters) and
   `diff` (exit 1 on differences), mirroring xlspy's CLI surface and output.
-  Full-fidelity convert is refused until the Workbook model lands.
 - XLSB sheet-view options in `XlsbWriter`: merged cells (neighbouring
   records in the sheet tail), freeze panes (`BrtPane` + matching `BrtSel`),
   tab colour, zoom, and the show-gridlines / headings / zero-values /
@@ -256,8 +258,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `StringsToFormulas` converts in XLSB, and custom table totals write
   `BrtListTrFmla`. Verified against xlspy record-for-record and with Excel COM
   recalculation (formulas, arrays, structured references, custom totals and
-  defined names). Reading formula text from XLSB (`ReturnFormulas`) remains a
-  later slice.
+  defined names). Reading formula text from XLSB (`ReturnFormulas`) is
+  implemented through the BIFF12 formula decoder.
 - Charts in both writers via `SheetOptions.Charts`: `Chart`, `ChartSeries`,
   `ChartAxis`, `ChartLegend`, `ChartMarker`, `DataLabels`, `Trendline` and
   `ErrorBars`. Supports bar, horizontal bar, line, area, pie, doughnut,
@@ -353,20 +355,19 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   families, priorities and differential styles.
 - `SheetOptions` for `WriteSheet` calls (XLSX and XLSB): merged cells, freeze
   panes, tab colour, zoom, grid-line/heading/zero-value/right-to-left view
-  flags, fixed column widths and multiple header rows. XLSX writes all of
-  them; XLSB honours column widths and header rows and refuses the
-  sheet-view options with `UnsupportedFeatureException` until the binary
-  records are emitted. Options are validated before any row is written.
+  flags, fixed column widths and multiple header rows. Both formats honour
+  all of them (`XlsbWriter` writes the corresponding binary view, pane,
+  selection and merge records). Options are validated before any row is
+  written.
 - Typed exception hierarchy: `SpreadSheetTasksException` (base),
   `InvalidFileException` and `UnsupportedFeatureException`.
 - XLSX formulas: write `Formula` values (with cached results, legacy array
   ranges via `ArrayFormula`/`Formula.ArrayRef`, and What-If data tables via
   `DataTableFormula`); post-2007 functions are stored with the `_xlfn.`
   prefix and `LET`/`LAMBDA` parameters with `_xlpm.`. Read formula text back
-  with the reader's new `ReturnFormulas` option (shared formulas expanded
-  per cell; `ExcelDataType.Formula`). XLSB formula writing is covered by the
-  Faza 3 entry above; XLSB formula reading still refuses with
-  `UnsupportedFeatureException`.
+  with the reader's `ReturnFormulas` option in both formats (shared formulas
+  expanded per cell; `ExcelDataType.Formula`). XLSB formula writing and
+  reading are covered by the Faza 3 entries above.
 - Hyperlinks in both writers: `Hyperlink` cell values with external targets
   (http/https/mailto/ftp, optional tooltip) and internal `#Sheet!A1`
   locations, written with per-sheet relationships; internal targets are
@@ -450,8 +451,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `xl/theme/theme1.xml` (Calibri theme), matching the XLSX default font in
   Excel; Excel COM confirms identical per-character fonts across XLSX, shared
   XLSB and inline XLSB rich text.
-- `DifferentialStyle` and `NamedStyle` model types (conditional-formatting
-  and workbook-model wiring follow in later phases).
+- `DifferentialStyle` and `NamedStyle` model types, wired into conditional
+  formatting (differential styles) and the Workbook model (named styles and
+  per-cell assignments).
 - XLSB custom number formats now start at id 167, avoiding a collision with
   the built-in date format id 166.
 - Full document properties via `ExcelWriter.DocumentProperties`
@@ -462,7 +464,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Custom property names and value types are validated at assignment; the
   legacy `DocPropertyProgramName`-only output is byte-for-byte unchanged.
 - `docs/parity.md`: a living feature-parity matrix against xlspy that tracks
-  what is implemented, per format, and what is planned.
+  what is implemented, per format, and its verification evidence.
 
 ### Changed
 
@@ -477,6 +479,16 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   next to the target and publish it atomically on successful `Save()`. A
   failed write leaves any existing file at the target path unchanged, and no
   staging file is left behind.
+
+### Fixed
+
+- Multi-field pivot renders no longer write value captions into the
+  subtotal/grand-total columns of the value-caption header row; those
+  columns carry their headings in the column-field header rows, matching
+  Excel and xlspy. Also fixes an implicit-cell-reference indexing bug in the
+  XLSX readers for sparse rows after explicit gaps, avoids stack growth from
+  `stackalloc` inside loops in pivot/slicer record builders and shared-string
+  patching, and removes an unused field from `WriteOnlyWorkbook`.
 
 ## [2.2.0]
 
