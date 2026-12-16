@@ -1238,6 +1238,14 @@ public class WorkbookModelTests
             Assert.Equal("Row Labels", summary["A4"]);
             Assert.Equal("Sum of Sales", summary["B4"]);
             Assert.Equal("Count of Sales", summary["C4"]);
+            // Subtotal and grand-total columns carry their headings in the
+            // column-field header rows; the value-caption row stays blank.
+            Assert.Null(summary["F4"]);
+            Assert.Null(summary["G4"]);
+            Assert.Null(summary["L4"]);
+            Assert.Null(summary["M4"]);
+            Assert.Null(summary["N4"]);
+            Assert.Null(summary["O4"]);
             Assert.Equal("North", summary["A5"]);
             Assert.Equal(10L, summary["B5"]);
             Assert.Equal(13L, summary["F5"]);

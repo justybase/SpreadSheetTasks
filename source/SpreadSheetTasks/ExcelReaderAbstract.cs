@@ -206,8 +206,7 @@ namespace SpreadSheetTasks
         /// (starting with <c>=</c>) instead of the cached result: <see cref="GetValue"/>
         /// and <see cref="GetString"/> return the text, and <see cref="GetExcelDataType"/>
         /// reports <see cref="ExcelDataType.Formula"/>. Shared formulas are expanded
-        /// to each cell. XLSX only for now — opening an XLSB workbook with this set
-        /// throws <see cref="UnsupportedFeatureException"/>.
+        /// to each cell. Works for both XLSX and XLSB workbooks.
         /// </summary>
         public bool ReturnFormulas { get; set; } = false;
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

@@ -629,8 +629,8 @@ namespace SpreadSheetTasks
 
     /// <summary>
     /// A named cell style (openpyxl <c>NamedStyle</c>) with font, fill, border,
-    /// alignment, number format and protection. Model type used by the workbook
-    /// model; streaming writers wire named styles in a later phase.
+    /// alignment, number format and protection. Used by both streaming writers
+    /// and the workbook model.
     /// </summary>
     public sealed class NamedStyle
     {

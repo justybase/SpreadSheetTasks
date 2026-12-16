@@ -20,8 +20,8 @@ namespace SpreadSheetTasks
     /// through <see cref="SheetOptions.Tables"/>. A totals row uses the last
     /// row of the range and maps each cell to a totals function (text is a
     /// label, a number is <c>sum</c>, a formula is <c>custom</c>). XLSB
-    /// custom totals formulas need the BIFF12 formula compiler (planned) and
-    /// are refused with <see cref="UnsupportedFeatureException"/> for now.
+    /// writes custom totals formulas through the BIFF12 formula compiler
+    /// (<c>BrtListTrFmla</c>).
     /// </remarks>
     public sealed class ExcelTable
     {

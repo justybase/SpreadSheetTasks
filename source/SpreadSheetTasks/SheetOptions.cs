@@ -177,27 +177,26 @@ public sealed class SheetOptions
     /// <summary>
     /// Compact-layout pivot tables over a table written by the same
     /// <c>WriteSheet</c> call (the source table must be listed in
-    /// <see cref="Tables"/> of the same call). Supported by both writers.
+    /// <see cref="Tables"/> of the same call). Any number of row and column
+    /// fields and value fields are supported by both writers.
     /// </summary>
     public IReadOnlyList<PivotTable>? Pivots { get; init; }
 
     /// <summary>
     /// Table slicers filtering a table written by the same
-    /// <c>WriteSheet</c> call. Supported by <c>XlsxWriter</c>; XLSB slicer
-    /// parts are planned.
+    /// <c>WriteSheet</c> call. Supported by both writers.
     /// </summary>
     public IReadOnlyList<Slicer>? Slicers { get; init; }
 
     /// <summary>
     /// Slicers filtering one field of a pivot table written by the same call
-    /// (the pivot must be placed on this sheet). Supported by
-    /// <c>XlsxWriter</c>.
+    /// (the pivot must be placed on this sheet). Supported by both writers.
     /// </summary>
     public IReadOnlyList<PivotSlicer>? PivotSlicers { get; init; }
 
     /// <summary>
     /// Timelines filtering one date field of a pivot table written by the
-    /// same call. Supported by <c>XlsxWriter</c>.
+    /// same call. Supported by both writers.
     /// </summary>
     public IReadOnlyList<Timeline>? Timelines { get; init; }
 }

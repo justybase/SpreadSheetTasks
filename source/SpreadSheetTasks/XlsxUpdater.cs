@@ -4325,7 +4325,7 @@ public sealed class XlsxUpdater : IDisposable
         string styleAttribute = style > 0 ? $" s=\"{style}\"" : string.Empty;
         value = UpdaterRows.Unwrap(value)!;
         if (value is Formula or DataTableFormula or Hyperlink)
-            throw new UnsupportedFeatureException("Writing formulas or hyperlinks through the updater is not supported yet (planned with UpdateCells); pass the cached value only.");
+            throw new UnsupportedFeatureException("Writing formulas or hyperlinks through ReplaceSheetData is not supported; use UpdateCells for sparse edits or pass the cached value only.");
 
         if (value is DateTime dateTime)
         {

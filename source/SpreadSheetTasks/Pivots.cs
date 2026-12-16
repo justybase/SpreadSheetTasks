@@ -57,8 +57,8 @@ public sealed class PivotValue
 /// the same <c>WriteSheet</c> call. The pivot aggregates the table's rows as
 /// they stream past, renders its own cells and writes a pivot cache with
 /// <c>saveData="0"</c> and <c>refreshOnLoad="1"</c>, so Excel rebuilds the
-/// report from the source table when the file opens. One row field, at most
-/// one column field, optional page (filter) fields and any number of value
+/// report from the source table when the file opens. Any number of row and
+/// column fields, optional page (filter) fields and any number of value
 /// fields are supported. <c>location</c> is the top-left cell and may name
 /// its sheet (<c>"Summary!A3"</c>); when <see cref="Sheet"/> is omitted the
 /// pivot lands on the source sheet below its data, otherwise the target
@@ -191,10 +191,10 @@ public sealed class PivotTable
     /// <summary>The source table's display name.</summary>
     public string Source { get; }
 
-    /// <summary>The single row field name.</summary>
+    /// <summary>The row field names.</summary>
     public IReadOnlyList<string> Rows { get; }
 
-    /// <summary>The column field names (empty, or one field).</summary>
+    /// <summary>The column field names (empty when none are on the column axis).</summary>
     public IReadOnlyList<string> Columns { get; }
 
     /// <summary>The page (filter) field names.</summary>
@@ -1109,6 +1109,11 @@ internal sealed class PivotFeeder
         {
             for (int ci = 0; ci < colLines.Count; ci++)
             {
+                (int?[] tuple, bool grand) = colLines[ci];
+                // Subtotal and grand-total columns already carry their
+                // per-value headings in the column-field header rows.
+                if (grand || tuple.Any(v => v is null))
+                    continue;
                 for (int i = 0; i < count; i++)
                     Put(valuesRow, startCol + 1 + ci * count + i, specs[i].Caption);
             }
@@ -1924,9 +1929,9 @@ internal static class PivotBinaryXml
         if (indexes.Count > 0)
         {
             using var indexPayload = new MemoryStream();
+            Span<byte> word = stackalloc byte[4];
             foreach (int index in indexes)
             {
-                Span<byte> word = stackalloc byte[4];
                 BinaryPrimitives.WriteUInt32LittleEndian(word, (uint)index);
                 indexPayload.Write(word);
             }
@@ -2273,11 +2278,11 @@ internal static class PivotBinaryXml
     {
         using var output = new MemoryStream();
         WriteRecord(output, 0x45B, Array.Empty<byte>());
+        Span<byte> word = stackalloc byte[4];
         foreach ((string displayName, string cacheName, string displayCaption, int columns) in slicers)
         {
             using var payload = new MemoryStream();
             payload.WriteByte(0x03);
-            Span<byte> word = stackalloc byte[4];
             foreach (uint value in new uint[] { 0, (uint)columns, 0, 241300u })
             {
                 BinaryPrimitives.WriteUInt32LittleEndian(word, value);

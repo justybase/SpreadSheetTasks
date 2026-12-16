@@ -1715,6 +1715,7 @@ public sealed class XlsbUpdater : IDisposable
     private static byte[] PatchSstCount(byte[] sst, int removedSharedRefs)
     {
         using var output = new MemoryStream();
+        Span<byte> bytes = stackalloc byte[4];
         foreach (var record in XlsbFormulaContext.ReadRecords(sst))
         {
             if (record.Id == 0x9F)
@@ -1725,7 +1726,6 @@ public sealed class XlsbUpdater : IDisposable
                 uint count = BinaryPrimitives.ReadUInt32LittleEndian(sst.AsSpan(record.DataStart, 4));
                 uint unique = BinaryPrimitives.ReadUInt32LittleEndian(sst.AsSpan(record.DataStart + 4, 4));
                 using var payload = new MemoryStream();
-                Span<byte> bytes = stackalloc byte[4];
                 BinaryPrimitives.WriteUInt32LittleEndian(bytes, (uint)Math.Max(0, (long)count - removedSharedRefs));
                 payload.Write(bytes);
                 BinaryPrimitives.WriteUInt32LittleEndian(bytes, unique);
@@ -3125,7 +3125,7 @@ public sealed class XlsbUpdater : IDisposable
         if (value is DataTableFormula)
             throw new UnsupportedFeatureException("an XLSB workbook cannot store a data-table formula; write it to XLSX");
         if (value is Hyperlink)
-            throw new UnsupportedFeatureException("Writing hyperlinks through the updater is not supported yet; pass the link text only.");
+            throw new UnsupportedFeatureException("Writing hyperlinks through ReplaceSheetData is not supported; use SetHyperlinks or pass the link text only.");
         int style = styles.GetValueOrDefault(column);
         if (value is Formula formula)
             return BuildFormulaValue(formula, column, style, rowNumber, rowValues, styles);

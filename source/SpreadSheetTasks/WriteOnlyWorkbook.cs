@@ -13,7 +13,6 @@ public sealed class WriteOnlyWorkbook : IDisposable
     private readonly string _path;
     private readonly bool _isXlsb;
     private readonly List<WriteOnlyWorksheet> _sheets = [];
-    private bool _saved;
     private bool _disposed;
 
     private WriteOnlyWorkbook(string path, bool isXlsb)
@@ -75,7 +74,6 @@ public sealed class WriteOnlyWorkbook : IDisposable
                 writer.WriteSheet(sheet.BufferedRows(), headers: false);
             }
         }
-        _saved = true;
     }
 
     public void Dispose()

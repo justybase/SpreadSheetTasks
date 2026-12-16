@@ -121,8 +121,8 @@ public sealed class Workbook : IDisposable
 
     /// <summary>
     /// Adds a chartsheet holding <paramref name="chart"/> over the source
-    /// worksheet's data (first worksheet by default). Written on save
-    /// (XLSX workbooks only).
+    /// worksheet's data (first worksheet by default). Written on save in
+    /// both XLSX and XLSB workbooks.
     /// </summary>
     public Chartsheet AddChartsheet(string name, Chart chart, string? sourceSheet = null)
     {
@@ -2880,7 +2880,7 @@ public sealed class ChartInfo
 /// A chartsheet: a sheet holding one chart over a worksheet's data. For
 /// loaded workbooks <see cref="LoadedChart"/> carries the parsed chart; for
 /// chartsheets added with <see cref="Workbook.AddChartsheet"/> <see cref="Chart"/>
-/// holds the creation chart until it is written on save (XLSX only).
+/// holds the creation chart until it is written on save (both XLSX and XLSB).
 /// </summary>
 public sealed class Chartsheet
 {
