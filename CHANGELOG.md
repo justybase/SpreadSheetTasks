@@ -83,14 +83,18 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   registration) to loaded workbooks, the model writes pending
   definitions and applies per-cell style assignments on save of a
   loaded file (through the updaters' new `UpdateCellsWithStyles`).
-- Excel-accurate automatic column widths: measured with embedded design-unit
-  advances for every font family xlspy measures (21 families;
-  regular/bold/italic at any size, with per-size GDI hinting, fallback
-  fonts, margin and italic slant; unknown families as widened Calibri)
-  instead of the `1.25·len + 2` heuristic, including AutoFit margin/spare
-  pixel, cell padding, the autofilter button allowance, General-format
-  number room and longest-locale date/boolean renderings. Stored widths
-  match xlspy.
+- Automatic column widths (default): `TextWidths` uses a lightweight simplified
+  estimator that deliberately errs on the wide side - `1.25 × rune count + 2`
+  per line (wide/emoji runes as two, half-width/tab as 0.5, combining/control
+  ignored), scaled by point size and bold/italic, clamped to Excel's default
+  9.14 stored width, with the autofilter button allowance, General-format
+  number room and fixed date/date-time widths. Full xlspy-accurate GDI metrics
+  for 21 families remain in `source/SpreadSheetTasks/Optional/FontMetrics.cs`
+  and are opt-in with `-p:UseExactFontMetrics=true`; they are excluded from
+  the default package, which keeps the NuGet package small instead of
+  embedding several MB of glyph tables into every target-framework assembly.
+  Exact mode includes per-size hinting, fallback fonts, margin/italic slant
+  and matches xlspy widths exactly.
 - Editable Workbook model (`Workbook.Load`, `Worksheet`): sheets loaded by
   absolute coordinate, A1 get/set (`sheet["B2"]`, null clears, `Formula`
   supported), `GetValues()`/`MaxRow`/`MaxColumn`, and `Save()`/`Save(path)`

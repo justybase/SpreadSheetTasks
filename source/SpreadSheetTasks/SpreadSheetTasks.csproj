@@ -17,14 +17,23 @@
     <FileVersion>2.3.0.0</FileVersion>
 	 <Version>2.3.0</Version>
 	<LangVersion>latest</LangVersion>
-    <PackageReleaseNotes>Highlights: editable Workbook model (Workbook.Load/Create/Save, A1 cell access, sheet management, named styles, loaded pivots/slicers/timelines/hyperlinks/charts/chartsheets with editing, plus append-only WriteOnlyWorkbook); object authoring in both XLSX and XLSB writers (tables, conditional formatting, data validation, images, classic and threaded comments, charts, chartsheets, shapes, sparklines, table slicers, pivot slicers, timelines and compact-layout pivot tables with multiple row/column/value fields); updater editing APIs (sparse UpdateCells edits, named styles, comments, threaded comments, hyperlinks, merges, validations, sheet management, pivots, slicers, timelines and charts); Excel-accurate automatic column widths for xlspy's font families; streaming ReplaceSheetData from IEnumerable; spooled stream writers so failed writes leave the target untouched; SpreadSheetTasks.Cli (inspect/sheets/validate/convert/extract/replace/diff); Strict Open XML and remote http/https reads; deterministic fuzz hardening and NativeAOT smoke coverage. Existing public APIs remain compatible.</PackageReleaseNotes>
+    <PackageReleaseNotes>Highlights: editable Workbook model (Workbook.Load/Create/Save, A1 cell access, sheet management, named styles, loaded pivots/slicers/timelines/hyperlinks/charts/chartsheets with editing, plus append-only WriteOnlyWorkbook); object authoring in both XLSX and XLSB writers (tables, conditional formatting, data validation, images, classic and threaded comments, charts, chartsheets, shapes, sparklines, table slicers, pivot slicers, timelines and compact-layout pivot tables with multiple row/column/value fields); updater editing APIs (sparse UpdateCells edits, named styles, comments, threaded comments, hyperlinks, merges, validations, sheet management, pivots, slicers, timelines and charts); lightweight simplified automatic column widths by default (exact xlspy font metrics are opt-in with -p:UseExactFontMetrics=true and kept out of the default package); streaming ReplaceSheetData from IEnumerable; spooled stream writers so failed writes leave the target untouched; SpreadSheetTasks.Cli (inspect/sheets/validate/convert/extract/replace/diff); Strict Open XML and remote http/https reads; deterministic fuzz hardening and NativeAOT smoke coverage. Existing public APIs remain compatible.</PackageReleaseNotes>
     <PackageTags>xlsx;xlsb;excel;spreadsheets;nativeaot;aot;trimming</PackageTags>
     <GeneratePackageOnBuild>true</GeneratePackageOnBuild>
     <RepositoryUrl>https://github.com/KrzysztofDusko/SpreadSheetTasks</RepositoryUrl>
     <PackageProjectUrl>https://github.com/KrzysztofDusko/SpreadSheetTasks</PackageProjectUrl>
     <AllowUnsafeBlocks>True</AllowUnsafeBlocks>
 	  <IsTrimmable>true</IsTrimmable>
+    <!-- Exact xlspy font metrics (Optional/FontMetrics.cs) are opt-in: the
+         default package uses the small simplified width estimator. -->
+    <UseExactFontMetrics Condition="'$(UseExactFontMetrics)' == ''">false</UseExactFontMetrics>
   </PropertyGroup>
+	<PropertyGroup Condition="'$(UseExactFontMetrics)' == 'true'">
+		<DefineConstants>$(DefineConstants);EXACT_FONT_METRICS</DefineConstants>
+	</PropertyGroup>
+	<ItemGroup Condition="'$(UseExactFontMetrics)' != 'true'">
+		<Compile Remove="Optional\FontMetrics.cs" />
+	</ItemGroup>
 	<ItemGroup>
 		<None Include="..\..\README.md" Pack="true" PackagePath="\" />
 	</ItemGroup>

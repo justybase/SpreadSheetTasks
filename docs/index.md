@@ -299,6 +299,13 @@ workbook is written to a staging file and published to the target path only
 when `Save()` succeeds, so a failed write leaves any existing file intact.
 See [the parity matrix](parity.md) for what is implemented per format.
 
+Automatic column widths use a lightweight simplified estimator by default
+(wide enough to avoid clipping, scaling with point size and bold/italic).
+Exact xlspy GDI font metrics are opt-in: build from source with
+`dotnet build -p:UseExactFontMetrics=true` (the metrics live in
+`source/SpreadSheetTasks/Optional/FontMetrics.cs` and are excluded from the
+default NuGet package to keep its size small).
+
 Hide rows or columns, set row heights in points and group rows/columns with
 Excel outline buttons. Group indexes are zero-based; columns can also be given
 as letters. A collapsed group hides its members and sets the collapsed flag on

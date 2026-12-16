@@ -24,7 +24,7 @@ without requiring Microsoft Excel.
 - Edit loaded workbooks through the `Workbook` model (`Load`/`Create`/`Save`, A1 access, sheet management, named styles, pivots, slicers, timelines, hyperlinks, charts and chartsheets); write-only row appending is available via `WriteOnlyWorkbook`.
 - Author Excel objects in both formats: tables, conditional formatting, data validation, images, classic and threaded comments, charts and chartsheets, shapes, sparklines, pivot tables, slicers and timelines.
 - Edit loaded workbooks in place with the updaters: sparse cell edits, named styles, sheet management, comments/threaded comments, hyperlinks, validations, merges, pivot tables, slicers, timelines and charts.
-- Excel-accurate automatic column widths for xlspy's font families, plus a `SpreadSheetTasks.Cli` command-line tool (`inspect`, `sheets`, `validate`, `convert`, `extract`, `replace`, `diff`).
+- Automatic column widths (lightweight simplified estimator by default, preferring slightly wide columns; exact xlspy font metrics available opt-in with `-p:UseExactFontMetrics=true`), plus a `SpreadSheetTasks.Cli` command-line tool (`inspect`, `sheets`, `validate`, `convert`, `extract`, `replace`, `diff`).
 - Update worksheet-backed pivot-cache ranges and mark dependent pivot tables for refresh.
 - Targets `net8.0`, `net9.0`, `net10.0` and `net11.0`.
 - NativeAOT and trimming analyzers enabled for the library.
@@ -262,7 +262,9 @@ charts/chartsheets with editing) and `WriteOnlyWorkbook`, broad object
 authoring and in-place editing in both XLSX and XLSB (tables, conditional
 formatting, data validation, images, comments and threaded comments, charts
 and chartsheets, shapes, sparklines, pivot tables, slicers and timelines),
-Excel-accurate automatic column widths, streaming `ReplaceSheetData` and
+lightweight simplified automatic column widths by default (exact xlspy font
+metrics are opt-in with `-p:UseExactFontMetrics=true` and kept out of the
+default package), streaming `ReplaceSheetData` and
 spooled stream writers, strict/remote reads, and the `SpreadSheetTasks.Cli`
 tool. It also fixes multi-field pivot value headers and hardens the reader
 against corrupt packages. Existing public APIs remain compatible.

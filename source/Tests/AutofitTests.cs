@@ -5,13 +5,23 @@ using System.Xml.Linq;
 namespace Tests;
 
 /// <summary>
-/// Automatic column widths measured with Calibri 11 advances (xlspy parity):
-/// stored widths match xlspy's writer exactly for text, numbers and dates
-/// (columns are still emitted explicitly at the default width).
+/// Automatic column widths: the default build uses the simplified length
+/// estimator; <c>-p:UseExactFontMetrics=true</c> enables exact xlspy font
+/// metrics (assertions pick the matching expected widths). Columns are still
+/// emitted explicitly at the default width.
 /// </summary>
 [Collection("Sequential")]
 public class AutofitTests
 {
+    private static double W(double exact, double simplified)
+    {
+#if EXACT_FONT_METRICS
+        return exact;
+#else
+        return simplified;
+#endif
+    }
+
     private static List<double> ReadXlsxColWidths(string path)
     {
         using var archive = ZipFile.OpenRead(path);
@@ -70,7 +80,7 @@ public class AutofitTests
     ];
 
     [Fact]
-    public void XlsxWriter_Autofit_TextWidthsMatchXlspy()
+    public void XlsxWriter_Autofit_TextWidths()
     {
         string path = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsx");
         try
@@ -81,7 +91,8 @@ public class AutofitTests
                 writer.WriteSheet(TextRows(), headers: true);
             }
             // Column 2 ("Sales"/"MMMM") measures below the default width, stored as 9.14.
-            Assert.Equal([10.71, 9.14, 13.57, 15.43], ReadXlsxColWidths(path));
+            Assert.Equal([W(10.71, 14.5), W(9.14, 9.14), W(13.57, 13.25), W(15.43, 23.25)],
+                ReadXlsxColWidths(path));
         }
         finally
         {
@@ -90,7 +101,7 @@ public class AutofitTests
     }
 
     [Fact]
-    public void XlsxWriter_Autofit_NumberAndDateWidthsMatchXlspy()
+    public void XlsxWriter_Autofit_NumberAndDateWidths()
     {
         string path = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsx");
         try
@@ -106,7 +117,7 @@ public class AutofitTests
                     [0.25, new DateTime(1999, 6, 15), true],
                 }, headers: true);
             }
-            Assert.Equal([10.14, 16.0, 9.14], ReadXlsxColWidths(path));
+            Assert.Equal([W(10.14, 13.25), W(16.0, 16.0), W(9.14, 9.5)], ReadXlsxColWidths(path));
         }
         finally
         {
@@ -128,8 +139,8 @@ public class AutofitTests
                 writer.AddSheet("Data");
                 writer.WriteSheet(table.CreateDataReader(), headers: true);
             }
-            // Bold header (6 × 14px) wins over the regular data text (6 × 13px).
-            Assert.Equal([13.29], ReadXlsxColWidths(path));
+            // Bold header (6 characters) wins over the regular data text.
+            Assert.Equal([W(13.29, 9.88)], ReadXlsxColWidths(path));
         }
         finally
         {
@@ -138,7 +149,7 @@ public class AutofitTests
     }
 
     [Fact]
-    public void XlsxWriter_Autofit_StyledSizesAndItalicMatchXlspy()
+    public void XlsxWriter_Autofit_StyledSizesAndItalic()
     {
         string path = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsx");
         try
@@ -155,7 +166,7 @@ public class AutofitTests
                     ],
                 }, headers: false);
             }
-            Assert.Equal([17.0, 18.29, 15.57], ReadXlsxColWidths(path));
+            Assert.Equal([W(17.0, 12.91), W(18.29, 13.24), W(15.57, 11.55)], ReadXlsxColWidths(path));
         }
         finally
         {
@@ -164,7 +175,7 @@ public class AutofitTests
     }
 
     [Fact]
-    public void XlsxWriter_Autofit_FontFamiliesMatchXlspy()
+    public void XlsxWriter_Autofit_FontFamilies()
     {
         string path = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsx");
         try
@@ -182,7 +193,8 @@ public class AutofitTests
                     ],
                 }, headers: false);
             }
-            Assert.Equal([10.57, 12.29, 10.14, 9.71], ReadXlsxColWidths(path));
+            Assert.Equal([W(10.57, 9.5), W(12.29, 9.88), W(10.14, 11.55), W(9.71, 9.5)],
+                ReadXlsxColWidths(path));
         }
         finally
         {
@@ -191,7 +203,7 @@ public class AutofitTests
     }
 
     [Fact]
-    public void XlsxWriter_Autofit_AdditionalFamiliesMatchXlspy()
+    public void XlsxWriter_Autofit_AdditionalFamilies()
     {
         string path = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsx");
         try
@@ -211,7 +223,9 @@ public class AutofitTests
                     ],
                 }, headers: false);
             }
-            Assert.Equal([11.43, 13.57, 12.57, 12.29, 12.57, 12.29], ReadXlsxColWidths(path));
+            Assert.Equal(
+                [W(11.43, 9.5), W(13.57, 9.5), W(12.57, 9.5), W(12.29, 9.5), W(12.57, 9.5), W(12.29, 9.5)],
+                ReadXlsxColWidths(path));
         }
         finally
         {
@@ -220,7 +234,7 @@ public class AutofitTests
     }
 
     [Fact]
-    public void XlsbWriter_Autofit_WidthsMatchXlspyAndOmitDefault()
+    public void XlsbWriter_Autofit_WidthsAndOmitDefault()
     {
         string path = SylvanInteropTestHelpers.CreateTempExcelPath(".xlsb");
         try
@@ -230,7 +244,7 @@ public class AutofitTests
                 writer.AddSheet("Data");
                 writer.WriteSheet(TextRows(), headers: true);
             }
-            Assert.Equal([(0, 10.71), (1, 9.14), (2, 13.57), (3, 15.43)],
+            Assert.Equal([(0, W(10.71, 14.5)), (1, W(9.14, 9.14)), (2, W(13.57, 13.25)), (3, W(15.43, 23.25))],
                 ReadXlsbColWidths(path).Select(c => (c.Column, Math.Round(c.Width, 2))).ToList());
         }
         finally

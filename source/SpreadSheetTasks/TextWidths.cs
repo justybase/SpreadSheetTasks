@@ -4,14 +4,16 @@ using System.Text;
 namespace SpreadSheetTasks;
 
 /// <summary>
-/// Excel-accurate automatic column widths measured with GDI advances at
-/// 96 DPI (see <see cref="FontMetrics"/>: xlspy's measured families'
-/// design units with per-size GDI hinting, fallback fonts, ascent-based
-/// margin and italic slant; unknown families measure as widened Calibri),
-/// plus Excel AutoFit's margin/spare pixel, converted to column-width
-/// characters (one unit is the width of the digit 0 in Calibri 11, 7
-/// pixels) including the 5-pixel cell padding stored in the file. Mirrors
-/// xlspy's <c>_widths</c> measurement.
+/// Automatic column widths. The default package uses a small simplified
+/// estimator (1.25 characters per rune, 2 characters of spare room, scaled
+/// by point size/bold/italic, wide CJK/emoji as two characters, marks and
+/// controls ignored, plus Excel's 5-pixel cell padding and minimum 8.43
+/// characters). Building with <c>-p:UseExactFontMetrics=true</c> enables
+/// Excel/xlspy-accurate GDI font metrics from <c>Optional/FontMetrics.cs</c>
+/// (see <see cref="FontMetrics"/>: design units with per-size hinting,
+/// fallback fonts, ascent-based margin and italic slant), converted to
+/// column-width characters (one unit is the width of the digit 0 in Calibri
+/// 11, 7 pixels).
 /// </summary>
 internal static class TextWidths
 {
@@ -39,6 +41,7 @@ internal static class TextWidths
     {
         if (string.IsNullOrEmpty(text))
             return 0;
+#if EXACT_FONT_METRICS
         int family = FontMetrics.ResolveFamily(fontFamily);
         int pixels = PixelSize(sizePoints);
         int textPixels = TextPixels(text, family, bold, italic, pixels);
@@ -50,7 +53,47 @@ internal static class TextWidths
         int columnPixels = Math.Max(measured + margin, measured * 29 / 28 + margin - 2) + SparePixels + extraPixels;
         double chars = Math.Max(DefaultWidthChars, columnPixels / DigitPixels);
         return Math.Round(chars + CellPaddingChars, 2);
+#else
+        double length = 0;
+        foreach (Rune rune in text.EnumerateRunes())
+        {
+            if (rune.Value is '\n' or '\r')
+                continue;
+            UnicodeCategory category = Rune.GetUnicodeCategory(rune);
+            if (category is UnicodeCategory.NonSpacingMark or UnicodeCategory.EnclosingMark
+                or UnicodeCategory.Control or UnicodeCategory.Format)
+            {
+                continue;
+            }
+            if (rune.Value == '\t')
+            {
+                length += 0.5;
+                continue;
+            }
+            int cp = rune.Value;
+            if (cp >= 0x10000 || IsWide(cp))
+                length += 2;
+            else if (IsHalfWidth(cp))
+                length += 0.5;
+            else
+                length += 1;
+        }
+        if (length == 0 && extraPixels == 0)
+            return 0;
+        double scale = sizePoints / 11.0;
+        double factor = (bold ? 1.05 : 1.0) * (italic ? 1.03 : 1.0);
+        double width = length * 1.25 * scale * factor + 2.0 + extraPixels / DigitPixels;
+        return Math.Round(Math.Max(StoredDefaultWidth, width), 2);
+#endif
     }
+
+#if !EXACT_FONT_METRICS
+    private static double MeasureDateWidth(double baseWidth, bool bold, bool italic, double sizePoints)
+    {
+        double factor = (bold ? 1.05 : 1.0) * (italic ? 1.03 : 1.0);
+        return Math.Round(Math.Max(StoredDefaultWidth, baseWidth * (sizePoints / 11.0) * factor), 2);
+    }
+#endif
 
     /// <summary>
     /// The stored column width for a cell <paramref name="value"/> as Excel
@@ -66,8 +109,13 @@ internal static class TextWidths
             null or DBNull => 0,
             string text => MeasureColumnWidth(text, bold, italic, sizePoints, fontFamily: fontFamily),
             bool => MeasureColumnWidth("PRAWDA", bold, italic, sizePoints, fontFamily: fontFamily),
+#if EXACT_FONT_METRICS
             DateTime => MeasureColumnWidth("12/31/2024 23:45", bold, italic, sizePoints, fontFamily: fontFamily),
             DateOnly => MeasureColumnWidth("12/31/2024", bold, italic, sizePoints, fontFamily: fontFamily),
+#else
+            DateTime => MeasureDateWidth(16.0, bold, italic, sizePoints),
+            DateOnly => MeasureDateWidth(10.14, bold, italic, sizePoints),
+#endif
             Formula formula => formula.ArrayRef is null
                 ? MeasureValue(formula.Value, bold, italic, sizePoints, fontFamily)
                 : 0,
@@ -96,6 +144,7 @@ internal static class TextWidths
         return text.Replace('.', '0').Replace("E-", "E+", StringComparison.Ordinal);
     }
 
+#if EXACT_FONT_METRICS
     /// <summary>Pixel width of one line of text at 96 DPI.</summary>
     internal static int TextPixels(string text, int family, bool bold, bool italic, int pixels)
     {
@@ -130,6 +179,7 @@ internal static class TextWidths
             return (pixels * 8 + 14) / 15;
         return FontMetrics.DigitAdvance(family, bold, italic, pixels);
     }
+#endif
 
     private static bool IsWide(int cp) =>
         (cp >= 0x1100 && cp <= 0x115F)
