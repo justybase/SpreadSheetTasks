@@ -4,6 +4,24 @@ All notable changes to this project are documented in this file. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and the
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- XLSB reading in the default in-memory mode now rents the decompressed
+  workbook/shared-strings/sheet buffers from `ArrayPool<byte>.Shared` and
+  returns them when the reader is disposed (parts up to 64 MiB; larger parts
+  keep a dedicated allocation). Repeated reads reuse the large buffer instead
+  of allocating it on the LOH each time. A focused 15-iteration BenchmarkDotNet
+  run of the 65K-row XLSB fixture reduced `GetValues` read time from 37.28 ms to
+  33.71 ms (~9.6%) and allocations from 28.96 MB to 13.79 MB, removing Gen2
+  collections from that benchmark.
+- XLSX shared-string escaping now checks for the literal `_x` prefix before
+  running the `_xHHHH_` regex replacement, so ordinary text containing an
+  underscore (for example `TXT_123`) skips the regex entirely. A focused
+  15-iteration BenchmarkDotNet run of the 50K-row GENERAL write fixture
+  measured 64.77 ms before and 62.28 ms (repeated at 61.43 ms) after the change.
+
 ## [2.3.0] - 2026-12-16
 
 ### Added

@@ -46,7 +46,9 @@ namespace SpreadSheetTasks
         private readonly Stream? Stream;
 
         // fast path: cale dane w pamieci (byte[]), zero kopii przy odczycie rekordow
-        private readonly byte[]? _data;
+        private byte[]? _data;
+        private readonly int _dataLength;
+        private bool _returnDataToPool;
         private int _pos;
 
         public BiffReaderWriter(Stream stream)
@@ -57,6 +59,17 @@ namespace SpreadSheetTasks
         public BiffReaderWriter(byte[] data)
         {
             _data = data ?? throw new ArgumentNullException(nameof(data));
+            _dataLength = data.Length;
+        }
+
+        internal BiffReaderWriter(byte[] data, int length, bool returnDataToPool)
+        {
+            ArgumentNullException.ThrowIfNull(data);
+            if ((uint)length > (uint)data.Length)
+                throw new ArgumentOutOfRangeException(nameof(length));
+            _data = data;
+            _dataLength = length;
+            _returnDataToPool = returnDataToPool;
         }
 
         private enum SheetVisibility : byte
@@ -582,7 +595,7 @@ namespace SpreadSheetTasks
                 return false;
             }
             byte[] bytes = _data!;
-            if (length > (uint)(bytes.Length - _pos))
+            if (length > (uint)(_dataLength - _pos))
             {
                 return false;
             }
@@ -597,7 +610,7 @@ namespace SpreadSheetTasks
             byte[] bytes = _data!;
             int pos = _pos;
 
-            if (pos >= bytes.Length)
+            if (pos >= _dataLength)
             {
                 return false;
             }
@@ -609,7 +622,7 @@ namespace SpreadSheetTasks
                 return true;
             }
 
-            if (pos >= bytes.Length)
+            if (pos >= _dataLength)
             {
                 return false;
             }
@@ -621,7 +634,7 @@ namespace SpreadSheetTasks
                 return true;
             }
 
-            if (pos >= bytes.Length)
+            if (pos >= _dataLength)
             {
                 return false;
             }
@@ -633,7 +646,7 @@ namespace SpreadSheetTasks
                 return true;
             }
 
-            if (pos >= bytes.Length)
+            if (pos >= _dataLength)
             {
                 return false;
             }
@@ -646,6 +659,14 @@ namespace SpreadSheetTasks
         public void Dispose()
         {
             Stream?.Dispose();
+            if (_returnDataToPool)
+            {
+                _returnDataToPool = false;
+                byte[]? data = _data;
+                _data = null;
+                if (data is not null)
+                    ArrayPool<byte>.Shared.Return(data);
+            }
         }
 
         public override bool Equals(object? obj)

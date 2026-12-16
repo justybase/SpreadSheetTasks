@@ -326,6 +326,82 @@ public class PerformanceRegressionTests
         }
     }
 
+    [Fact]
+    public void XlsbMemoryReader_DisposedEarly_ReusesPooledBufferCleanly()
+    {
+        string path = $"test_xlsb_pooled_{Guid.NewGuid():N}.xlsb";
+        var table = new DataTable();
+        table.Columns.Add("Text", typeof(string));
+        for (int i = 0; i < 1_000; i++)
+            table.Rows.Add($"row_{i}");
+        try
+        {
+            using (var writer = new XlsbWriter(path))
+            {
+                writer.AddSheet("Sheet1");
+                writer.WriteSheet(table.CreateDataReader(), headers: false);
+            }
+
+            using (var partial = new XlsxOrXlsbReadOrEdit())
+            {
+                partial.Open(path);
+                partial.ActualSheetName = "Sheet1";
+                Assert.True(partial.Read());
+                Assert.Equal("row_0", partial.GetString(0));
+            }
+
+            using var reader = new XlsxOrXlsbReadOrEdit();
+            reader.Open(path);
+            reader.ActualSheetName = "Sheet1";
+            int count = 0;
+            string? last = null;
+            while (reader.Read())
+            {
+                count++;
+                last = reader.GetString(0);
+            }
+            Assert.Equal(1_000, count);
+            Assert.Equal("row_999", last);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void XlsxWriter_StringWithPlainUnderscore_RoundTripsWithoutXstringRewrite()
+    {
+        string path = $"test_xlsx_underscore_{Guid.NewGuid():N}.xlsx";
+        string[] expected = ["plain_underscore", "TXT_123", "_x0041_", "a_b_x_nothex_", "quote <&>"];
+        var table = new DataTable();
+        table.Columns.Add("Text", typeof(string));
+        foreach (string value in expected)
+            table.Rows.Add(value);
+        try
+        {
+            using (var writer = new XlsxWriter(path))
+            {
+                writer.AddSheet("Sheet1");
+                writer.WriteSheet(table.CreateDataReader(), headers: false);
+            }
+
+            using var reader = new XlsxOrXlsbReadOrEdit();
+            reader.Open(path);
+            reader.ActualSheetName = "Sheet1";
+            foreach (string value in expected)
+            {
+                Assert.True(reader.Read());
+                Assert.Equal(value, reader.GetString(0));
+            }
+            Assert.False(reader.Read());
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
     /// <summary>Forward-only stream: CanSeek is false, so the writer must use the BCL fallback.</summary>
     private sealed class NonSeekableWriteStream(Stream inner) : Stream
     {

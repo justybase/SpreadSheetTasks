@@ -178,6 +178,28 @@ the memory-stream-backed sheet stream and allocates least without it. Absolute
 numbers depend on CPU, storage and input files; rerun the command above to
 reproduce them on your machine.
 
+### 2026-12-16 focused pass
+
+A focused 15-iteration BenchmarkDotNet job (`launchCount: 1`, `warmupCount: 5`,
+.NET 11.0.1, AMD Ryzen 7 7840HS, same `65K_Records_Data` and 50,000-row GENERAL
+fixtures) measured two allocation/parsing changes:
+
+| Benchmark | Before | After | Allocated before -> after |
+|---|---:|---:|---:|
+| SpreadSheetTasks XLSB read 65K (`GetValues`, in-memory mode) | 37.28 ms | 33.71 ms | 28.96 MB -> 13.79 MB |
+| SpreadSheetTasks XLSX write 50K rows (`CompressionLevel.Fastest`) | 64.77 ms | 62.28 ms (61.43 ms in a repeat) | - |
+
+XLSB in-memory reading decompresses each part into a rented `ArrayPool<byte>`
+buffer and returns it when the reader is disposed. The shared and sheet parts
+are up to 64 MiB; larger parts keep the dedicated allocation so a single huge
+workbook does not pin a huge pooled buffer. This removes the per-read LOH
+allocation and Gen2 collections on the 65K fixture.
+
+XLSX shared-string escaping skips the `_xHHHH_` regex whenever the text does not
+contain the literal `_x`, avoiding regex setup/work for ordinary
+underscore-containing strings; text containing `_xHHHH_` keeps the existing
+`_x005F_` rewrite and XML escaping unchanged.
+
 ### Numeric and date values
 
 Numbers and dates go through a small decimal fast path before the general

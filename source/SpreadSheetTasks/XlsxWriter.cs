@@ -3457,7 +3457,7 @@ namespace SpreadSheetTasks
         /// </summary>
         private static string EscapeXmlText(string value)
         {
-            if (value.IndexOf('_') >= 0)
+            if (value.IndexOf('_') >= 0 && value.Contains("_x", StringComparison.Ordinal))
             {
                 value = XstringEscapeRegex.Replace(value, "_x005F_x$1_");
             }

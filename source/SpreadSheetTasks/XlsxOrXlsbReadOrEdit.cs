@@ -305,7 +305,7 @@ public sealed partial class XlsxOrXlsbReadOrEdit : ExcelReaderAbstract, IDisposa
         Stream? str = null;
         if (UseMemoryStreamInXlsb)
         {
-            reader = new BiffReaderWriter(ReadEntryToBytes(e1.Open(), e1.Length));
+            reader = CreateMemoryBiffReader(e1);
         }
         else
         {
@@ -328,7 +328,7 @@ public sealed partial class XlsxOrXlsbReadOrEdit : ExcelReaderAbstract, IDisposa
         }
         finally
         {
-            str?.Dispose();
+            reader.Dispose();
         }
         _uses1904DateSystem = reader._uses1904DateSystem;
 
@@ -487,6 +487,69 @@ public sealed partial class XlsxOrXlsbReadOrEdit : ExcelReaderAbstract, IDisposa
     /// xlsb read strategy, true = More RAM needed but faster
     /// </summary>
     public bool UseMemoryStreamInXlsb = true;
+    private const int MaxPooledEntryLength = 64 * 1024 * 1024;
+
+    /// <summary>
+    /// Opens an XLSB part for the in-memory reader, borrowing the decompression buffer from
+    /// <see cref="ArrayPool{T}.Shared"/> for ordinary parts. The reader returns it on Dispose.
+    /// Very large parts keep a dedicated allocation so a single workbook cannot pin a huge
+    /// pooled buffer in the process.
+    /// </summary>
+    private static BiffReaderWriter CreateMemoryBiffReader(ZipArchiveEntry entry)
+    {
+        long length = entry.Length;
+        if (length > MaxPooledEntryLength)
+        {
+            return new BiffReaderWriter(ReadEntryToBytes(entry.Open(), length));
+        }
+
+        int intLength = (int)length;
+        byte[] data = ReadEntryToBytesPooled(entry.Open(), intLength);
+        return new BiffReaderWriter(data, intLength, returnDataToPool: true);
+    }
+
+    private static byte[] ReadEntryToBytesPooled(Stream streamToRead, int length)
+    {
+        byte[]? byteArray = null;
+        try
+        {
+            byteArray = ArrayPool<byte>.Shared.Rent(length);
+            int bytesRead = 0;
+            int toRead = 65_536;
+            while (true)
+            {
+                if (length - bytesRead < toRead)
+                {
+                    toRead = length - bytesRead;
+                }
+
+                int pos = streamToRead.Read(byteArray, bytesRead, toRead);
+                bytesRead += pos;
+                if (pos == 0)
+                {
+                    break;
+                }
+            }
+            if (bytesRead < length)
+            {
+                Array.Clear(byteArray, bytesRead, length - bytesRead);
+            }
+            return byteArray;
+        }
+        catch
+        {
+            if (byteArray is not null)
+            {
+                ArrayPool<byte>.Shared.Return(byteArray);
+            }
+            throw;
+        }
+        finally
+        {
+            streamToRead.Dispose();
+        }
+    }
+
     private static byte[] ReadEntryToBytes(Stream streamToRead, long length)
     {
         byte[] byteArray = new byte[length];
@@ -716,7 +779,7 @@ public sealed partial class XlsxOrXlsbReadOrEdit : ExcelReaderAbstract, IDisposa
         Stream? str = null;
         if (UseMemoryStreamInXlsb)
         {
-            reader = new BiffReaderWriter(ReadEntryToBytes(sharedstringsEntry.Open(), sharedstringsEntry.Length));
+            reader = CreateMemoryBiffReader(sharedstringsEntry);
         }
         else
         {
@@ -760,7 +823,7 @@ public sealed partial class XlsxOrXlsbReadOrEdit : ExcelReaderAbstract, IDisposa
         }
         finally
         {
-            str?.Dispose();
+            reader.Dispose();
         }
 
     }
@@ -1591,7 +1654,7 @@ public sealed partial class XlsxOrXlsbReadOrEdit : ExcelReaderAbstract, IDisposa
         }
         if (UseMemoryStreamInXlsb)
         {
-            _biffReader = new BiffReaderWriter(ReadEntryToBytes(_sheetEntry.Open(), _sheetEntry.Length));
+            _biffReader = CreateMemoryBiffReader(_sheetEntry);
         }
         else
         {
